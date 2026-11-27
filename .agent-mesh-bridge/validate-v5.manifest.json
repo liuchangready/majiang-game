@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "solution": "dotnet/Mahjong.sln",
+  "description": "The six .NET test projects required by the merge gate. Projects outside the solution are built and run separately.",
+  "testRunner": {
+    "directRunnerArgs": ["-noLogo", "-reporter", "default"]
+  },
+  "projects": [
+    { "path": "dotnet/tests/Mahjong.Domain.Tests/Mahjong.Domain.Tests.csproj", "kind": "test", "required": true },
+    { "path": "dotnet/tests/Mahjong.Contracts.Tests/Mahjong.Contracts.Tests.csproj", "kind": "test", "required": true },
+    { "path": "dotnet/tests/Mahjong.Ai.Tests/Mahjong.Ai.Tests.csproj", "kind": "test", "required": true },
+    { "path": "dotnet/tests/Mahjong.Client.Tests/Mahjong.Client.Tests.csproj", "kind": "test", "required": true },
+    { "path": "dotnet/tests/Mahjong.TableRuntime.Tests/Mahjong.TableRuntime.Tests.csproj", "kind": "test", "required": false },
+    { "path": "dotnet/tests/Mahjong.LocalHost.Tests/Mahjong.LocalHost.Tests.csproj", "kind": "test", "required": false }
+  ]
+}
