@@ -572,6 +572,27 @@ namespace Mahjong.TableRuntime
             AiObservation? observation,
             OwnerEpoch ownerEpoch = default,
             long recoveryGeneration = 0L)
+            : this(
+                status,
+                reasonCode,
+                detail,
+                admitted,
+                observation,
+                ownerEpoch,
+                recoveryGeneration,
+                encodingContext: null)
+        {
+        }
+
+        public TableAiObservationResult(
+            TableAiObservationStatus status,
+            string reasonCode,
+            string detail,
+            bool admitted,
+            AiObservation? observation,
+            OwnerEpoch ownerEpoch,
+            long recoveryGeneration,
+            AiEncodingTableContext? encodingContext)
         {
             Status = status;
             ReasonCode = reasonCode ?? string.Empty;
@@ -580,6 +601,7 @@ namespace Mahjong.TableRuntime
             Observation = observation;
             OwnerEpoch = ownerEpoch;
             RecoveryGeneration = recoveryGeneration;
+            EncodingContext = encodingContext;
         }
 
         public TableAiObservationStatus Status { get; }
@@ -596,6 +618,13 @@ namespace Mahjong.TableRuntime
         public OwnerEpoch OwnerEpoch { get; }
 
         public long RecoveryGeneration { get; }
+
+        /// <summary>
+        /// Companion read-only table context captured atomically alongside <see cref="Observation"/>
+        /// for M2-02 feature encoding (public river tsumogiri flags, public seat riichi and
+        /// concealed-kan counts, own-seat furiten, and own-seat authorized tile marks).
+        /// </summary>
+        public AiEncodingTableContext? EncodingContext { get; }
 
         public bool IsCaptured => Status == TableAiObservationStatus.Captured;
     }

@@ -79,6 +79,9 @@ namespace Mahjong.TableRuntime
         private ulong _nextStreamHandle;
 
         private RoundStateMachine _round;
+        private DrawnTileEvidence? _initialOpeningDrawnTile;
+        private Dictionary<ulong, bool>? _recoveredDiscardTsumogiriBySeq;
+        private StateVersion? _legacyStateEncodingVersion;
         private TableFuritenSnapshot _furiten;
         private CheatState? _cheat;
         private readonly CheatEconomyConfig? _cheatEconomy;
@@ -170,6 +173,7 @@ namespace Mahjong.TableRuntime
             _options = options ?? throw new ArgumentNullException(nameof(options));
             _options.Validate();
             _round = initialRound ?? throw new ArgumentNullException(nameof(initialRound));
+            _initialOpeningDrawnTile = CaptureInitialOpeningDrawn(_round);
             _furiten = TableFuritenSnapshot.Empty(_round.RoundId);
             _cheatEconomy = options.CheatEconomy;
             _sleeveConfig = options.SleeveBloomConfig;
@@ -3966,6 +3970,7 @@ namespace Mahjong.TableRuntime
             // The commit is durable. From this point the in-memory state/receipt/publication
             // must follow it; no failure below may report a business rejection.
             _round = nextState;
+            _legacyStateEncodingVersion = null;
             InstallFuriten(candidateFuriten);
             if (nextCheat != null)
             {
@@ -4256,6 +4261,7 @@ namespace Mahjong.TableRuntime
             // The commit is durable. The candidate timing was persisted in the same transaction,
             // so installing it cannot drift from the recovered reserve/decision state.
             _round = nextState;
+            _legacyStateEncodingVersion = null;
             InstallFuriten(candidateFuriten);
             if (nextCheat != null)
             {
@@ -4675,6 +4681,7 @@ namespace Mahjong.TableRuntime
             }
 
             _round = nextState;
+            _legacyStateEncodingVersion = null;
             InstallFuriten(candidateFuriten);
             _cheat = change.CheatState;
             _stateVersion = commandVersion;
@@ -4712,6 +4719,7 @@ namespace Mahjong.TableRuntime
             TableCommandReceipt receipt)
         {
             _round = nextState;
+            _legacyStateEncodingVersion = null;
             _cheat = nextCheat;
             _stateVersion = commandVersion;
             _lastEventSeq = lastEventSeq;
@@ -5189,22 +5197,42 @@ namespace Mahjong.TableRuntime
             byte[]? factsPayload = projectionFacts == null
                 ? null
                 : TableProjectionFactsCodec.Encode(projectionFacts);
-            return TableCheckpointFactory.Create(
-                _options.RoomId,
-                round,
-                stateVersion,
-                lastEventSeq,
-                new TableControlCheckpoint(control, controlVersion),
-                timing,
-                durable.RulesetVersion,
-                durable.BootId,
-                utcNow,
-                cheatCheckpoint,
-                factsPayload,
-                timingVersionOverride ?? _timingVersion + 1L,
-                now,
-                history,
-                commandBindings);
+            bool useLegacyRoundEncoding =
+                _legacyStateEncodingVersion.HasValue &&
+                _legacyStateEncodingVersion.Value == stateVersion;
+            return useLegacyRoundEncoding
+                ? TableCheckpointFactory.CreateLegacyEncoded(
+                    _options.RoomId,
+                    round,
+                    stateVersion,
+                    lastEventSeq,
+                    new TableControlCheckpoint(control, controlVersion),
+                    timing,
+                    durable.RulesetVersion,
+                    durable.BootId,
+                    utcNow,
+                    cheatCheckpoint,
+                    factsPayload,
+                    timingVersionOverride ?? _timingVersion + 1L,
+                    now,
+                    history,
+                    commandBindings)
+                : TableCheckpointFactory.Create(
+                    _options.RoomId,
+                    round,
+                    stateVersion,
+                    lastEventSeq,
+                    new TableControlCheckpoint(control, controlVersion),
+                    timing,
+                    durable.RulesetVersion,
+                    durable.BootId,
+                    utcNow,
+                    cheatCheckpoint,
+                    factsPayload,
+                    timingVersionOverride ?? _timingVersion + 1L,
+                    now,
+                    history,
+                    commandBindings);
         }
 
         private static ulong ReceiptExpiry(ulong createdUtcMs, TableDurableContext durable)
@@ -6034,6 +6062,11 @@ namespace Mahjong.TableRuntime
             }
 
             _round = baseline.Round;
+            // Recovered room state must only use evidence matching the restored round and history,
+            // never any placeholder initialRound passed to the constructor during recovery bootstrap.
+            _initialOpeningDrawnTile = baseline.Round.GetOpeningDrawnTile();
+            _recoveredDiscardTsumogiriBySeq = BuildRecoveredDiscardTsumogiriMap(baseline.ProjectionFacts);
+            _legacyStateEncodingVersion = baseline.UsesLegacyStateEncoding ? baseline.StateVersion : (StateVersion?)null;
             InstallFuriten(FuritenFromProjectionFacts(baseline.Round, baseline.ProjectionFacts));
             if (baseline.Cheat != null)
             {
@@ -6833,6 +6866,21 @@ namespace Mahjong.TableRuntime
 
             try
             {
+                BuildVisibleDiscardsWithFlags(
+                    out IReadOnlyList<AiVisibleDiscard> visibleDiscards,
+                    out IReadOnlyList<bool> discardTsumogiriFlags);
+                BasicAiContext basicContext = BuildBasicContext(seat, pending.Candidates);
+                IReadOnlyList<AiTileMarkGroupFacts>? activeMarkGroups = _cheat != null
+                    ? BuildAiMarkGroups(seat, _cheat.TileMarks)
+                    : null;
+                bool isTakeoverSeat = _control.GetState(seat).Kind == SeatControllerKind.Takeover;
+                AiEncodingTableContext encodingContext = BuildEncodingTableContext(
+                    seat,
+                    discardTsumogiriFlags,
+                    basicContext.LastDiscard,
+                    activeMarkGroups,
+                    isTakeoverSeat);
+
                 var observation = new AiObservation(
                     _options.RoomId,
                     pending.Key,
@@ -6848,13 +6896,13 @@ namespace Mahjong.TableRuntime
                     _round.Tiles.WallRemaining,
                     _round.Tiles.TilesInZone(TileZone.Hand, seat),
                     DrawnTileFor(seat),
-                    BuildVisibleMelds(seat),
-                    BuildVisibleMelds(null),
-                    BuildVisibleDiscards(),
+                    BuildVisibleMelds(seat, onlyOwn: true),
+                    BuildVisibleMelds(seat, onlyOwn: false),
+                    visibleDiscards,
                     _round.Tiles.DoraIndicators,
                     _round.Scores,
                     pending.Candidates,
-                    BuildBasicContext(seat, pending.Candidates));
+                    basicContext);
                 if (_recoveryGeneration > 0)
                 {
                     _aiObservationGenerations.Add(observation, new ObservationGeneration(_recoveryGeneration));
@@ -6866,7 +6914,8 @@ namespace Mahjong.TableRuntime
                     true,
                     observation,
                     _ownerEpoch,
-                    _recoveryGeneration);
+                    _recoveryGeneration,
+                    encodingContext);
             }
             catch (Exception exception)
             {
@@ -6906,18 +6955,7 @@ namespace Mahjong.TableRuntime
                 }
             }
 
-            TileId? lastDiscard = null;
-            for (int i = _round.Events.Count - 1; i >= 0; i--)
-            {
-                RoundEvent evt = _round.Events[i];
-                if (evt.Type == RoundEventType.TileDiscarded && evt.Tile.HasValue)
-                {
-                    lastDiscard = evt.Tile.Value;
-                    break;
-                }
-            }
-
-            return new BasicAiContext(seat, _round.IsRiichi(seat), lastDiscard, facts);
+            return new BasicAiContext(seat, _round.IsRiichi(seat), FindLastPublicDiscard(), facts);
         }
 
         private TableAiCheatCaptureResult ProcessAiCheatCapture(int seat, bool allowTakeoverPaidCheats)
@@ -7372,7 +7410,18 @@ namespace Mahjong.TableRuntime
                 beamCandidates: beamCandidateFacts,
                 markableHandTileIds: markableHandTiles,
                 activeTileMarkGroups: activeMarkGroups);
-            ScoredCheatVisibleContext visibleContext = BuildScoredVisibleContextForSeat(seat);
+            BuildVisibleDiscardsWithFlags(
+                out IReadOnlyList<AiVisibleDiscard> visibleDiscardsForCheat,
+                out IReadOnlyList<bool> discardTsumogiriFlagsForCheat);
+            ScoredCheatVisibleContext visibleContext = BuildScoredVisibleContextForSeat(
+                seat,
+                visibleDiscardsForCheat);
+            AiEncodingTableContext encodingContext = BuildEncodingTableContext(
+                seat,
+                discardTsumogiriFlagsForCheat,
+                FindLastPublicDiscard(),
+                activeMarkGroups,
+                takeoverSeat);
             int spentThisRound = GetAiCheatSpentThisRound(seat);
 
             return new TableAiCheatCaptureResult(
@@ -7390,10 +7439,13 @@ namespace Mahjong.TableRuntime
                     _recoveryGeneration,
                     _ownerEpoch,
                     visibleContext,
-                    spentThisRound));
+                    spentThisRound,
+                    encodingContext));
         }
 
-        private ScoredCheatVisibleContext BuildScoredVisibleContextForSeat(int seat)
+        private ScoredCheatVisibleContext BuildScoredVisibleContextForSeat(
+            int seat,
+            IReadOnlyList<AiVisibleDiscard>? visibleDiscardsOverride = null)
         {
             IReadOnlyList<string> characterIds = GetSeatCharacterIdsForHost();
             IReadOnlyList<TileId> ownHand = _round.Tiles.TilesInZone(TileZone.Hand, seat);
@@ -7416,7 +7468,7 @@ namespace Mahjong.TableRuntime
                 }
             }
 
-            IReadOnlyList<AiVisibleDiscard> visibleDiscards = BuildVisibleDiscards();
+            IReadOnlyList<AiVisibleDiscard> visibleDiscards = visibleDiscardsOverride ?? BuildVisibleDiscards();
             return new ScoredCheatVisibleContext(
                 ownHandTileIds: ownHand,
                 ownDrawnTileId: drawnTile,
@@ -7774,8 +7826,18 @@ namespace Mahjong.TableRuntime
                             river = new AiRiverPositionFacts(_round.RoundId, pos.Seat, Math.Max(0, pos.Index));
                             break;
                         case TileZone.Meld:
-                            area = AiTileMarkArea.ExposedMeld;
-                            tileSeat = pos.Seat;
+                            if (pos.Seat != seat && IsOpponentClosedKanTile(pos.Seat, tile))
+                            {
+                                // Opponent ClosedKan tiles are hidden to other seats: do not expose
+                                // their current meld zone or owning seat through cross-round marks.
+                                area = AiTileMarkArea.NotVisible;
+                                tileSeat = null;
+                            }
+                            else
+                            {
+                                area = AiTileMarkArea.ExposedMeld;
+                                tileSeat = pos.Seat;
+                            }
                             break;
                         case TileZone.DeadWall when System.Linq.Enumerable.Contains(_round.Tiles.DoraIndicators, tile):
                             area = AiTileMarkArea.ExposedIndicator;
@@ -7964,37 +8026,24 @@ namespace Mahjong.TableRuntime
             return null;
         }
 
-        private IReadOnlyList<AiVisibleMeld> BuildVisibleMelds(int? onlySeat)
+        private IReadOnlyList<AiVisibleMeld> BuildVisibleMelds(int viewerSeat, bool onlyOwn)
         {
             var melds = new List<AiVisibleMeld>();
-            for (int seat = 0; seat < 4; seat++)
+            for (int i = 0; i < _round.Melds.Count; i++)
             {
-                if (onlySeat.HasValue && onlySeat.Value != seat)
+                RoundMeld meld = _round.Melds[i];
+                if (onlyOwn)
                 {
-                    continue;
-                }
-
-                IReadOnlyList<TileId> tiles = _round.Tiles.TilesInZone(TileZone.Meld, seat);
-                var groups = new List<TileId>[4];
-                for (int i = 0; i < tiles.Count; i++)
-                {
-                    TileId tile = tiles[i];
-                    int group = _round.Tiles[tile].Index / TilePositionMap.MeldGroupSize;
-                    if (group < 0 || group >= groups.Length)
+                    if (meld.Seat == viewerSeat)
                     {
-                        continue;
+                        melds.Add(new AiVisibleMeld(meld.Seat, meld.Tiles));
                     }
-
-                    groups[group] ??= new List<TileId>();
-                    groups[group].Add(tile);
                 }
-
-                for (int group = 0; group < groups.Length; group++)
+                else if (meld.Seat == viewerSeat || meld.Kind != RoundMeldKind.ClosedKan)
                 {
-                    if (groups[group] != null && groups[group].Count >= 3)
-                    {
-                        melds.Add(new AiVisibleMeld(seat, groups[group]));
-                    }
+                    // Opponent closed-kan tile identities must never enter AI observation projections;
+                    // only their public count is exposed via ConcealedKanCounts.
+                    melds.Add(new AiVisibleMeld(meld.Seat, meld.Tiles));
                 }
             }
 
@@ -8003,17 +8052,366 @@ namespace Mahjong.TableRuntime
 
         private IReadOnlyList<AiVisibleDiscard> BuildVisibleDiscards()
         {
-            var discards = new List<AiVisibleDiscard>();
-            for (int seat = 0; seat < 4; seat++)
+            BuildVisibleDiscardsWithFlags(out IReadOnlyList<AiVisibleDiscard> discards, out _);
+            return discards;
+        }
+
+        private bool IsOpponentClosedKanTile(int meldSeat, TileId tile)
+        {
+            for (int i = 0; i < _round.Melds.Count; i++)
             {
-                IReadOnlyList<TileId> tiles = _round.Tiles.TilesInZone(TileZone.Discard, seat);
-                for (int i = 0; i < tiles.Count; i++)
+                RoundMeld meld = _round.Melds[i];
+                if (meld.Seat == meldSeat && meld.Kind == RoundMeldKind.ClosedKan)
                 {
-                    discards.Add(new AiVisibleDiscard(seat, tiles[i]));
+                    for (int j = 0; j < meld.Tiles.Count; j++)
+                    {
+                        if (meld.Tiles[j] == tile)
+                        {
+                            return true;
+                        }
+                    }
                 }
             }
 
-            return discards;
+            return false;
+        }
+
+        private static DrawnTileEvidence? CaptureInitialOpeningDrawn(RoundStateMachine round)
+        {
+            return round.GetOpeningDrawnTile();
+        }
+
+        private static Dictionary<ulong, bool>? BuildRecoveredDiscardTsumogiriMap(
+            TableProjectionContextData? facts)
+        {
+            if (facts == null || facts.EventFacts.Count == 0)
+            {
+                return null;
+            }
+
+            Dictionary<ulong, bool>? map = null;
+            for (int i = 0; i < facts.EventFacts.Count; i++)
+            {
+                TableProjectionEventFact fact = facts.EventFacts[i];
+                if (fact.Type == ProtocolEventType.TileDiscarded && fact.Facts.Tsumogiri.HasValue)
+                {
+                    map ??= new Dictionary<ulong, bool>();
+                    map[fact.EventSeq.Value] = fact.Facts.Tsumogiri.Value;
+                }
+            }
+
+            return map;
+        }
+
+        private void BuildVisibleDiscardsWithFlags(
+            out IReadOnlyList<AiVisibleDiscard> discardsOut,
+            out IReadOnlyList<bool> tsumogiriFlagsOut)
+        {
+            var discards = new List<AiVisibleDiscard>();
+            var tsumogiriFlags = new List<bool>();
+            var seenInEvents = new bool[TileId.Count];
+
+            int committedNonCheatCount = 0;
+            for (int i = 0; i < _committedEventLog.Count; i++)
+            {
+                if (_committedEventLog[i].Cheat == null)
+                {
+                    committedNonCheatCount++;
+                }
+            }
+
+            bool canUseCommittedLog =
+                committedNonCheatCount > 0 &&
+                committedNonCheatCount <= _round.Events.Count;
+            int preLogRoundEvents = canUseCommittedLog
+                ? _round.Events.Count - committedNonCheatCount
+                : _round.Events.Count;
+
+            DrawnTileEvidence? openingDrawn = _round.GetOpeningDrawnTile() ?? _initialOpeningDrawnTile;
+
+            for (int seat = 0; seat < 4; seat++)
+            {
+                TileId? seatDraw = openingDrawn.HasValue && openingDrawn.Value.Seat == seat
+                    ? openingDrawn.Value.Tile
+                    : (TileId?)null;
+                bool riichiPending = false;
+                bool sawAnyDiscard = false;
+                bool sawDrawOrClaim = false;
+
+                for (int i = 0; i < preLogRoundEvents; i++)
+                {
+                    RoundEvent evt = _round.Events[i];
+                    if (evt.Seat != seat)
+                    {
+                        continue;
+                    }
+
+                    ProcessDiscardHistoryEvent(
+                        seat,
+                        evt.Type,
+                        evt.Tile,
+                        eventSeq: null,
+                        cheat: null,
+                        ref seatDraw,
+                        ref riichiPending,
+                        ref sawAnyDiscard,
+                        ref sawDrawOrClaim,
+                        discards,
+                        tsumogiriFlags,
+                        seenInEvents);
+                }
+
+                if (canUseCommittedLog)
+                {
+                    for (int i = 0; i < _committedEventLog.Count; i++)
+                    {
+                        TableEventRecord record = _committedEventLog[i];
+                        if (record.Seat != seat)
+                        {
+                            continue;
+                        }
+
+                        ProcessDiscardHistoryEvent(
+                            seat,
+                            record.Type,
+                            record.Tile,
+                            record.Seq.Value,
+                            record.Cheat,
+                            ref seatDraw,
+                            ref riichiPending,
+                            ref sawAnyDiscard,
+                            ref sawDrawOrClaim,
+                            discards,
+                            tsumogiriFlags,
+                            seenInEvents);
+                    }
+                }
+
+                // Fallback for synthetic rounds constructed with discard-zone tiles without events.
+                IReadOnlyList<TileId> zoneTiles = _round.Tiles.TilesInZone(TileZone.Discard, seat);
+                for (int i = 0; i < zoneTiles.Count; i++)
+                {
+                    TileId tile = zoneTiles[i];
+                    if (!seenInEvents[tile.Value])
+                    {
+                        discards.Add(new AiVisibleDiscard(seat, tile, isRiichi: false, isClaimed: false));
+                        tsumogiriFlags.Add(false);
+                        seenInEvents[tile.Value] = true;
+                    }
+                }
+            }
+
+            discardsOut = discards;
+            tsumogiriFlagsOut = tsumogiriFlags;
+        }
+
+        private void ProcessDiscardHistoryEvent(
+            int seat,
+            RoundEventType type,
+            TileId? tile,
+            ulong? eventSeq,
+            TableCheatEventRecord? cheat,
+            ref TileId? seatDraw,
+            ref bool riichiPending,
+            ref bool sawAnyDiscard,
+            ref bool sawDrawOrClaim,
+            List<AiVisibleDiscard> discards,
+            List<bool> tsumogiriFlags,
+            bool[] seenInEvents)
+        {
+            if (cheat != null)
+            {
+                if (cheat.Event.Kind == CheatEventKind.SleeveBloomResolved &&
+                    !(cheat.OfferId?.StartsWith("bloom-offturn-", StringComparison.Ordinal) ?? false) &&
+                    (cheat.Keep == SleeveBloomKeep.Second || cheat.Keep == SleeveBloomKeep.Third) &&
+                    cheat.ResultTile.HasValue)
+                {
+                    seatDraw = cheat.ResultTile.Value;
+                }
+                else if (cheat.Event.Kind == CheatEventKind.BeamSwapResolved &&
+                         cheat.Action == BeamSwapAction.Swap &&
+                         cheat.HandTile.HasValue &&
+                         seatDraw.HasValue &&
+                         cheat.HandTile.Value == seatDraw.Value &&
+                         cheat.ResultTile.HasValue)
+                {
+                    seatDraw = cheat.ResultTile.Value;
+                }
+
+                return;
+            }
+
+            if (type == RoundEventType.RiichiDeclared)
+            {
+                riichiPending = true;
+                return;
+            }
+
+            if (type == RoundEventType.TileDrawn || type == RoundEventType.RinshanDrawn)
+            {
+                seatDraw = tile;
+                sawDrawOrClaim = true;
+                return;
+            }
+
+            if (type == RoundEventType.ChiDeclared ||
+                type == RoundEventType.PonDeclared ||
+                type == RoundEventType.KanDeclared)
+            {
+                seatDraw = null;
+                sawDrawOrClaim = true;
+                return;
+            }
+
+            if (type != RoundEventType.TileDiscarded || !tile.HasValue)
+            {
+                return;
+            }
+
+            TileId discarded = tile.Value;
+            TilePosition pos = _round.Tiles.PositionOf(discarded);
+            bool isClaimed = pos.Zone == TileZone.Meld || pos.Zone != TileZone.Discard || pos.Seat != seat;
+
+            bool isTsumogiri;
+            if (seatDraw.HasValue)
+            {
+                isTsumogiri = seatDraw.Value == discarded;
+            }
+            else if (eventSeq.HasValue &&
+                     _recoveredDiscardTsumogiriBySeq != null &&
+                     _recoveredDiscardTsumogiriBySeq.TryGetValue(eventSeq.Value, out bool recoveredFlag))
+            {
+                isTsumogiri = recoveredFlag;
+            }
+            else if (!sawAnyDiscard &&
+                     !sawDrawOrClaim &&
+                     _round.Tiles.DrawnTile.HasValue &&
+                     _round.Tiles.DrawnTile.Value.Seat == seat)
+            {
+                isTsumogiri = _round.Tiles.DrawnTile.Value.Tile == discarded;
+            }
+            else
+            {
+                isTsumogiri = false;
+            }
+
+            discards.Add(new AiVisibleDiscard(seat, discarded, isRiichi: riichiPending, isClaimed: isClaimed));
+            tsumogiriFlags.Add(isTsumogiri);
+            seenInEvents[discarded.Value] = true;
+            riichiPending = false;
+            seatDraw = null;
+            sawAnyDiscard = true;
+        }
+
+        private AiEncodingTableContext BuildEncodingTableContext(
+            int viewerSeat,
+            IReadOnlyList<bool> discardTsumogiriFlags,
+            TileId? lastDiscard,
+            IReadOnlyList<AiTileMarkGroupFacts>? activeMarkGroups,
+            bool isTakeoverSeat)
+        {
+            var seatRiichi = new bool[4];
+            for (int s = 0; s < 4; s++)
+            {
+                seatRiichi[s] = _round.IsRiichi(s);
+            }
+
+            var concealedKanCounts = new int[4];
+            for (int i = 0; i < _round.Melds.Count; i++)
+            {
+                RoundMeld meld = _round.Melds[i];
+                if (meld.Kind == RoundMeldKind.ClosedKan && meld.Seat >= 0 && meld.Seat < 4)
+                {
+                    concealedKanCounts[meld.Seat]++;
+                }
+            }
+
+            bool selfFuriten = _furiten.IsFuriten(viewerSeat) || HasSelfDiscardFuriten(_round, viewerSeat);
+            IReadOnlyList<string> characterIds = GetSeatCharacterIdsForHost();
+            IReadOnlyList<int> traitsVersions = GetSeatCharacterTraitsVersionsForHost();
+
+            return new AiEncodingTableContext(
+                discardTsumogiriFlags: discardTsumogiriFlags,
+                seatRiichi: seatRiichi,
+                concealedKanCounts: concealedKanCounts,
+                selfFuriten: selfFuriten,
+                activeTileMarkGroups: activeMarkGroups,
+                roundNumber: _round.RoundNumber,
+                honbaSticks: _round.HonbaSticks,
+                riichiSticks: _round.RiichiSticks,
+                phase: _round.Phase,
+                lastDiscard: lastDiscard,
+                characterId: characterIds[viewerSeat],
+                characterTraitsVersion: traitsVersions[viewerSeat],
+                isTakeoverSeat: isTakeoverSeat);
+        }
+
+        private TileId? FindLastPublicDiscard()
+        {
+            for (int i = _round.Events.Count - 1; i >= 0; i--)
+            {
+                RoundEvent evt = _round.Events[i];
+                if (evt.Type == RoundEventType.TileDiscarded && evt.Tile.HasValue)
+                {
+                    return evt.Tile.Value;
+                }
+            }
+
+            return null;
+        }
+
+        private static bool HasSelfDiscardFuriten(RoundStateMachine round, int seat)
+        {
+            IReadOnlyList<TileId> hand = round.Tiles.TilesInZone(TileZone.Hand, seat);
+            if (hand.Count == 0 || (hand.Count % 3) != 1)
+            {
+                return false;
+            }
+
+            var discardedTypes = new bool[TileId.TypeCount];
+            bool anyDiscard = false;
+            for (int i = 0; i < round.Events.Count; i++)
+            {
+                RoundEvent evt = round.Events[i];
+                if (evt.Type == RoundEventType.TileDiscarded && evt.Seat == seat && evt.Tile.HasValue)
+                {
+                    discardedTypes[evt.Tile.Value.TypeIndex] = true;
+                    anyDiscard = true;
+                }
+            }
+
+            IReadOnlyList<TileId> river = round.Tiles.TilesInZone(TileZone.Discard, seat);
+            for (int i = 0; i < river.Count; i++)
+            {
+                discardedTypes[river[i].TypeIndex] = true;
+                anyDiscard = true;
+            }
+
+            for (int i = 0; i < round.Melds.Count; i++)
+            {
+                RoundMeld meld = round.Melds[i];
+                if (meld.FromSeat == seat && meld.Kind != RoundMeldKind.ClosedKan)
+                {
+                    discardedTypes[meld.CalledTile.TypeIndex] = true;
+                    anyDiscard = true;
+                }
+            }
+
+            if (!anyDiscard)
+            {
+                return false;
+            }
+
+            IReadOnlyCollection<int> waits = Mahjong.Domain.Rules.HandDecomposer.CalculateWaits(hand);
+            foreach (int wait in waits)
+            {
+                if (discardedTypes[wait])
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>

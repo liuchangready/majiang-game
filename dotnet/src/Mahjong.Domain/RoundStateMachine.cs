@@ -33,6 +33,7 @@ namespace Mahjong.Domain
         private readonly RoundResult? _result;
         private readonly int _riichiSticks;
         private readonly int _pendingKanDoraCount;
+        private readonly DrawnTileEvidence? _openingDrawnTile;
 
         internal RoundStateMachine(
             RoundSpec spec,
@@ -48,7 +49,8 @@ namespace Mahjong.Domain
             int? riichiSticks = null,
             IReadOnlyList<bool>? riichiDeclared = null,
             IReadOnlyList<RoundMeld>? melds = null,
-            int pendingKanDoraCount = 0)
+            int pendingKanDoraCount = 0,
+            DrawnTileEvidence? openingDrawnTile = null)
         {
             Spec = spec;
             Version = version;
@@ -63,6 +65,7 @@ namespace Mahjong.Domain
             _melds = new ReadOnlyCollection<RoundMeld>(CopyMelds(melds, tiles));
             _riichiSticks = riichiSticks ?? spec.RiichiSticks;
             _pendingKanDoraCount = pendingKanDoraCount;
+            _openingDrawnTile = openingDrawnTile;
             ParentState = parentState;
             if ((phase == RoundPhase.RoundEnd) != (result != null))
             {
@@ -154,6 +157,89 @@ namespace Mahjong.Domain
         /// </summary>
         public int PendingKanDoraCount => _pendingKanDoraCount;
 
+        /// <summary>
+        /// Authoritative opening drawn tile (for example the dealer's initial
+        /// <see cref="DrawSource.DealExtra"/> captured at deal time and preserved across recovery).
+        /// </summary>
+        public DrawnTileEvidence? OpeningDrawnTile => _openingDrawnTile;
+
+        internal RoundStateMachine WithRestoredOpeningDrawnTile(DrawnTileEvidence openingDrawnTile)
+        {
+            if (_openingDrawnTile == openingDrawnTile)
+            {
+                return this;
+            }
+
+            return new RoundStateMachine(
+                Spec,
+                Version,
+                Phase,
+                CurrentSeat,
+                Tiles,
+                Window,
+                _result,
+                _events,
+                ParentState,
+                _scores,
+                _riichiSticks,
+                _riichiDeclared,
+                _melds,
+                _pendingKanDoraCount,
+                openingDrawnTile);
+        }
+
+        /// <summary>
+        /// Returns the opening <see cref="DrawnTileEvidence"/> captured at initial deal (from
+        /// <see cref="CreateDealt"/>, <see cref="RoundActionKind.StartStacking"/>, or checkpoint
+        /// recovery), or falls back to walking the in-memory predecessor chain when available.
+        /// </summary>
+        public DrawnTileEvidence? GetOpeningDrawnTile()
+        {
+            if (_openingDrawnTile.HasValue)
+            {
+                return _openingDrawnTile;
+            }
+
+            DrawnTileEvidence? earliest = null;
+            for (RoundStateMachine? cur = this; cur != null; cur = cur.ParentState)
+            {
+                DrawnTileEvidence? drawn = cur.Tiles.DrawnTile;
+                if (!drawn.HasValue)
+                {
+                    continue;
+                }
+
+                int seat = drawn.Value.Seat;
+                bool hasSeatProgression = false;
+                for (int i = 0; i < cur._events.Count; i++)
+                {
+                    RoundEvent evt = cur._events[i];
+                    if (evt.Seat != seat)
+                    {
+                        continue;
+                    }
+
+                    if (evt.Type == RoundEventType.TileDrawn ||
+                        evt.Type == RoundEventType.RinshanDrawn ||
+                        evt.Type == RoundEventType.TileDiscarded ||
+                        evt.Type == RoundEventType.ChiDeclared ||
+                        evt.Type == RoundEventType.PonDeclared ||
+                        evt.Type == RoundEventType.KanDeclared)
+                    {
+                        hasSeatProgression = true;
+                        break;
+                    }
+                }
+
+                if (!hasSeatProgression)
+                {
+                    earliest = drawn;
+                }
+            }
+
+            return earliest;
+        }
+
         public bool IsRiichi(int seat)
         {
             V5Guard.CheckSeat(seat);
@@ -242,7 +328,8 @@ namespace Mahjong.Domain
                 null,
                 null,
                 Array.Empty<RoundEvent>(),
-                null);
+                null,
+                openingDrawnTile: dealt.DrawnTile);
         }
 
         /// <summary>
@@ -436,7 +523,14 @@ namespace Mahjong.Domain
                 Add(events, RoundEventType.DoraRevealed, -1, dealt.State.DoraIndicators[i], null);
             }
 
-            return Build(dealt.State, RoundPhase.CheatWindow, DealerSeat, null, null, events);
+            return Build(
+                dealt.State,
+                RoundPhase.CheatWindow,
+                DealerSeat,
+                null,
+                null,
+                events,
+                openingDrawnTile: dealt.State.DrawnTile);
         }
 
         internal RoundPreparation PrepareDraw(int seat) => PrepareDraw(seat, null);
@@ -1672,7 +1766,8 @@ namespace Mahjong.Domain
             int? riichiSticks = null,
             IReadOnlyList<bool>? riichiDeclared = null,
             IReadOnlyList<RoundMeld>? melds = null,
-            int? pendingKanDoraCount = null)
+            int? pendingKanDoraCount = null,
+            DrawnTileEvidence? openingDrawnTile = null)
         {
             long nextVersion = checked(Version + 1);
             var allEvents = new List<RoundEvent>(_events.Count + addedEvents.Count);
@@ -1700,7 +1795,8 @@ namespace Mahjong.Domain
                 riichiSticks ?? _riichiSticks,
                 riichiDeclared ?? _riichiDeclared,
                 melds ?? _melds,
-                pendingKanDoraCount ?? _pendingKanDoraCount);
+                pendingKanDoraCount ?? _pendingKanDoraCount,
+                openingDrawnTile ?? GetOpeningDrawnTile());
             return RoundPreparation.Ready(new RoundChange(RoundId, Version, SourceFingerprint, next, committed, result));
         }
 
@@ -1764,7 +1860,8 @@ namespace Mahjong.Domain
                 settlement.RemainingRiichiSticks,
                 _riichiDeclared,
                 _melds,
-                0);
+                0,
+                GetOpeningDrawnTile());
             var change = new RoundChange(RoundId, Version, SourceFingerprint, next, committed, result);
             return RoundPreparation.Ready(change);
         }

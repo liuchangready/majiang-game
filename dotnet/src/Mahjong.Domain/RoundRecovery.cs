@@ -34,6 +34,41 @@ namespace Mahjong.Domain
             IReadOnlyList<bool>? riichiDeclared = null,
             IReadOnlyList<RoundMeld>? melds = null,
             int pendingKanDoraCount = 0)
+            : this(
+                spec,
+                version,
+                phase,
+                currentSeat,
+                tiles,
+                window,
+                result,
+                events,
+                sourceFingerprint,
+                scores,
+                riichiSticks,
+                riichiDeclared,
+                melds,
+                pendingKanDoraCount,
+                openingDrawnTile: null)
+        {
+        }
+
+        public RoundRecoveryState(
+            RoundSpec spec,
+            long version,
+            RoundPhase phase,
+            int currentSeat,
+            TilePositionMap tiles,
+            RoundResponseWindow? window,
+            RoundResult? result,
+            IReadOnlyList<RoundEvent> events,
+            ulong sourceFingerprint,
+            IReadOnlyList<long>? scores,
+            int? riichiSticks,
+            IReadOnlyList<bool>? riichiDeclared,
+            IReadOnlyList<RoundMeld>? melds,
+            int pendingKanDoraCount,
+            DrawnTileEvidence? openingDrawnTile)
         {
             Spec = spec ?? throw new ArgumentNullException(nameof(spec));
             Tiles = tiles ?? throw new ArgumentNullException(nameof(tiles));
@@ -130,6 +165,19 @@ namespace Mahjong.Domain
             Window = window;
             Result = result;
             SourceFingerprint = sourceFingerprint;
+            if (openingDrawnTile.HasValue)
+            {
+                V5Guard.CheckSeat(openingDrawnTile.Value.Seat);
+                if (!Enum.IsDefined(typeof(DrawSource), openingDrawnTile.Value.Source))
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(openingDrawnTile),
+                        openingDrawnTile.Value.Source,
+                        "Unknown opening draw source.");
+                }
+            }
+
+            OpeningDrawnTile = openingDrawnTile;
         }
 
         public RoundSpec Spec { get; }
@@ -159,6 +207,8 @@ namespace Mahjong.Domain
         public int PendingKanDoraCount { get; }
 
         public ulong SourceFingerprint { get; }
+
+        public DrawnTileEvidence? OpeningDrawnTile { get; }
 
         public RoundStateMachine ToStateMachine() => RoundRecovery.Restore(this);
     }
@@ -191,7 +241,28 @@ namespace Mahjong.Domain
                 round.RiichiSticks,
                 round.RiichiDeclared,
                 round.Melds,
-                round.PendingKanDoraCount);
+                round.PendingKanDoraCount,
+                round.OpeningDrawnTile);
+        }
+
+        public static RoundStateMachine WithOpeningDrawnTile(
+            RoundStateMachine round,
+            DrawnTileEvidence openingDrawnTile)
+        {
+            if (round == null)
+            {
+                throw new ArgumentNullException(nameof(round));
+            }
+
+            if (openingDrawnTile.Source != DrawSource.DealExtra ||
+                openingDrawnTile.Seat != round.Spec.DealerSeat)
+            {
+                throw new ArgumentException(
+                    "Restored opening drawn tile must match the dealer's initial DealExtra.",
+                    nameof(openingDrawnTile));
+            }
+
+            return round.WithRestoredOpeningDrawnTile(openingDrawnTile);
         }
 
         public static RoundStateMachine Restore(RoundRecoveryState state)
@@ -228,7 +299,8 @@ namespace Mahjong.Domain
                 state.RiichiSticks,
                 state.RiichiDeclared,
                 state.Melds,
-                state.PendingKanDoraCount);
+                state.PendingKanDoraCount,
+                state.OpeningDrawnTile);
 
             if (restored.SourceFingerprint != state.SourceFingerprint)
             {
@@ -555,9 +627,45 @@ namespace Mahjong.Domain
     {
         public const int FormatVersion = 2;
         private const int ConfirmedDrawFormatVersion = 3;
+        public const int OpeningDrawFormatVersion = 4;
         private const int Magic = 0x4D4A5231; // MJR1
 
-        public static byte[] Encode(RoundRecoveryState state)
+        public static int ReadFormatVersion(byte[] payload)
+        {
+            if (payload == null || payload.Length < 8)
+            {
+                throw new InvalidDataException("Round recovery payload is empty or truncated.");
+            }
+
+            using (var stream = new MemoryStream(payload, writable: false))
+            using (var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true))
+            {
+                if (reader.ReadInt32() != Magic)
+                {
+                    throw new InvalidDataException("Round recovery payload magic is invalid.");
+                }
+
+                int version = reader.ReadInt32();
+                if (version != FormatVersion &&
+                    version != ConfirmedDrawFormatVersion &&
+                    version != OpeningDrawFormatVersion)
+                {
+                    throw new InvalidDataException("Unsupported round recovery schema " + version + ".");
+                }
+
+                return version;
+            }
+        }
+
+        public static byte[] Encode(RoundRecoveryState state) => EncodeCore(state, allowOpeningFormat: true);
+
+        /// <summary>
+        /// Encodes using pre-v4 legacy format (v2 or v3), omitting <see cref="RoundRecoveryState.OpeningDrawnTile"/>,
+        /// strictly for verifying/preserving already-committed v2/v3 recovery baselines across upgrade.
+        /// </summary>
+        public static byte[] EncodeLegacy(RoundRecoveryState state) => EncodeCore(state, allowOpeningFormat: false);
+
+        private static byte[] EncodeCore(RoundRecoveryState state, bool allowOpeningFormat)
         {
             if (state == null)
             {
@@ -568,7 +676,15 @@ namespace Mahjong.Domain
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
-                writer.Write(state.Spec.ConfirmSeatZeroDraw ? ConfirmedDrawFormatVersion : FormatVersion);
+                int formatVersion = allowOpeningFormat && state.OpeningDrawnTile.HasValue
+                    ? OpeningDrawFormatVersion
+                    : (state.Spec.ConfirmSeatZeroDraw ? ConfirmedDrawFormatVersion : FormatVersion);
+                writer.Write(formatVersion);
+                if (formatVersion == OpeningDrawFormatVersion)
+                {
+                    writer.Write(state.Spec.ConfirmSeatZeroDraw);
+                }
+
                 WriteSpec(writer, state.Spec);
                 writer.Write(state.Version);
                 writer.Write((byte)state.Phase);
@@ -605,6 +721,11 @@ namespace Mahjong.Domain
                     WriteEvent(writer, state.Events[i]);
                 }
 
+                if (formatVersion == OpeningDrawFormatVersion)
+                {
+                    WriteDrawn(writer, state.OpeningDrawnTile);
+                }
+
                 writer.Write(state.SourceFingerprint);
                 writer.Flush();
                 return stream.ToArray();
@@ -627,12 +748,17 @@ namespace Mahjong.Domain
                 }
 
                 int version = reader.ReadInt32();
-                if (version != FormatVersion && version != ConfirmedDrawFormatVersion)
+                if (version != FormatVersion &&
+                    version != ConfirmedDrawFormatVersion &&
+                    version != OpeningDrawFormatVersion)
                 {
                     throw new InvalidDataException("Unsupported round recovery schema " + version + ".");
                 }
 
-                RoundSpec spec = ReadSpec(reader, version == ConfirmedDrawFormatVersion);
+                bool confirmSeatZeroDraw = version == OpeningDrawFormatVersion
+                    ? reader.ReadBoolean()
+                    : version == ConfirmedDrawFormatVersion;
+                RoundSpec spec = ReadSpec(reader, confirmSeatZeroDraw);
                 long roundVersion = reader.ReadInt64();
                 byte phaseByte = reader.ReadByte();
                 if (!Enum.IsDefined(typeof(RoundPhase), phaseByte))
@@ -705,6 +831,10 @@ namespace Mahjong.Domain
                     events.Add(value);
                 }
 
+                DrawnTileEvidence? openingDrawnTile = version == OpeningDrawFormatVersion
+                    ? ReadDrawn(reader)
+                    : null;
+
                 ulong fingerprint = reader.ReadUInt64();
                 if (stream.Position != payload.Length)
                 {
@@ -725,7 +855,8 @@ namespace Mahjong.Domain
                     riichiSticks,
                     riichiDeclared,
                     melds,
-                    pendingKanDora);
+                    pendingKanDora,
+                    openingDrawnTile);
             }
         }
 

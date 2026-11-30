@@ -49,7 +49,8 @@ namespace Mahjong.TableRuntime
             long recoveryGeneration = 0L,
             OwnerEpoch ownerEpoch = default,
             ScoredCheatVisibleContext? visibleContext = null,
-            int spentThisRound = 0)
+            int spentThisRound = 0,
+            AiEncodingTableContext? encodingContext = null)
         {
             View = view ?? throw new ArgumentNullException(nameof(view));
             if (plans == null)
@@ -73,6 +74,7 @@ namespace Mahjong.TableRuntime
             OwnerEpoch = ownerEpoch;
             VisibleContext = visibleContext;
             SpentThisRound = spentThisRound < 0 ? 0 : spentThisRound;
+            EncodingContext = encodingContext;
         }
 
         public AiCheatOpportunity View { get; }
@@ -102,6 +104,12 @@ namespace Mahjong.TableRuntime
         public ScoredCheatVisibleContext? VisibleContext { get; }
 
         public int SpentThisRound { get; }
+
+        /// <summary>
+        /// Companion read-only table context captured atomically alongside <see cref="View"/>
+        /// and <see cref="VisibleContext"/> for M2-02 feature encoding.
+        /// </summary>
+        public AiEncodingTableContext? EncodingContext { get; }
 
         public IReadOnlyList<TableAiCheatPlan> Plans => _plans;
 
