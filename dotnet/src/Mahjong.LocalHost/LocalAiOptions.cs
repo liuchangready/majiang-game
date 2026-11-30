@@ -25,6 +25,12 @@ namespace Mahjong.LocalHost
         /// </summary>
         public const string ScoredCheatBasic = AiProfileIds.ScoredCheatBasic;
 
+        /// <summary>
+        /// Model-backed policy scheduled asynchronously outside the actor via <see cref="IModelInferenceSession"/>,
+        /// with monotonic soft-budgeting and staged fallbacks.
+        /// </summary>
+        public const string ModelInference = AiProfileIds.ModelInference;
+
         public static bool IsKnown(string? profileId) => AiProfileIds.IsBuiltIn(profileId);
     }
 
@@ -75,6 +81,16 @@ namespace Mahjong.LocalHost
         /// </summary>
         public string FallbackProfileId { get; set; } = LocalAiProfiles.Basic;
 
+        /// <summary>
+        /// Optional pure-managed model inference session injected by the host/composition root.
+        /// </summary>
+        public IModelInferenceSession? ModelSession { get; set; }
+
+        /// <summary>
+        /// Optional configuration for the bounded asynchronous inference scheduler.
+        /// </summary>
+        public AiInferenceSchedulerOptions? InferenceScheduler { get; set; }
+
         internal void Validate()
         {
             if (MaxSpendPerRound < 0 || ReservePoints < 0)
@@ -83,6 +99,8 @@ namespace Mahjong.LocalHost
                     LocalTableErrorKind.InvalidOptions,
                     "AI cheat budget and reserve must be non-negative.");
             }
+
+            InferenceScheduler?.Validate();
 
             if (SeatProfiles != null)
             {
@@ -174,7 +192,9 @@ namespace Mahjong.LocalHost
                 TakeoverMaySpend = TakeoverMaySpend,
                 SeatProfiles = clonedSeats,
                 TakeoverProfile = TakeoverProfile,
-                FallbackProfileId = FallbackProfileId
+                FallbackProfileId = FallbackProfileId,
+                ModelSession = ModelSession,
+                InferenceScheduler = InferenceScheduler?.Clone()
             };
         }
 

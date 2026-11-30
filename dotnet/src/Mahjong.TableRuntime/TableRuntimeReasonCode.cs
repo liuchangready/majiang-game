@@ -15,6 +15,7 @@ namespace Mahjong.TableRuntime
         public const string StaleDecision = "STALE_DECISION";
         public const string DeadlineExpired = "DEADLINE_EXPIRED";
         public const string RoundMismatch = "ROUND_MISMATCH";
+        public const string SeatMismatch = "SEAT_MISMATCH";
         public const string MailboxFull = "MAILBOX_FULL";
         public const string ActorClosed = "ACTOR_CLOSED";
         public const string LeaseLost = "LEASE_LOST";

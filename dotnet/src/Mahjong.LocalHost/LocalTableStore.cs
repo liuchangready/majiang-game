@@ -5,7 +5,9 @@ using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Mahjong.Ai;
 using Mahjong.Contracts;
+using Mahjong.Domain;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -24,6 +26,10 @@ namespace Mahjong.LocalHost
         private const string BackupSuffix = ".save.prev";
         private const string TempSuffix = ".save.tmp.";
         private const string LockSuffix = ".lock";
+        private const string AiPendingSuffix = ".ai-pending";
+        private const string AiPendingBackupSuffix = ".ai-pending.prev";
+        private const uint AiPendingMagic = 0x4D4A4150;
+        private const int AiPendingFormatVersion = 2;
 
         private readonly object _gate = new object();
         private readonly LocalTableHostOptions _options;
@@ -33,7 +39,13 @@ namespace Mahjong.LocalHost
         private readonly string _primaryPath;
         private readonly string _backupPath;
         private readonly string _lockPath;
+        private readonly string _aiPendingPath;
+        private readonly string _aiPendingBackupPath;
         private readonly ILocalFileSystem _files;
+        private readonly Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding> _aiPendingBindings =
+            new Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding>();
+        private ulong _aiPendingGeneration;
+        private bool _aiPendingLoaded;
 
         private InMemoryTableStore? _inner;
         private InMemoryRequestScopeAuthority? _scopes;
@@ -64,6 +76,8 @@ namespace Mahjong.LocalHost
             _primaryPath = Path.Combine(saveDirectory, options.RoomId + SaveSuffix);
             _backupPath = Path.Combine(saveDirectory, options.RoomId + BackupSuffix);
             _lockPath = Path.Combine(saveDirectory, options.RoomId + LockSuffix);
+            _aiPendingPath = Path.Combine(saveDirectory, options.RoomId + AiPendingSuffix);
+            _aiPendingBackupPath = Path.Combine(saveDirectory, options.RoomId + AiPendingBackupSuffix);
         }
 
         public bool Exists => _save != null;
@@ -110,6 +124,495 @@ namespace Mahjong.LocalHost
                 return _scopes!.Issue(accountId, role, roomId, issuedAtUtcMs, expiresAtUtcMs, scopeId);
             }
         }
+
+        internal IReadOnlyList<AiWindowBinding> LoadAiPendingBindings()
+        {
+            lock (_gate)
+            {
+                EnsureAiPendingLoadedLocked();
+                if (_aiPendingBindings.Count == 0)
+                {
+                    return Array.Empty<AiWindowBinding>();
+                }
+
+                var result = new List<AiWindowBinding>(_aiPendingBindings.Count);
+                foreach (AiWindowBinding binding in _aiPendingBindings.Values)
+                {
+                    result.Add(binding);
+                }
+
+                return result;
+            }
+        }
+
+        internal void SaveAiPendingBinding(AiWindowBinding binding)
+        {
+            if (binding == null)
+            {
+                throw new ArgumentNullException(nameof(binding));
+            }
+
+            if (!string.Equals(binding.SessionId, _options.RoomId, StringComparison.Ordinal))
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.InvalidOptions,
+                    "Cannot persist AI pending binding for a different room session.");
+            }
+
+            lock (_gate)
+            {
+                EnsureAiPendingWritableLocked();
+                EnsureAiPendingLoadedLocked();
+                var nextBindings = new Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding>(_aiPendingBindings);
+                nextBindings[(binding.Seat, binding.WindowKind)] = binding;
+                ulong nextGen = checked(_aiPendingGeneration + 1UL);
+                PersistAiPendingLocked(nextBindings, nextGen);
+            }
+        }
+
+        internal void RemoveAiPendingBinding(int seat, AiEncodingWindowKind kind)
+        {
+            lock (_gate)
+            {
+                EnsureAiPendingWritableLocked();
+                EnsureAiPendingLoadedLocked();
+                if (!_aiPendingBindings.ContainsKey((seat, kind)))
+                {
+                    return;
+                }
+
+                var nextBindings = new Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding>(_aiPendingBindings);
+                nextBindings.Remove((seat, kind));
+                ulong nextGen = checked(_aiPendingGeneration + 1UL);
+                PersistAiPendingLocked(nextBindings, nextGen);
+            }
+        }
+
+        private void EnsureAiPendingWritableLocked()
+        {
+            if (_disposed || _faulted)
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.Unavailable,
+                    "The local table store is faulted or disposed.");
+            }
+
+            if (!_leaseAcquired)
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.LeaseConflict,
+                    "Cannot mutate persisted AI pending bindings without an active local lease.");
+            }
+        }
+
+        private void EnsureAiPendingLoadedLocked()
+        {
+            if (_aiPendingLoaded)
+            {
+                return;
+            }
+
+            _aiPendingBindings.Clear();
+            _aiPendingGeneration = 0UL;
+            bool primaryExists = _files.FileExists(_aiPendingPath);
+            bool backupExists = _files.FileExists(_aiPendingBackupPath);
+            if (!primaryExists && !backupExists)
+            {
+                _aiPendingLoaded = true;
+                return;
+            }
+
+            if (!primaryExists)
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.CorruptState,
+                    "The primary AI pending sidecar is missing while a previous backup exists.");
+            }
+
+            if (!TryLoadAiPendingFile(_aiPendingPath, out ulong primaryGen, out List<AiWindowBinding>? entries) ||
+                !ValidateAiPendingEntries(entries!))
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.CorruptState,
+                    "The latest AI pending sidecar is corrupt or unreadable; older backup cannot prove completeness.");
+            }
+
+            if (backupExists &&
+                TryLoadAiPendingFile(_aiPendingBackupPath, out ulong backupGen, out _) &&
+                backupGen > primaryGen)
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.CorruptState,
+                    "The primary AI pending sidecar generation predates its backup.");
+            }
+
+            AddLoadedAiPendingEntriesLocked(entries!);
+            _aiPendingGeneration = primaryGen;
+            _aiPendingLoaded = true;
+        }
+
+        private bool ValidateAiPendingEntries(List<AiWindowBinding> entries)
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                AiWindowBinding b = entries[i];
+                if (!string.Equals(b.SessionId, _options.RoomId, StringComparison.Ordinal) ||
+                    b.Seat < 0 ||
+                    b.Seat >= 4 ||
+                    !Enum.IsDefined(typeof(AiEncodingWindowKind), b.WindowKind) ||
+                    !Enum.IsDefined(typeof(RoundPhase), b.Phase))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private void AddLoadedAiPendingEntriesLocked(List<AiWindowBinding> entries)
+        {
+            for (int i = 0; i < entries.Count; i++)
+            {
+                AiWindowBinding binding = entries[i];
+                _aiPendingBindings[(binding.Seat, binding.WindowKind)] = binding;
+            }
+        }
+
+        private bool TryLoadAiPendingFile(string path, out ulong generation, out List<AiWindowBinding>? entries)
+        {
+            generation = 0UL;
+            entries = null;
+            try
+            {
+                byte[] raw = _files.ReadAllBytes(path);
+                return TryDecodeAiPending(raw, out generation, out entries);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void PersistAiPendingLocked(
+            Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding> nextBindings,
+            ulong nextGen)
+        {
+            _files.CreateDirectory(_saveDirectory);
+            byte[] encoded = EncodeAiPending(nextGen, nextBindings.Values);
+            string tmp = NewTempPath();
+            bool installAttempted = false;
+            try
+            {
+                WriteTemporary(tmp, encoded);
+                installAttempted = true;
+                if (!_files.FileExists(_aiPendingPath))
+                {
+                    _files.Move(tmp, _aiPendingPath);
+                }
+                else
+                {
+                    int retries = 0;
+                    while (true)
+                    {
+                        try
+                        {
+                            _files.Replace(tmp, _aiPendingPath, _aiPendingBackupPath);
+                            break;
+                        }
+                        catch (Exception exception) when (
+                            exception.HResult == UnableToRemoveReplacedHResult &&
+                            retries < MaxBackupRotationRetries)
+                        {
+                            Thread.Sleep(25 << retries);
+                            retries++;
+                        }
+                    }
+                }
+
+                _aiPendingBindings.Clear();
+                foreach (KeyValuePair<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding> pair in nextBindings)
+                {
+                    _aiPendingBindings[pair.Key] = pair.Value;
+                }
+
+                _aiPendingGeneration = nextGen;
+                _aiPendingLoaded = true;
+            }
+            catch (Exception exception)
+            {
+                TryDelete(tmp);
+                if (!installAttempted)
+                {
+                    throw new LocalTableException(
+                        LocalTableErrorKind.Unavailable,
+                        "AI pending sidecar write failed before durable install.",
+                        exception);
+                }
+
+                _aiPendingLoaded = false;
+                _aiPendingBindings.Clear();
+                _aiPendingGeneration = 0UL;
+
+                bool diskPrimaryExists = _files.FileExists(_aiPendingPath);
+                if (diskPrimaryExists &&
+                    TryLoadAiPendingFile(_aiPendingPath, out ulong diskGen, out List<AiWindowBinding>? diskEntries) &&
+                    ValidateAiPendingEntries(diskEntries!))
+                {
+                    AddLoadedAiPendingEntriesLocked(diskEntries!);
+                    _aiPendingGeneration = diskGen;
+                    _aiPendingLoaded = true;
+                    if (diskGen == nextGen)
+                    {
+                        throw new LocalTableException(
+                            LocalTableErrorKind.Unavailable,
+                            "AI pending sidecar install succeeded on disk but reported a post-install failure (outcome ambiguous).",
+                            exception);
+                    }
+
+                    throw new LocalTableException(
+                        LocalTableErrorKind.Unavailable,
+                        "AI pending sidecar install failed before replacing primary.",
+                        exception);
+                }
+
+                if (!diskPrimaryExists && !_files.FileExists(_aiPendingBackupPath))
+                {
+                    _aiPendingLoaded = true;
+                    throw new LocalTableException(
+                        LocalTableErrorKind.Unavailable,
+                        "AI pending sidecar first install failed before writing primary.",
+                        exception);
+                }
+
+                throw new LocalTableException(
+                    LocalTableErrorKind.CorruptState,
+                    "AI pending sidecar state on disk is corrupt or unreadable after install failure.",
+                    exception);
+            }
+        }
+
+        private static byte[] EncodeAiPending(ulong generation, IEnumerable<AiWindowBinding> bindings)
+        {
+            var list = new List<AiWindowBinding>();
+            foreach (AiWindowBinding item in bindings)
+            {
+                list.Add(item);
+            }
+
+            byte[] payload;
+            using (var payloadStream = new MemoryStream())
+            using (var pw = new BinaryWriter(payloadStream))
+            {
+                pw.Write(generation);
+                pw.Write(list.Count);
+                for (int i = 0; i < list.Count; i++)
+                {
+                    AiWindowBinding b = list[i];
+                    pw.Write(b.SessionId);
+                    pw.Write(b.RoundId);
+                    pw.Write(b.Seat);
+                    pw.Write((byte)b.WindowKind);
+                    pw.Write((byte)b.Phase);
+                    pw.Write(b.StateVersion.Value);
+                    pw.Write(b.ControlEpoch);
+                    pw.Write(b.OwnerEpoch.Value);
+                    pw.Write(b.RecoveryGeneration);
+                    WriteNullableString(pw, b.DecisionId);
+                    WriteNullableString(pw, b.OfferId);
+                    WriteNullableString(pw, b.WindowId);
+                    WriteNullableInt64(pw, b.DecisionDeadlineMillis);
+                    WriteNullableInt64(pw, b.OfferDeadlineMillis);
+                    pw.Write(b.AllowTakeoverPaidCheats);
+                    WriteNullableString(pw, b.ScopeId.HasValue ? b.ScopeId.Value.Value : null);
+                    WriteNullableString(pw, b.RequestId.HasValue ? b.RequestId.Value.Value : null);
+                    WriteNullableString(pw, b.Api);
+                    bool hasDigest = b.PayloadSha256.HasValue && !b.PayloadSha256.Value.IsEmpty;
+                    pw.Write(hasDigest);
+                    if (hasDigest)
+                    {
+                        byte[] digestBytes = b.PayloadSha256!.Value.ToArray();
+                        pw.Write(digestBytes.Length);
+                        pw.Write(digestBytes);
+                    }
+                }
+
+                pw.Flush();
+                payload = payloadStream.ToArray();
+            }
+
+            byte[] sha = TablePayloadSha256.Compute(payload).ToArray();
+            using var outer = new MemoryStream();
+            using (var ow = new BinaryWriter(outer))
+            {
+                ow.Write(AiPendingMagic);
+                ow.Write(AiPendingFormatVersion);
+                ow.Write(payload.Length);
+                ow.Write(sha.Length);
+                ow.Write(sha);
+                ow.Write(payload);
+                ow.Flush();
+            }
+
+            return outer.ToArray();
+        }
+
+        private static bool TryDecodeAiPending(byte[] raw, out ulong generation, out List<AiWindowBinding>? entries)
+        {
+            generation = 0UL;
+            entries = null;
+            if (raw == null || raw.Length < 16)
+            {
+                return false;
+            }
+
+            try
+            {
+                using var ms = new MemoryStream(raw, writable: false);
+                using var br = new BinaryReader(ms);
+                uint magic = br.ReadUInt32();
+                int version = br.ReadInt32();
+                int payloadLen = br.ReadInt32();
+                int shaLen = br.ReadInt32();
+                if (magic != AiPendingMagic || version != AiPendingFormatVersion || payloadLen < 0 || shaLen != TablePayloadSha256.SizeBytes)
+                {
+                    return false;
+                }
+
+                byte[] expectedSha = br.ReadBytes(shaLen);
+                byte[] payload = br.ReadBytes(payloadLen);
+                if (expectedSha.Length != shaLen || payload.Length != payloadLen || ms.Position != ms.Length)
+                {
+                    return false;
+                }
+
+                byte[] actualSha = TablePayloadSha256.Compute(payload).ToArray();
+                if (!actualSha.AsSpan().SequenceEqual(expectedSha))
+                {
+                    return false;
+                }
+
+                using var pms = new MemoryStream(payload, writable: false);
+                using var pr = new BinaryReader(pms);
+                generation = pr.ReadUInt64();
+                if (generation == 0UL)
+                {
+                    return false;
+                }
+
+                int count = pr.ReadInt32();
+                if (count < 0 || count > 64)
+                {
+                    return false;
+                }
+
+                var list = new List<AiWindowBinding>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    string sessionId = pr.ReadString();
+                    string roundId = pr.ReadString();
+                    int seat = pr.ReadInt32();
+                    var kind = (AiEncodingWindowKind)pr.ReadByte();
+                    var phase = (RoundPhase)pr.ReadByte();
+                    var stateVersion = new StateVersion(pr.ReadUInt64());
+                    long controlEpoch = pr.ReadInt64();
+                    var ownerEpoch = new OwnerEpoch(pr.ReadUInt64());
+                    long recoveryGen = pr.ReadInt64();
+                    string? decisionId = ReadNullableString(pr);
+                    string? offerId = ReadNullableString(pr);
+                    string? windowId = ReadNullableString(pr);
+                    long? decisionDeadline = ReadNullableInt64(pr);
+                    long? offerDeadline = ReadNullableInt64(pr);
+                    bool allowTakeoverPaidCheats = pr.ReadBoolean();
+                    string? scopeStr = ReadNullableString(pr);
+                    string? reqStr = ReadNullableString(pr);
+                    string? api = ReadNullableString(pr);
+                    bool hasDigest = pr.ReadBoolean();
+                    TablePayloadSha256? digest = null;
+                    if (hasDigest)
+                    {
+                        int digestLen = pr.ReadInt32();
+                        if (digestLen != TablePayloadSha256.SizeBytes)
+                        {
+                            return false;
+                        }
+
+                        byte[] digestBytes = pr.ReadBytes(digestLen);
+                        if (digestBytes.Length != digestLen)
+                        {
+                            return false;
+                        }
+
+                        digest = new TablePayloadSha256(digestBytes);
+                    }
+
+                    list.Add(new AiWindowBinding(
+                        sessionId,
+                        roundId,
+                        seat,
+                        kind,
+                        phase,
+                        stateVersion,
+                        controlEpoch,
+                        ownerEpoch,
+                        recoveryGen,
+                        decisionId,
+                        offerId,
+                        windowId,
+                        decisionDeadline,
+                        offerDeadline,
+                        allowTakeoverPaidCheats,
+                        string.IsNullOrEmpty(scopeStr) ? null : new RequestScopeId(scopeStr!),
+                        string.IsNullOrEmpty(reqStr) ? null : new RequestId(reqStr!),
+                        api,
+                        digest));
+                }
+
+                if (pms.Position != pms.Length)
+                {
+                    return false;
+                }
+
+                entries = list;
+                return true;
+            }
+            catch
+            {
+                entries = null;
+                return false;
+            }
+        }
+
+        private static void WriteNullableString(BinaryWriter writer, string? value)
+        {
+            if (value == null)
+            {
+                writer.Write(false);
+            }
+            else
+            {
+                writer.Write(true);
+                writer.Write(value);
+            }
+        }
+
+        private static string? ReadNullableString(BinaryReader reader) =>
+            reader.ReadBoolean() ? reader.ReadString() : null;
+
+        private static void WriteNullableInt64(BinaryWriter writer, long? value)
+        {
+            if (value.HasValue)
+            {
+                writer.Write(true);
+                writer.Write(value.Value);
+            }
+            else
+            {
+                writer.Write(false);
+            }
+        }
+
+        private static long? ReadNullableInt64(BinaryReader reader) =>
+            reader.ReadBoolean() ? reader.ReadInt64() : (long?)null;
 
         public static async ValueTask<LocalTableStore> OpenAsync(
             LocalTableHostOptions options,
