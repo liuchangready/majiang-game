@@ -239,7 +239,7 @@ namespace Mahjong.Domain.Rules
         public bool IsChiihou { get; }
     }
 
-    internal static class TileFacts
+    public static class TileFacts
     {
         /// <summary>V4 dora indicator cycle, expressed on the 34 type indices.</summary>
         public static int DoraIndicatorTarget(int typeIndex)

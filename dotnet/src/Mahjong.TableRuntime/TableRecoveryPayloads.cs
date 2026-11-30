@@ -35,6 +35,79 @@ namespace Mahjong.TableRuntime
             IReadOnlyList<TableEventRecord>? committedHistory = null,
             IReadOnlyList<TableCommandBinding>? committedCommandBindings = null)
         {
+            return CreateCore(
+                roomId,
+                round,
+                stateVersion,
+                lastEventSeq,
+                control,
+                timing,
+                rulesetVersion,
+                bootId,
+                utcNowMs,
+                cheat,
+                committedFactsPayload,
+                timingVersion,
+                capturedMonotonicMillis,
+                committedHistory,
+                committedCommandBindings,
+                useLegacyRoundEncoding: false);
+        }
+
+        internal static TableCheckpoint CreateLegacyEncoded(
+            string roomId,
+            RoundStateMachine round,
+            StateVersion stateVersion,
+            EventSeq lastEventSeq,
+            TableControlCheckpoint control,
+            TableTimingCheckpoint timing,
+            int rulesetVersion,
+            string bootId,
+            ulong utcNowMs,
+            TableCheatLedgerCheckpoint? cheat = null,
+            byte[]? committedFactsPayload = null,
+            long timingVersion = 1L,
+            long capturedMonotonicMillis = 0L,
+            IReadOnlyList<TableEventRecord>? committedHistory = null,
+            IReadOnlyList<TableCommandBinding>? committedCommandBindings = null)
+        {
+            return CreateCore(
+                roomId,
+                round,
+                stateVersion,
+                lastEventSeq,
+                control,
+                timing,
+                rulesetVersion,
+                bootId,
+                utcNowMs,
+                cheat,
+                committedFactsPayload,
+                timingVersion,
+                capturedMonotonicMillis,
+                committedHistory,
+                committedCommandBindings,
+                useLegacyRoundEncoding: true);
+        }
+
+        private static TableCheckpoint CreateCore(
+            string roomId,
+            RoundStateMachine round,
+            StateVersion stateVersion,
+            EventSeq lastEventSeq,
+            TableControlCheckpoint control,
+            TableTimingCheckpoint timing,
+            int rulesetVersion,
+            string bootId,
+            ulong utcNowMs,
+            TableCheatLedgerCheckpoint? cheat,
+            byte[]? committedFactsPayload,
+            long timingVersion,
+            long capturedMonotonicMillis,
+            IReadOnlyList<TableEventRecord>? committedHistory,
+            IReadOnlyList<TableCommandBinding>? committedCommandBindings,
+            bool useLegacyRoundEncoding)
+        {
             if (round == null)
             {
                 throw new ArgumentNullException(nameof(round));
@@ -50,7 +123,10 @@ namespace Mahjong.TableRuntime
                 throw new ArgumentNullException(nameof(timing));
             }
 
-            byte[] state = RoundRecoveryCodec.Encode(RoundRecovery.Capture(round));
+            RoundRecoveryState capturedRound = RoundRecovery.Capture(round);
+            byte[] state = useLegacyRoundEncoding
+                ? RoundRecoveryCodec.EncodeLegacy(capturedRound)
+                : RoundRecoveryCodec.Encode(capturedRound);
             TablePayloadSha256 stateHash = TablePayloadSha256.Compute(state);
             byte[] controlBytes = TableControlCheckpointCodec.Encode(control);
             TablePayloadSha256 controlHash = TablePayloadSha256.Compute(controlBytes);
@@ -73,7 +149,8 @@ namespace Mahjong.TableRuntime
                     committedCommandBindings ??
                     throw new ArgumentException(
                         "Committed history requires independent command binding evidence.",
-                        nameof(committedCommandBindings)));
+                        nameof(committedCommandBindings)),
+                    useLegacyRoundEncoding ? capturedRound.OpeningDrawnTile : null);
             TablePayloadSha256? bindingHash = bindingBytes == null
                 ? (TablePayloadSha256?)null
                 : TablePayloadSha256.Compute(bindingBytes);

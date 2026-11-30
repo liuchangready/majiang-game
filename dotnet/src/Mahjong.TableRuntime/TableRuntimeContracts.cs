@@ -1343,6 +1343,8 @@ namespace Mahjong.TableRuntime
 
         public string CurrentBootId { get; }
 
+        internal bool UsesLegacyStateEncoding { get; set; }
+
         public bool BootChanged => !string.Equals(PreviousBootId, CurrentBootId, StringComparison.Ordinal);
 
         /// <summary>Host-owned committed facts persisted with the checkpoint; installed via the sink.</summary>
