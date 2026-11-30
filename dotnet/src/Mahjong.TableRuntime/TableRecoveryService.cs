@@ -374,6 +374,7 @@ namespace Mahjong.TableRuntime
             CheatState? cheat = null;
             IReadOnlyList<TableEventRecord> checkpointHistory = Array.Empty<TableEventRecord>();
             IReadOnlyList<TableCommandBinding> checkpointBindings = Array.Empty<TableCommandBinding>();
+            DrawnTileEvidence? companionOpeningDraw = null;
             try
             {
                 if (TablePayloadSha256.Compute(checkpoint.ControlPayload) != checkpoint.ControlPayloadSha256 ||
@@ -441,7 +442,12 @@ namespace Mahjong.TableRuntime
                 if (checkpoint.StateVersion.Value > 0)
                 {
                     checkpointBindings = TableCommandBindingsCodec.Decode(
-                        checkpoint.CommittedCommandBindingsPayload!);
+                        checkpoint.CommittedCommandBindingsPayload!,
+                        out companionOpeningDraw);
+                    if (companionOpeningDraw.HasValue)
+                    {
+                        round = RoundRecovery.WithOpeningDrawnTile(round, companionOpeningDraw.Value);
+                    }
                 }
 
                 if (checkpoint.CheatPayload != null)
@@ -514,6 +520,11 @@ namespace Mahjong.TableRuntime
             if (commands.Count > 0)
             {
                 round = RoundRecovery.Restore(RoundRecoveryCodec.Decode(checkpoint.StatePayload));
+                if (companionOpeningDraw.HasValue)
+                {
+                    round = RoundRecovery.WithOpeningDrawnTile(round, companionOpeningDraw.Value);
+                }
+
                 cheat = cheatCheckpoint?.RestoreCheatState();
             }
             try
@@ -591,7 +602,8 @@ namespace Mahjong.TableRuntime
                     exception.GetType().Name + ": " + exception.Message);
             }
 
-            byte[] finalPayload = RoundRecoveryCodec.Encode(RoundRecovery.Capture(round));
+            RoundRecoveryState finalCaptured = RoundRecovery.Capture(round);
+            byte[] finalPayload = RoundRecoveryCodec.Encode(finalCaptured);
             TablePayloadSha256 finalHash = TablePayloadSha256.Compute(finalPayload);
             if (fullHistory.Count > 0 &&
                 fullHistory[fullHistory.Count - 1].Seq != state.LastEventSeq)
@@ -600,11 +612,36 @@ namespace Mahjong.TableRuntime
                     TableRuntimeReasonCode.RecoveryEventGap,
                     "Reconstructed committed history does not end at table_state.last_event_seq.");
             }
-            if (round.SourceFingerprint != state.StateFingerprint || finalHash != state.StateHash)
+            if (round.SourceFingerprint != state.StateFingerprint)
             {
                 return TableRecoveryResult.Failed(
                     TableRuntimeReasonCode.RecoveryStateHashMismatch,
                     "Recovered state fingerprint/hash does not match table_state.");
+            }
+
+            bool recoveredLegacyStateEncoding = false;
+            TablePayloadSha256 verifiedStateHash = finalHash;
+            if (finalHash != state.StateHash)
+            {
+                int baseCheckpointFormat = RoundRecoveryCodec.ReadFormatVersion(checkpoint.StatePayload);
+                if (baseCheckpointFormat < RoundRecoveryCodec.OpeningDrawFormatVersion &&
+                    round.OpeningDrawnTile.HasValue)
+                {
+                    byte[] legacyPayload = RoundRecoveryCodec.EncodeLegacy(finalCaptured);
+                    TablePayloadSha256 legacyHash = TablePayloadSha256.Compute(legacyPayload);
+                    if (legacyHash == state.StateHash)
+                    {
+                        recoveredLegacyStateEncoding = true;
+                        verifiedStateHash = legacyHash;
+                    }
+                }
+
+                if (!recoveredLegacyStateEncoding)
+                {
+                    return TableRecoveryResult.Failed(
+                        TableRuntimeReasonCode.RecoveryStateHashMismatch,
+                        "Recovered state fingerprint/hash does not match table_state.");
+                }
             }
 
             if (state.CheatBound)
@@ -970,7 +1007,10 @@ namespace Mahjong.TableRuntime
                 currentBootId: options.BootId,
                 cheatBound: state.CheatBound,
                 cheatVersion: state.CheatVersion,
-                cheatFingerprint: state.CheatFingerprint);
+                cheatFingerprint: state.CheatFingerprint)
+            {
+                UsesLegacyStateEncoding = recoveredLegacyStateEncoding
+            };
 
             var report = new TableRecoveryReport(
                 roomId,
@@ -980,7 +1020,7 @@ namespace Mahjong.TableRuntime
                 replayedEvents,
                 state.StateVersion,
                 state.LastEventSeq,
-                finalHash,
+                verifiedStateHash,
                 round.SourceFingerprint,
                 downtime,
                 adjustedGrace,

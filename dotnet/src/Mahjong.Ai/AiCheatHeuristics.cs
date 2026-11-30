@@ -68,28 +68,26 @@ namespace Mahjong.Ai
                 throw new ArgumentNullException(nameof(hand));
             }
 
+            CountTileRelations(tile, hand, out int sameTypeCount, out int near, out int far);
+            return ScoreFromCounts(tile, sameTypeCount, near, far);
+        }
+
+        /// <summary>Zero-allocation span overload for internal feature encoding.</summary>
+        internal static int TileValue(TileId tile, ReadOnlySpan<TileId> hand)
+        {
             var sameTypeCount = 0;
-            for (int i = 0; i < hand.Count; i++)
+            var near = 0;
+            var far = 0;
+            for (int i = 0; i < hand.Length; i++)
             {
-                if (hand[i].SameType(tile))
+                TileId other = hand[i];
+                if (other.SameType(tile))
                 {
                     sameTypeCount++;
                 }
-            }
 
-            var value = sameTypeCount >= 3 ? 18 : sameTypeCount == 2 ? 10 : 0;
-            if (tile.IsNumberTile)
-            {
-                var near = 0;
-                var far = 0;
-                for (int i = 0; i < hand.Count; i++)
+                if (tile.IsNumberTile && other.Suit == tile.Suit)
                 {
-                    TileId other = hand[i];
-                    if (other.Suit != tile.Suit)
-                    {
-                        continue;
-                    }
-
                     int distance = Math.Abs(other.Rank - tile.Rank);
                     if (distance == 1)
                     {
@@ -100,7 +98,49 @@ namespace Mahjong.Ai
                         far++;
                     }
                 }
+            }
 
+            return ScoreFromCounts(tile, sameTypeCount, near, far);
+        }
+
+        private static void CountTileRelations(
+            TileId tile,
+            IReadOnlyList<TileId> hand,
+            out int sameTypeCount,
+            out int near,
+            out int far)
+        {
+            sameTypeCount = 0;
+            near = 0;
+            far = 0;
+            for (int i = 0; i < hand.Count; i++)
+            {
+                TileId other = hand[i];
+                if (other.SameType(tile))
+                {
+                    sameTypeCount++;
+                }
+
+                if (tile.IsNumberTile && other.Suit == tile.Suit)
+                {
+                    int distance = Math.Abs(other.Rank - tile.Rank);
+                    if (distance == 1)
+                    {
+                        near++;
+                    }
+                    else if (distance == 2)
+                    {
+                        far++;
+                    }
+                }
+            }
+        }
+
+        private static int ScoreFromCounts(TileId tile, int sameTypeCount, int near, int far)
+        {
+            var value = sameTypeCount >= 3 ? 18 : sameTypeCount == 2 ? 10 : 0;
+            if (tile.IsNumberTile)
+            {
                 value += (near * 5) + (far * 2);
                 if (tile.Rank == 1 || tile.Rank == 9)
                 {

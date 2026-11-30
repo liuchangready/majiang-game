@@ -28,35 +28,32 @@ namespace Mahjong.Ai
                 return 8;
             }
 
-            var counts = new int[TileId.TypeCount];
+            Span<int> counts = stackalloc int[TileId.TypeCount];
+            counts.Clear();
             for (int i = 0; i < closedTiles.Count; i++)
             {
                 counts[closedTiles[i].TypeIndex]++;
             }
 
-            int targetMentsu = closedTiles.Count / 3;
-            if (targetMentsu > 4)
+            return CalculateShantenFromCounts(counts, closedTiles.Count);
+        }
+
+        /// <summary>Zero-allocation span overload for internal feature encoding.</summary>
+        internal static int CalculateBestPostDiscardShanten(ReadOnlySpan<TileId> handTiles)
+        {
+            if (handTiles.Length == 0)
             {
-                targetMentsu = 4;
+                return 8;
             }
 
-            int best = CalculateRegularShanten(counts, targetMentsu);
-            if (targetMentsu == 4 && closedTiles.Count >= 13)
+            Span<int> counts = stackalloc int[TileId.TypeCount];
+            counts.Clear();
+            for (int i = 0; i < handTiles.Length; i++)
             {
-                int chiitoi = CalculateChiitoitsuShanten(counts);
-                if (chiitoi < best)
-                {
-                    best = chiitoi;
-                }
-
-                int kokushi = CalculateKokushiShanten(counts);
-                if (kokushi < best)
-                {
-                    best = kokushi;
-                }
+                counts[handTiles[i].TypeIndex]++;
             }
 
-            return best;
+            return CalculateBestPostDiscardShantenFromCounts(counts, handTiles.Length);
         }
 
         /// <summary>
@@ -76,31 +73,48 @@ namespace Mahjong.Ai
                 return 8;
             }
 
-            if (handTiles.Count % 3 != 2)
-            {
-                return CalculateShanten(handTiles);
-            }
-
-            var counts = new int[TileId.TypeCount];
+            Span<int> counts = stackalloc int[TileId.TypeCount];
+            counts.Clear();
             for (int i = 0; i < handTiles.Count; i++)
             {
                 counts[handTiles[i].TypeIndex]++;
             }
 
-            int targetMentsu = handTiles.Count / 3;
+            return CalculateBestPostDiscardShantenFromCounts(counts, handTiles.Count);
+        }
+
+        private static int CalculateShantenFromCounts(Span<int> counts, int tileCount)
+        {
+            int targetMentsu = tileCount / 3;
             if (targetMentsu > 4)
             {
                 targetMentsu = 4;
             }
 
-            int immediate = EvaluateFromCounts(counts, handTiles.Count, targetMentsu);
+            return EvaluateFromCounts(counts, tileCount, targetMentsu);
+        }
+
+        private static int CalculateBestPostDiscardShantenFromCounts(Span<int> counts, int tileCount)
+        {
+            if (tileCount % 3 != 2)
+            {
+                return CalculateShantenFromCounts(counts, tileCount);
+            }
+
+            int targetMentsu = tileCount / 3;
+            if (targetMentsu > 4)
+            {
+                targetMentsu = 4;
+            }
+
+            int immediate = EvaluateFromCounts(counts, tileCount, targetMentsu);
             if (immediate < 0)
             {
                 return -1;
             }
 
             int bestAfterDiscard = 8;
-            int afterTarget = (handTiles.Count - 1) / 3;
+            int afterTarget = (tileCount - 1) / 3;
             if (afterTarget > 4)
             {
                 afterTarget = 4;
@@ -114,7 +128,7 @@ namespace Mahjong.Ai
                 }
 
                 counts[typeIndex]--;
-                int shanten = EvaluateFromCounts(counts, handTiles.Count - 1, afterTarget);
+                int shanten = EvaluateFromCounts(counts, tileCount - 1, afterTarget);
                 counts[typeIndex]++;
 
                 if (shanten < bestAfterDiscard)
@@ -130,7 +144,7 @@ namespace Mahjong.Ai
             return bestAfterDiscard;
         }
 
-        internal static int EvaluateFromCounts(int[] counts, int tileCount, int targetMentsu)
+        internal static int EvaluateFromCounts(Span<int> counts, int tileCount, int targetMentsu)
         {
             int best = CalculateRegularShanten(counts, targetMentsu);
             if (targetMentsu == 4 && tileCount >= 13)
@@ -151,7 +165,7 @@ namespace Mahjong.Ai
             return best;
         }
 
-        private static int CalculateChiitoitsuShanten(int[] counts)
+        private static int CalculateChiitoitsuShanten(ReadOnlySpan<int> counts)
         {
             int pairs = 0;
             int distinct = 0;
@@ -171,7 +185,7 @@ namespace Mahjong.Ai
             return 6 - pairs + missingTypes;
         }
 
-        private static int CalculateKokushiShanten(int[] counts)
+        private static int CalculateKokushiShanten(ReadOnlySpan<int> counts)
         {
             int unique = 0;
             bool hasPair = false;
@@ -203,9 +217,10 @@ namespace Mahjong.Ai
             return rank == 0 || rank == 8;
         }
 
-        private static int CalculateRegularShanten(int[] counts, int targetMentsu)
+        private static int CalculateRegularShanten(Span<int> counts, int targetMentsu)
         {
-            var work = (int[])counts.Clone();
+            Span<int> work = stackalloc int[TileId.TypeCount];
+            counts.CopyTo(work);
             int best = 2 * targetMentsu;
 
             // Try without pair
@@ -226,7 +241,7 @@ namespace Mahjong.Ai
         }
 
         private static void Search(
-            int[] counts,
+            Span<int> counts,
             int index,
             int targetMentsu,
             int mentsu,

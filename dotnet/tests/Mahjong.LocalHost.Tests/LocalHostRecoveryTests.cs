@@ -323,6 +323,8 @@ using PlayerSnapshot = Mahjong.Contracts.Wire.PlayerSnapshot;
             byte[] primary = File.ReadAllBytes(harness.SavePath);
             File.WriteAllBytes(harness.SavePath, new byte[] { 1, 2, 3, 4, 5 });
 
+            // Inspect the save restored during open before any background turn can replace it.
+            harness.Options.AutoPlay = false;
             (ITableChannel reopened, TableSession restored) = await OpenSessionAsync(harness, ct);
             try
             {

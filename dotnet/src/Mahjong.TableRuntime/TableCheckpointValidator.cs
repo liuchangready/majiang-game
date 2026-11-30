@@ -55,19 +55,20 @@ namespace Mahjong.TableRuntime
             IReadOnlyList<TableEventRecord> history = checkpoint.CommittedHistoryPayload == null
                 ? Array.Empty<TableEventRecord>()
                 : TableCommittedHistoryCodec.Decode(checkpoint.CommittedHistoryPayload);
+            DrawnTileEvidence? companionOpeningDraw = null;
             IReadOnlyList<TableCommandBinding> bindings = checkpoint.CommittedCommandBindingsPayload == null
                 ? Array.Empty<TableCommandBinding>()
-                : TableCommandBindingsCodec.Decode(checkpoint.CommittedCommandBindingsPayload);
+                : TableCommandBindingsCodec.Decode(checkpoint.CommittedCommandBindingsPayload, out companionOpeningDraw);
 
             if (checkpoint.StateVersion.Value == 0)
             {
-                if (history.Count != 0 || bindings.Count != 0 || checkpoint.LastEventSeq.Value != 0)
+                if (history.Count != 0 || bindings.Count != 0 || checkpoint.LastEventSeq.Value != 0 || companionOpeningDraw.HasValue)
                 {
                     throw new InvalidDataException(
                         "A zero-version checkpoint cannot carry committed history/bindings.");
                 }
 
-                ValidateSidePayloads(history, checkpoint);
+                ValidateSidePayloads(history, checkpoint, companionOpeningDraw);
                 return;
             }
 
@@ -85,12 +86,13 @@ namespace Mahjong.TableRuntime
             ValidateHistory(history, checkpoint);
             ValidateBindings(history, bindings);
             ValidateCapturedPrefix(history, checkpoint);
-            ValidateSidePayloads(history, checkpoint);
+            ValidateSidePayloads(history, checkpoint, companionOpeningDraw);
         }
 
         private static void ValidateSidePayloads(
             IReadOnlyList<TableEventRecord> history,
-            TableCheckpoint checkpoint)
+            TableCheckpoint checkpoint,
+            DrawnTileEvidence? companionOpeningDraw)
         {
             TableControlCheckpoint control = TableControlCheckpointCodec.Decode(checkpoint.ControlPayload);
             if (control.ControlVersion != checkpoint.ControlVersion)
@@ -110,6 +112,7 @@ namespace Mahjong.TableRuntime
             TableTimingCheckpoint timing = TableTimingCheckpointCodec.Decode(checkpoint.TimingPayload);
             RoundRecoveryState captured = RoundRecoveryCodec.Decode(checkpoint.StatePayload);
             ValidateRoundDecisionState(captured);
+            ValidateCompanionOpeningDraw(captured, history, checkpoint, companionOpeningDraw);
             if (timing.CapturedAtUtcMs != checkpoint.CreatedAtUtcMs ||
                 timing.CapturedMonotonicMillis != checkpoint.CapturedMonotonicMillis ||
                 !string.Equals(timing.BootId, checkpoint.BootId, StringComparison.Ordinal))
@@ -382,6 +385,71 @@ namespace Mahjong.TableRuntime
                     throw new InvalidDataException(
                         "Committed history diverges from the captured Domain event prefix.");
                 }
+            }
+        }
+
+        private static void ValidateCompanionOpeningDraw(
+            RoundRecoveryState captured,
+            IReadOnlyList<TableEventRecord> history,
+            TableCheckpoint checkpoint,
+            DrawnTileEvidence? companionOpeningDraw)
+        {
+            if (!companionOpeningDraw.HasValue)
+            {
+                return;
+            }
+
+            if (RoundRecoveryCodec.ReadFormatVersion(checkpoint.StatePayload) >=
+                RoundRecoveryCodec.OpeningDrawFormatVersion)
+            {
+                throw new InvalidDataException(
+                    "Companion opening draw metadata is only valid for pre-v4 legacy checkpoints.");
+            }
+
+            DrawnTileEvidence opening = companionOpeningDraw.Value;
+            if (opening.Source != DrawSource.DealExtra ||
+                opening.Seat != captured.Spec.DealerSeat)
+            {
+                throw new InvalidDataException(
+                    "Companion opening draw must be the dealer's initial DealExtra.");
+            }
+
+            if (captured.Tiles.DrawnTile.HasValue &&
+                captured.Tiles.DrawnTile.Value.Source == DrawSource.DealExtra &&
+                captured.Tiles.DrawnTile.Value != opening)
+            {
+                throw new InvalidDataException(
+                    "Companion opening draw contradicts the checkpoint's active DealExtra.");
+            }
+
+            TilePosition pos = captured.Tiles.PositionOf(opening.Tile);
+            bool linkedToDealer =
+                (captured.Tiles.DrawnTile.HasValue &&
+                 captured.Tiles.DrawnTile.Value.Seat == opening.Seat &&
+                 captured.Tiles.DrawnTile.Value.Tile == opening.Tile) ||
+                ((pos.Zone == TileZone.Hand || pos.Zone == TileZone.Discard || pos.Zone == TileZone.Meld) &&
+                 pos.Seat == opening.Seat);
+
+            if (!linkedToDealer)
+            {
+                for (int i = 0; i < history.Count; i++)
+                {
+                    TableEventRecord record = history[i];
+                    if (record.Seat == opening.Seat &&
+                        ((record.Tile.HasValue && record.Tile.Value == opening.Tile) ||
+                         (record.Cheat != null &&
+                          (record.Cheat.HandTile == opening.Tile || record.Cheat.ResultTile == opening.Tile))))
+                    {
+                        linkedToDealer = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!linkedToDealer)
+            {
+                throw new InvalidDataException(
+                    "Companion opening draw tile has no provable provenance from the dealer.");
             }
         }
     }
