@@ -181,4 +181,30 @@ namespace Mahjong.TableRuntime
         public TaskCompletionSource<TableTimingSnapshot> Completion { get; } =
             new TaskCompletionSource<TableTimingSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
     }
+
+    internal sealed class RevalidateAiWindowMailboxMessage : TableMailboxMessage
+    {
+        public RevalidateAiWindowMailboxMessage(AiWindowBinding binding)
+        {
+            Binding = binding ?? throw new ArgumentNullException(nameof(binding));
+        }
+
+        public AiWindowBinding Binding { get; }
+
+        public TaskCompletionSource<TableOperationResult> Completion { get; } =
+            new TaskCompletionSource<TableOperationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    internal sealed class ReconcileAiRequestMailboxMessage : TableMailboxMessage
+    {
+        public ReconcileAiRequestMailboxMessage(AiWindowBinding binding)
+        {
+            Binding = binding ?? throw new ArgumentNullException(nameof(binding));
+        }
+
+        public AiWindowBinding Binding { get; }
+
+        public TaskCompletionSource<AiReceiptReconcileResult> Completion { get; } =
+            new TaskCompletionSource<AiReceiptReconcileResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 }

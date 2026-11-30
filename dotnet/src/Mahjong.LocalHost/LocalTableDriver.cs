@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -32,8 +33,17 @@ namespace Mahjong.LocalHost
         private readonly bool[] _fallbackLogged = new bool[4];
         private readonly bool[] _takeoverFallbackLogged = new bool[4];
         private readonly ILocalAiDecisionObserver? _aiObserver;
+        private readonly ITableClock _clock;
+        private readonly AiInferenceScheduler? _scheduler;
+        private readonly Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding> _pendingBySeat =
+            new Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding>();
+        private readonly Dictionary<(int Seat, AiEncodingWindowKind Kind), FrozenAiSubmission> _frozenRetryBySeat =
+            new Dictionary<(int Seat, AiEncodingWindowKind Kind), FrozenAiSubmission>();
         private readonly CancellationTokenSource _stop = new CancellationTokenSource();
         private readonly long[] _controlEpochs = new long[4];
+        private bool _controlEpochsInitialized;
+        private string _lastRoundId = string.Empty;
+        private long _lastRecoveryGeneration;
         private readonly bool[] _aiSeats = new bool[4];
         private readonly bool[] _takeoverSeats = new bool[4];
         private readonly string[] _lastDecisionKeys = new string[4];
@@ -56,17 +66,42 @@ namespace Mahjong.LocalHost
         /// <summary>Test-only gate after an AI cheat window is captured and before strategy scoring/submission runs.</summary>
         internal Func<int, TableAiCheatOpportunity, CancellationToken, Task>? BeforeAiCheatScoreOrSubmitForTest { get; set; }
 
+        /// <summary>Test-only gate after pre-submit sidecar/revalidation and immediately before frozen actor submission.</summary>
+        internal Func<AiWindowBinding, Task>? BeforeFrozenSubmitForTest { get; set; }
+
         /// <summary>Opt-in evidence hook for a real AI choice, before its normal authority submission.</summary>
         internal Action<int, Mahjong.Ai.AiObservation, LegalActionOption>? AiDecisionChosenForTest { get; set; }
 
         /// <summary>Test-only callback with the authoritative result of a captured AI submission.</summary>
         internal Action<int, Mahjong.Ai.AiObservation, TableOperationResult>? AiSubmitCompletedForTest { get; set; }
 
+        /// <summary>Test-only callback with the authoritative result of a captured AI cheat submission.</summary>
+        internal Action<int, AiCheatOpportunity, TableOperationResult>? AiCheatSubmitCompletedForTest { get; set; }
+
+        /// <summary>Test-only wall-clock duration (ms) of the latest scheduler EvaluateOrdinaryAsync / EvaluateCheatAsync call.</summary>
+        internal double LastEvalWallMsForTest { get; private set; }
+
         /// <summary>Test-only strategy override for driving exact legal candidate choices through LocalTableDriver.</summary>
         internal IAiStrategy? StrategyForTest { get; set; }
 
         /// <summary>Test-only accessor for the host-issued request scope bound to a seat.</summary>
         internal RequestScopeId ScopeForSeatForTest(int seat) => _scopes[seat];
+
+        /// <summary>Test-only accessor for the bounded asynchronous inference scheduler.</summary>
+        internal AiInferenceScheduler? InferenceSchedulerForTest => _scheduler;
+
+        internal RequestScopeId GetAiScopeForTest(int seat) => _scopes[seat];
+
+        /// <summary>Registers an unresolved pending AI request binding so the driver reconciles it before retrying.</summary>
+        internal void RegisterPendingAiBindingForReconciliationForTest(AiWindowBinding binding)
+        {
+            if (binding == null)
+            {
+                throw new ArgumentNullException(nameof(binding));
+            }
+
+            SetPendingBinding(binding.Seat, binding.WindowKind, binding);
+        }
 
         public LocalTableDriver(
             TableActor actor,
@@ -76,7 +111,8 @@ namespace Mahjong.LocalHost
             Func<bool> isActive,
             bool[] temporaryFuriten,
             bool[] riichiFuriten,
-            Func<int, bool>? canOpenHumanDecision = null)
+            Func<int, bool>? canOpenHumanDecision = null,
+            ITableClock? clock = null)
         {
             _actor = actor;
             _options = options;
@@ -86,8 +122,13 @@ namespace Mahjong.LocalHost
             _temporaryFuriten = temporaryFuriten;
             _riichiFuriten = riichiFuriten;
             _canOpenHumanDecision = canOpenHumanDecision;
+            _clock = clock ?? SystemTableClock.Instance;
             LocalAiOptions ai = options.Ai ?? new LocalAiOptions();
             _aiObserver = options.AiDecisionObserver;
+            _scheduler = ai.ModelSession != null
+                ? new AiInferenceScheduler(ai.ModelSession, _clock, ai.InferenceScheduler)
+                : null;
+            _lastRecoveryGeneration = actor.RecoveryGeneration;
             CharacterAiProfile[] seatProfiles = ai.ResolveSeatProfiles();
             string fallbackStrategyId = ai.ResolveFallbackProfileId();
             for (int i = 0; i < 4; i++)
@@ -97,6 +138,7 @@ namespace Mahjong.LocalHost
                     seatProfile,
                     ai.Seed,
                     fallbackStrategyId,
+                    ai.ModelSession != null,
                     seedSalt: i);
 
                 CharacterAiProfile takeoverProfile;
@@ -136,9 +178,22 @@ namespace Mahjong.LocalHost
                     takeoverProfile,
                     ai.Seed,
                     fallbackStrategyId,
+                    ai.ModelSession != null,
                     seedSalt: i + 4);
                 _lastDecisionKeys[i] = string.Empty;
                 _lastCheatSkipKeys[i] = string.Empty;
+            }
+
+            IReadOnlyList<AiWindowBinding> persistedPending = _store.LoadAiPendingBindings();
+            for (int i = 0; i < persistedPending.Count; i++)
+            {
+                AiWindowBinding restored = persistedPending[i];
+                _pendingBySeat[(restored.Seat, restored.WindowKind)] = restored;
+            }
+
+            if (_scheduler != null)
+            {
+                _actor.AiWindowInvalidated += OnActorWindowInvalidated;
             }
         }
 
@@ -168,12 +223,60 @@ namespace Mahjong.LocalHost
             CharacterAiProfile profile,
             ulong baseSeed,
             string hostFallbackStrategyId,
+            bool hasModelSession,
             int seedSalt)
         {
             ulong seatSeed = profile.Seed ?? LocalAiOptions.DeriveSeatSeed(baseSeed, seedSalt);
             string? requestedStrategy = profile.StrategyId;
             bool strategyKnown = !string.IsNullOrWhiteSpace(requestedStrategy) &&
                                  AiProfileIds.IsBuiltIn(requestedStrategy);
+            bool isModelStrategy = string.Equals(requestedStrategy, LocalAiProfiles.ModelInference, StringComparison.Ordinal);
+
+            if (isModelStrategy)
+            {
+                string fallbackId = !string.IsNullOrWhiteSpace(profile.FallbackStrategyId) &&
+                                    (string.Equals(profile.FallbackStrategyId, LocalAiProfiles.Basic, StringComparison.Ordinal) ||
+                                     string.Equals(profile.FallbackStrategyId, LocalAiProfiles.LegacyHeuristic, StringComparison.Ordinal))
+                    ? profile.FallbackStrategyId!
+                    : hostFallbackStrategyId;
+                IAiStrategy? fallbackOrdinary = string.Equals(fallbackId, LocalAiProfiles.LegacyHeuristic, StringComparison.Ordinal)
+                    ? null
+                    : new BasicAiStrategy();
+
+                if (!hasModelSession)
+                {
+                    var disabledPolicy = new AiCheatPolicy(
+                        enabled: false,
+                        maxSpendPerRound: profile.CheatPolicy.MaxSpendPerRound,
+                        reservePoints: profile.CheatPolicy.ReservePoints,
+                        riskTolerance: profile.CheatPolicy.RiskTolerance,
+                        candidateLimit: profile.CheatPolicy.CandidateLimit,
+                        takeoverMaySpend: false,
+                        capabilityToggles: profile.CheatPolicy.CapabilityToggles);
+                    return new SeatAiBinding(
+                        profile,
+                        fallbackOrdinary,
+                        randomCheatStrategy: null,
+                        scoredCheatStrategy: null,
+                        disabledPolicy,
+                        fallbackId,
+                        isDegradedFallback: true,
+                        fallbackReason: "MODEL_SESSION_UNAVAILABLE",
+                        usesModelInference: false);
+                }
+
+                return new SeatAiBinding(
+                    profile,
+                    fallbackOrdinary,
+                    randomCheatStrategy: null,
+                    scoredCheatStrategy: null,
+                    profile.CheatPolicy,
+                    LocalAiProfiles.ModelInference,
+                    isDegradedFallback: false,
+                    fallbackReason: string.Empty,
+                    usesModelInference: true);
+            }
+
             bool modelCompatible = AiProfileIds.IsCompatibleHeuristicModelVersion(profile.ModelVersion);
 
             if (!strategyKnown || !modelCompatible)
@@ -203,7 +306,8 @@ namespace Mahjong.LocalHost
                     disabledPolicy,
                     fallbackId,
                     isDegradedFallback: true,
-                    fallbackReason: reason);
+                    fallbackReason: reason,
+                    usesModelInference: false);
             }
 
             if (string.Equals(requestedStrategy, LocalAiProfiles.ScoredCheatBasic, StringComparison.Ordinal))
@@ -217,7 +321,8 @@ namespace Mahjong.LocalHost
                     profile.CheatPolicy,
                     LocalAiProfiles.ScoredCheatBasic,
                     isDegradedFallback: false,
-                    fallbackReason: string.Empty);
+                    fallbackReason: string.Empty,
+                    usesModelInference: false);
             }
 
             if (string.Equals(requestedStrategy, LocalAiProfiles.RandomCheatBasic, StringComparison.Ordinal))
@@ -233,7 +338,8 @@ namespace Mahjong.LocalHost
                     profile.CheatPolicy,
                     LocalAiProfiles.RandomCheatBasic,
                     isDegradedFallback: false,
-                    fallbackReason: string.Empty);
+                    fallbackReason: string.Empty,
+                    usesModelInference: false);
             }
 
             if (string.Equals(requestedStrategy, LocalAiProfiles.Basic, StringComparison.Ordinal))
@@ -246,7 +352,8 @@ namespace Mahjong.LocalHost
                     profile.CheatPolicy,
                     LocalAiProfiles.Basic,
                     isDegradedFallback: false,
-                    fallbackReason: string.Empty);
+                    fallbackReason: string.Empty,
+                    usesModelInference: false);
             }
 
             return new SeatAiBinding(
@@ -257,7 +364,8 @@ namespace Mahjong.LocalHost
                 profile.CheatPolicy,
                 LocalAiProfiles.LegacyHeuristic,
                 isDegradedFallback: false,
-                fallbackReason: string.Empty);
+                fallbackReason: string.Empty,
+                usesModelInference: false);
         }
 
         private sealed class SeatAiBinding
@@ -270,7 +378,8 @@ namespace Mahjong.LocalHost
                 AiCheatPolicy effectiveCheatPolicy,
                 string effectiveStrategyId,
                 bool isDegradedFallback,
-                string fallbackReason)
+                string fallbackReason,
+                bool usesModelInference)
             {
                 Profile = profile;
                 OrdinaryStrategy = ordinaryStrategy;
@@ -280,6 +389,7 @@ namespace Mahjong.LocalHost
                 EffectiveStrategyId = effectiveStrategyId;
                 IsDegradedFallback = isDegradedFallback;
                 FallbackReason = fallbackReason;
+                UsesModelInference = usesModelInference;
             }
 
             public CharacterAiProfile Profile { get; }
@@ -290,7 +400,8 @@ namespace Mahjong.LocalHost
             public string EffectiveStrategyId { get; }
             public bool IsDegradedFallback { get; }
             public string FallbackReason { get; }
-            public bool HasCheatStrategy => RandomCheatStrategy != null || ScoredCheatStrategy != null;
+            public bool UsesModelInference { get; }
+            public bool HasCheatStrategy => UsesModelInference || RandomCheatStrategy != null || ScoredCheatStrategy != null;
 
             public void RestoreRoundSpend(string roundId, int seat, int spentPoints)
             {
@@ -356,6 +467,8 @@ namespace Mahjong.LocalHost
 
         public async Task StopAsync()
         {
+            _actor.AiWindowInvalidated -= OnActorWindowInvalidated;
+            _scheduler?.InvalidateAll(reasonCode: "ROOM_EXIT");
             try
             {
                 _stop.Cancel();
@@ -377,6 +490,11 @@ namespace Mahjong.LocalHost
                 catch
                 {
                 }
+            }
+
+            if (_scheduler != null)
+            {
+                await _scheduler.ShutdownAsync().ConfigureAwait(false);
             }
         }
 
@@ -411,10 +529,18 @@ namespace Mahjong.LocalHost
 
                     TableTickResult tickResult = await _actor.TickAsync(TableTickRequest.Empty, _stop.Token).ConfigureAwait(false);
                     ObserveTickTimeouts(tickResult, snapshot);
-                    await DriveOneAsync(snapshot).ConfigureAwait(false);
+                    if (tickResult.Entries.Count == 0)
+                    {
+                        await DriveOneAsync(snapshot).ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
+                    return;
+                }
+                catch (LocalTableException exception) when (exception.ErrorKind == LocalTableErrorKind.CorruptState)
+                {
+                    _lastLoopErrorForTest = exception.GetType().Name + ":" + exception.Message;
                     return;
                 }
                 catch (Exception exception)
@@ -471,13 +597,42 @@ namespace Mahjong.LocalHost
 
         private async Task DriveOneAsync(TableSnapshot snapshot)
         {
+            long currentRecoveryGen = _actor.RecoveryGeneration;
+            if (!string.Equals(_lastRoundId, snapshot.RoundId, StringComparison.Ordinal))
+            {
+                _lastRoundId = snapshot.RoundId;
+                _scheduler?.InvalidateAll(snapshot.RoundId, "ROUND_CHANGED");
+            }
+            else if (_lastRecoveryGeneration != currentRecoveryGen)
+            {
+                _lastRecoveryGeneration = currentRecoveryGen;
+                _scheduler?.InvalidateAll(reasonCode: "RECOVERY_GENERATION_CHANGED");
+            }
+
+            _lastRecoveryGeneration = currentRecoveryGen;
+
             TableControlSnapshot control = await _actor.GetControlSnapshotAsync(_stop.Token).ConfigureAwait(false);
             for (int i = 0; i < 4; i++)
             {
+                bool nowAi = control.Seats[i].Kind == SeatControllerKind.Computer ||
+                             control.Seats[i].Kind == SeatControllerKind.Takeover;
+                if (_controlEpochsInitialized &&
+                    (control.Seats[i].ControlEpoch != _controlEpochs[i] || !nowAi))
+                {
+                    _scheduler?.InvalidateSeat(i, "CONTROL_CHANGED");
+                }
+
                 _controlEpochs[i] = control.Seats[i].ControlEpoch;
                 _takeoverSeats[i] = control.Seats[i].Kind == SeatControllerKind.Takeover;
-                _aiSeats[i] = control.Seats[i].Kind == SeatControllerKind.Computer ||
-                              _takeoverSeats[i];
+                _aiSeats[i] = nowAi;
+            }
+
+            _controlEpochsInitialized = true;
+
+            bool[] blockedSeats = new bool[4];
+            if (await ReconcileAnyPendingSeatsBeforeActionAsync(snapshot, blockedSeats).ConfigureAwait(false))
+            {
+                return;
             }
 
             // Authorized cheat candidates are captured and submitted inside the actor's serial
@@ -486,7 +641,7 @@ namespace Mahjong.LocalHost
             RoundStateMachine? currentRoundForCheat = null;
             for (int i = 0; i < 4; i++)
             {
-                if (!_aiSeats[i])
+                if (!_aiSeats[i] || blockedSeats[i])
                 {
                     continue;
                 }
@@ -546,6 +701,11 @@ namespace Mahjong.LocalHost
             }
 
             int seat = snapshot.CurrentSeat;
+            if (blockedSeats[seat] && snapshot.Phase != RoundPhase.ResponseWindow && snapshot.Phase != RoundPhase.ChankanWindow)
+            {
+                return;
+            }
+
             _lastSeatForTest = seat;
             _lastPhaseForTest = snapshot.Phase.ToString();
             _lastAiForTest = _aiSeats[seat];
@@ -635,7 +795,7 @@ namespace Mahjong.LocalHost
                     for (int i = 0; i < window.EligibleSeats.Count; i++)
                     {
                         int responseSeat = window.EligibleSeats[i];
-                        if (window.HasResponded(responseSeat))
+                        if (window.HasResponded(responseSeat) || blockedSeats[responseSeat])
                         {
                             continue;
                         }
@@ -841,24 +1001,115 @@ namespace Mahjong.LocalHost
                 return false;
             }
 
-            string? optionId = null;
-            if (canRunCheatStrategy)
+            AiWindowBinding windowBinding = AiWindowBinding.FromCheatOpportunity(
+                captured.Opportunity,
+                snapshot.RoomId,
+                snapshot.Phase,
+                allowTakeoverPaidCheats);
+
+            (bool blockedOrHandled, bool reconciledAccepted, FrozenAiSubmission? retryCheatFrozen) = await ReconcileSeatPendingForCheatAsync(
+                seat,
+                windowBinding,
+                snapshot,
+                binding,
+                legalCapabilities,
+                safeDefaultOptionId,
+                hasThirdCandidate,
+                captured.Opportunity.SpentThisRound,
+                view).ConfigureAwait(false);
+            if (blockedOrHandled)
             {
-                if (binding.ScoredCheatStrategy != null)
-                {
-                    optionId = binding.ScoredCheatStrategy.ChooseCheat(view, captured.Opportunity.VisibleContext);
-                }
-                else if (binding.RandomCheatStrategy != null)
-                {
-                    optionId = binding.RandomCheatStrategy.ChooseCheat(view);
-                }
+                return reconciledAccepted;
             }
 
-            bool usedSafeDefaultFallback = false;
-            if (optionId == null && view.IsOfferChoice && !string.IsNullOrEmpty(safeDefaultOptionId))
+            retryCheatFrozen ??= PeekFrozenRetry(seat, windowBinding.WindowKind);
+            if (retryCheatFrozen != null)
             {
-                optionId = safeDefaultOptionId;
-                usedSafeDefaultFallback = true;
+                if (!MatchesFrozenWindow(retryCheatFrozen.BoundIdentity, windowBinding) ||
+                    IsWindowPastAuthoritativeDeadline(windowBinding))
+                {
+                    ClearFrozenAndPending(seat, windowBinding.WindowKind, retryCheatFrozen);
+                    return false;
+                }
+
+                if (retryCheatFrozen.MayHaveReachedActor)
+                {
+                    return false;
+                }
+
+                return await ExecuteFrozenCheatSubmissionAsync(retryCheatFrozen, snapshot, view).ConfigureAwait(false);
+            }
+
+            string? optionId = null;
+            bool usedSafeDefaultFallback = false;
+            string skipOrFallbackReason = "STRATEGY_SKIPPED";
+            string skipOrFallbackDetail = "Strategy skipped optional paid cheat activation.";
+
+            if (canRunCheatStrategy && binding.UsesModelInference && _scheduler != null)
+            {
+                if (!_scheduler.TryBeginWindowEvaluation(windowBinding.WindowKey))
+                {
+                    return false;
+                }
+
+                long evalStart = Stopwatch.GetTimestamp();
+                AiScheduledCheatOutcome outcome = await _scheduler.EvaluateCheatAsync(
+                    captured.Opportunity,
+                    windowBinding,
+                    binding.Profile,
+                    binding.EffectiveCheatPolicy,
+                    _stop.Token).ConfigureAwait(false);
+                LastEvalWallMsForTest = (Stopwatch.GetTimestamp() - evalStart) * 1000.0 / Stopwatch.Frequency;
+
+                if (outcome.Kind == AiScheduledDecisionKind.AuthoritativeDeadlineReached ||
+                    outcome.Kind == AiScheduledDecisionKind.Invalidated)
+                {
+                    return false;
+                }
+
+                if (outcome.Option == null)
+                {
+                    ObserveCheatSkipOnce(
+                        snapshot,
+                        seat,
+                        view,
+                        captured.Opportunity.SpentThisRound,
+                        binding,
+                        legalCapabilities,
+                        safeDefaultOptionId,
+                        hasThirdCandidate,
+                        outcome.IsFallback ? outcome.ReasonCode : "MODEL_SKIPPED",
+                        outcome.IsFallback ? outcome.Detail : "Model selected slot 0 skip for optional cheat activation.");
+                    return false;
+                }
+
+                optionId = outcome.Option.OptionId;
+                usedSafeDefaultFallback = outcome.IsSafeDefault;
+                if (outcome.IsFallback)
+                {
+                    skipOrFallbackReason = outcome.ReasonCode;
+                    skipOrFallbackDetail = outcome.Detail;
+                }
+            }
+            else
+            {
+                if (canRunCheatStrategy)
+                {
+                    if (binding.ScoredCheatStrategy != null)
+                    {
+                        optionId = binding.ScoredCheatStrategy.ChooseCheat(view, captured.Opportunity.VisibleContext);
+                    }
+                    else if (binding.RandomCheatStrategy != null)
+                    {
+                        optionId = binding.RandomCheatStrategy.ChooseCheat(view);
+                    }
+                }
+
+                if (optionId == null && view.IsOfferChoice && !string.IsNullOrEmpty(safeDefaultOptionId))
+                {
+                    optionId = safeDefaultOptionId;
+                    usedSafeDefaultFallback = true;
+                }
             }
 
             if (optionId == null)
@@ -872,8 +1123,8 @@ namespace Mahjong.LocalHost
                     legalCapabilities,
                     safeDefaultOptionId,
                     hasThirdCandidate,
-                    "STRATEGY_SKIPPED",
-                    "Strategy skipped optional paid cheat activation.");
+                    skipOrFallbackReason,
+                    skipOrFallbackDetail);
                 return false;
             }
 
@@ -914,11 +1165,126 @@ namespace Mahjong.LocalHost
             }
 
             _lastCheatSkipKeys[seat] = string.Empty;
-            TableOperationResult result = await _actor
+            if (binding.UsesModelInference && _scheduler != null)
+            {
+                AiWindowBinding boundCheat = plan.BindRequestIdentity(windowBinding);
+                var frozenCheat = new FrozenAiSubmission(
+                    boundCheat,
+                    binding,
+                    binding.Profile.ProfileId,
+                    binding.EffectiveStrategyId,
+                    view.RecoveryGeneration,
+                    legalCapabilities,
+                    cheatPlan: plan,
+                    allowTakeoverPaidCheats: allowTakeoverPaidCheats,
+                    cheatOpportunity: view,
+                    spentThisRoundBefore: captured.Opportunity.SpentThisRound,
+                    safeDefaultOptionId: safeDefaultOptionId,
+                    hasThirdCandidate: hasThirdCandidate,
+                    usedSafeDefaultFallback: usedSafeDefaultFallback);
+                SaveFrozenRetry(frozenCheat);
+                return await ExecuteFrozenCheatSubmissionAsync(frozenCheat, snapshot, view).ConfigureAwait(false);
+            }
+
+            TableOperationResult nonModelResult = await _actor
                 .SubmitAiCheatAsync(plan, allowTakeoverPaidCheats, _stop.Token)
                 .ConfigureAwait(false);
-            bool accepted = result.Status == TableOperationStatus.Accepted ||
-                            result.Status == TableOperationStatus.Replayed;
+            bool nonModelAccepted = nonModelResult.IsSuccess;
+            AiCheatSubmitCompletedForTest?.Invoke(seat, view, nonModelResult);
+            Observe(
+                view.RoundId,
+                seat,
+                snapshot.Phase,
+                (ulong)view.StateVersion,
+                nonModelAccepted ? "cheat" : "cheat-fallback",
+                plan.Option.OptionId,
+                plan.Option.CapabilityId,
+                nonModelAccepted ? "accepted" : "rejected",
+                nonModelResult.ReasonCode,
+                nonModelResult.Detail ?? string.Empty,
+                binding.Profile.ProfileId,
+                binding.EffectiveStrategyId,
+                controlEpoch: view.ControlEpoch,
+                recoveryGeneration: view.RecoveryGeneration,
+                decisionId: view.DecisionId ?? string.Empty,
+                requestId: plan.RequestId,
+                offerId: view.OfferId ?? string.Empty,
+                windowId: view.WindowId ?? string.Empty,
+                isOfferChoice: view.IsOfferChoice,
+                hasThirdCandidate: hasThirdCandidate,
+                safeDefaultOptionId: safeDefaultOptionId,
+                legalOptionCount: view.Options.Count,
+                legalCapabilities: legalCapabilities,
+                cheatPointsBefore: view.CheatPoints,
+                spentThisRoundBefore: captured.Opportunity.SpentThisRound,
+                optionCost: plan.Option.Cost,
+                authoritativeStateVersionAfter: checked((long)(nonModelResult.CommandVersion?.Value ?? nonModelResult.EvaluatedStateVersion.Value)),
+                eventSeq: nonModelResult.LastEventSeq.HasValue ? checked((long)nonModelResult.LastEventSeq.Value.Value) : (long?)null,
+                receiptStatus: nonModelResult.Receipt?.Status.ToString() ?? nonModelResult.Status.ToString(),
+                replayed: nonModelResult.Replayed,
+                isDefaultResolution: usedSafeDefaultFallback);
+            return nonModelAccepted;
+        }
+
+        private async Task<bool> ExecuteFrozenCheatSubmissionAsync(
+            FrozenAiSubmission frozen,
+            TableSnapshot snapshot,
+            AiCheatOpportunity view)
+        {
+            AiWindowBinding boundCheat = frozen.BoundIdentity;
+            TableAiCheatPlan plan = frozen.CheatPlan!;
+            int seat = boundCheat.Seat;
+
+            TableOperationResult? preflightFailure = await PersistPendingAndRevalidateAsync(boundCheat).ConfigureAwait(false);
+            if (preflightFailure != null)
+            {
+                bool definitivePreflight = IsDefinitiveOutcome(preflightFailure.Status);
+                if (definitivePreflight)
+                {
+                    ClearFrozenAndPending(seat, boundCheat.WindowKind, frozen);
+                }
+
+                Observe(
+                    view.RoundId,
+                    seat,
+                    snapshot.Phase,
+                    (ulong)view.StateVersion,
+                    "cheat-fallback",
+                    plan.Option.OptionId,
+                    plan.Option.CapabilityId,
+                    "rejected",
+                    preflightFailure.ReasonCode,
+                    preflightFailure.Detail ?? string.Empty,
+                    frozen.ObservedProfileId,
+                    frozen.ObservedStrategyId,
+                    controlEpoch: view.ControlEpoch,
+                    recoveryGeneration: view.RecoveryGeneration,
+                    decisionId: view.DecisionId ?? string.Empty,
+                    requestId: plan.RequestId,
+                    offerId: view.OfferId ?? string.Empty,
+                    windowId: view.WindowId ?? string.Empty,
+                    isOfferChoice: view.IsOfferChoice,
+                    hasThirdCandidate: frozen.HasThirdCandidate,
+                    safeDefaultOptionId: frozen.SafeDefaultOptionId,
+                    legalOptionCount: view.Options.Count,
+                    legalCapabilities: frozen.LegalKindsOrCapabilities,
+                    cheatPointsBefore: view.CheatPoints,
+                    spentThisRoundBefore: frozen.SpentThisRoundBefore,
+                    optionCost: plan.Option.Cost,
+                    receiptStatus: preflightFailure.Status.ToString(),
+                    isDefaultResolution: frozen.UsedSafeDefaultFallback);
+                AiCheatSubmitCompletedForTest?.Invoke(seat, view, preflightFailure);
+                return !definitivePreflight;
+            }
+
+            (TableOperationResult result, bool definitiveResult) = await SubmitFrozenToActorAsync(
+                    boundCheat,
+                    frozen,
+                    token => _actor.SubmitAiCheatAsync(plan, frozen.AllowTakeoverPaidCheats, token).AsTask())
+                .ConfigureAwait(false);
+
+            bool accepted = result.IsSuccess;
+            AiCheatSubmitCompletedForTest?.Invoke(seat, view, result);
             Observe(
                 view.RoundId,
                 seat,
@@ -930,8 +1296,8 @@ namespace Mahjong.LocalHost
                 accepted ? "accepted" : "rejected",
                 result.ReasonCode,
                 result.Detail ?? string.Empty,
-                binding.Profile.ProfileId,
-                binding.EffectiveStrategyId,
+                frozen.ObservedProfileId,
+                frozen.ObservedStrategyId,
                 controlEpoch: view.ControlEpoch,
                 recoveryGeneration: view.RecoveryGeneration,
                 decisionId: view.DecisionId ?? string.Empty,
@@ -939,19 +1305,19 @@ namespace Mahjong.LocalHost
                 offerId: view.OfferId ?? string.Empty,
                 windowId: view.WindowId ?? string.Empty,
                 isOfferChoice: view.IsOfferChoice,
-                hasThirdCandidate: hasThirdCandidate,
-                safeDefaultOptionId: safeDefaultOptionId,
+                hasThirdCandidate: frozen.HasThirdCandidate,
+                safeDefaultOptionId: frozen.SafeDefaultOptionId,
                 legalOptionCount: view.Options.Count,
-                legalCapabilities: legalCapabilities,
+                legalCapabilities: frozen.LegalKindsOrCapabilities,
                 cheatPointsBefore: view.CheatPoints,
-                spentThisRoundBefore: captured.Opportunity.SpentThisRound,
+                spentThisRoundBefore: frozen.SpentThisRoundBefore,
                 optionCost: plan.Option.Cost,
                 authoritativeStateVersionAfter: checked((long)(result.CommandVersion?.Value ?? result.EvaluatedStateVersion.Value)),
                 eventSeq: result.LastEventSeq.HasValue ? checked((long)result.LastEventSeq.Value.Value) : (long?)null,
                 receiptStatus: result.Receipt?.Status.ToString() ?? result.Status.ToString(),
                 replayed: result.Replayed,
-                isDefaultResolution: usedSafeDefaultFallback);
-            return accepted;
+                isDefaultResolution: frozen.UsedSafeDefaultFallback);
+            return accepted || !definitiveResult;
         }
 
         private void ObserveCheatSkipOnce(
@@ -1247,16 +1613,71 @@ namespace Mahjong.LocalHost
             LegalActionOption? chosen = null;
 
             SeatAiBinding binding = GetActiveBinding(seat);
-            IAiStrategy? strategy = StrategyForTest ?? binding.OrdinaryStrategy;
             string observedProfileId = binding.Profile.ProfileId;
             string observedStrategyId = StrategyForTest?.AlgorithmId ?? binding.EffectiveStrategyId;
-            if (strategy != null)
+
+            AiWindowBinding? modelWindowBinding = null;
+            if (StrategyForTest == null && binding.UsesModelInference && _scheduler != null)
             {
-                try
+                modelWindowBinding = AiWindowBinding.FromObservation(captured);
+                (bool blockedOrHandled, FrozenAiSubmission? retryOrdinaryFrozen) = await ReconcileSeatPendingForOrdinaryAsync(
+                    seat,
+                    modelWindowBinding,
+                    observation,
+                    captured.RecoveryGeneration,
+                    binding,
+                    legalKinds).ConfigureAwait(false);
+                if (blockedOrHandled)
                 {
-                    chosen = strategy.Decide(observation, _stop.Token).Action;
+                    _lastDecisionKeys[seat] = string.Empty;
+                    return;
                 }
-                catch (Exception exception) when (exception is not OperationCanceledException)
+
+                retryOrdinaryFrozen ??= PeekFrozenRetry(seat, modelWindowBinding.WindowKind);
+                if (retryOrdinaryFrozen != null)
+                {
+                    if (!MatchesFrozenWindow(retryOrdinaryFrozen.BoundIdentity, modelWindowBinding) ||
+                        IsWindowPastAuthoritativeDeadline(modelWindowBinding))
+                    {
+                        ClearFrozenAndPending(seat, modelWindowBinding.WindowKind, retryOrdinaryFrozen);
+                        _lastDecisionKeys[seat] = string.Empty;
+                        return;
+                    }
+
+                    if (retryOrdinaryFrozen.MayHaveReachedActor)
+                    {
+                        _lastDecisionKeys[seat] = string.Empty;
+                        return;
+                    }
+
+                    await ExecuteFrozenOrdinarySubmissionAsync(retryOrdinaryFrozen, observation).ConfigureAwait(false);
+                    _lastDecisionKeys[seat] = string.Empty;
+                    return;
+                }
+
+                if (!_scheduler.TryBeginWindowEvaluation(modelWindowBinding.WindowKey))
+                {
+                    return;
+                }
+
+                long evalStart = Stopwatch.GetTimestamp();
+                AiScheduledOrdinaryOutcome scheduledOutcome = await _scheduler.EvaluateOrdinaryAsync(
+                    captured,
+                    modelWindowBinding,
+                    binding.Profile,
+                    obs => SelectFallbackOrdinaryAction(obs, binding, observedProfileId, observedStrategyId, captured.RecoveryGeneration, legalKinds)!,
+                    _stop.Token).ConfigureAwait(false);
+                LastEvalWallMsForTest = (Stopwatch.GetTimestamp() - evalStart) * 1000.0 / Stopwatch.Frequency;
+
+                if (scheduledOutcome.Kind == AiScheduledDecisionKind.AuthoritativeDeadlineReached ||
+                    scheduledOutcome.Kind == AiScheduledDecisionKind.Invalidated)
+                {
+                    _lastDecisionKeys[seat] = string.Empty;
+                    return;
+                }
+
+                chosen = scheduledOutcome.Option;
+                if (scheduledOutcome.IsFallback)
                 {
                     Observe(
                         observation.RoundId,
@@ -1264,11 +1685,11 @@ namespace Mahjong.LocalHost
                         observation.Phase,
                         (ulong)observation.StateVersion,
                         "ordinary-fallback",
-                        string.Empty,
+                        chosen?.OptionId ?? string.Empty,
                         "mahjong",
                         "fallback",
-                        "BASIC_STRATEGY_FALLBACK",
-                        exception.GetType().Name + ": " + exception.Message,
+                        scheduledOutcome.ReasonCode,
+                        scheduledOutcome.Detail,
                         observedProfileId,
                         observedStrategyId,
                         controlEpoch: observation.ControlEpoch,
@@ -1276,100 +1697,20 @@ namespace Mahjong.LocalHost
                         decisionId: observation.DecisionKey.DecisionId,
                         legalOptionCount: observation.LegalActions.Count,
                         legalCapabilities: legalKinds,
-                        receiptStatus: "Fallback");
+                        receiptStatus: "Fallback",
+                        isDefaultResolution: true);
                 }
             }
-
-            // Legacy heuristic remains the fallback for profiles that do not opt into the
-            // Basic strategy and for a defensive fallback if a Basic context is unavailable.
-            // Prioritize winning declarations (Ron, Tsumo)
-            for (int i = 0; chosen == null && i < observation.LegalActions.Count; i++)
+            else
             {
-                LegalActionOption option = observation.LegalActions[i];
-                if (option.Kind == LegalActionKind.Ron || option.Kind == LegalActionKind.Tsumo)
-                {
-                    chosen = option;
-                    break;
-                }
-            }
-
-            // Next prioritize AddedKan (加杠)
-            if (chosen == null)
-            {
-                for (int i = 0; i < observation.LegalActions.Count; i++)
-                {
-                    LegalActionOption option = observation.LegalActions[i];
-                    if (option.Kind == LegalActionKind.Kan &&
-                        option.OptionId != null &&
-                        option.OptionId.StartsWith("added-kan", StringComparison.Ordinal))
-                    {
-                        chosen = option;
-                        break;
-                    }
-                }
-            }
-
-            // Next prioritize Pon (碰) in response windows
-            if (chosen == null)
-            {
-                for (int i = 0; i < observation.LegalActions.Count; i++)
-                {
-                    LegalActionOption option = observation.LegalActions[i];
-                    if (option.Kind == LegalActionKind.Pon)
-                    {
-                        chosen = option;
-                        break;
-                    }
-                }
-            }
-
-            // Next prefer discard (prefer tsumogiri discard if available)
-            if (chosen == null && observation.MyDrawnTileId.HasValue)
-            {
-                for (int i = 0; i < observation.LegalActions.Count; i++)
-                {
-                    LegalActionOption option = observation.LegalActions[i];
-                    if (option.Kind == LegalActionKind.Discard &&
-                        option.Tile.HasValue &&
-                        option.Tile.Value == observation.MyDrawnTileId.Value)
-                    {
-                        chosen = option;
-                        break;
-                    }
-                }
-            }
-
-            if (chosen == null)
-            {
-                for (int i = 0; i < observation.LegalActions.Count; i++)
-                {
-                    LegalActionOption option = observation.LegalActions[i];
-                    if (option.Kind == LegalActionKind.Discard)
-                    {
-                        chosen = option;
-                        break;
-                    }
-                }
-            }
-
-            // Next prefer Pass
-            if (chosen == null)
-            {
-                for (int i = 0; i < observation.LegalActions.Count; i++)
-                {
-                    LegalActionOption option = observation.LegalActions[i];
-                    if (option.Kind == LegalActionKind.Pass)
-                    {
-                        chosen = option;
-                        break;
-                    }
-                }
-            }
-
-            // Fallback to first legal action
-            if (chosen == null && observation.LegalActions.Count > 0)
-            {
-                chosen = observation.LegalActions[0];
+                chosen = SelectFallbackOrdinaryAction(
+                    observation,
+                    binding,
+                    observedProfileId,
+                    observedStrategyId,
+                    captured.RecoveryGeneration,
+                    legalKinds,
+                    StrategyForTest);
             }
 
             if (chosen == null)
@@ -1472,38 +1813,86 @@ namespace Mahjong.LocalHost
                     break;
                 }
                 case LegalActionKind.Tsumo:
-                    (submitResult, submittedRequestId) = await SubmitCapturedSettlementWithIdAsync(captured, TableSettlementAction.Tsumo)
+                    if (modelWindowBinding != null)
+                    {
+                        await FreezeAndExecuteSettlementAsync(
+                            captured, modelWindowBinding, binding, observedProfileId, observedStrategyId, legalKinds, chosen,
+                            TableSettlementAction.Tsumo, abortiveReason: null).ConfigureAwait(false);
+                        _lastDecisionKeys[seat] = string.Empty;
+                        return;
+                    }
+
+                    (submitResult, submittedRequestId) = await SubmitCapturedSettlementWithIdAsync(
+                            captured, TableSettlementAction.Tsumo, abortiveReason: null, null)
                         .ConfigureAwait(false);
                     break;
                 case LegalActionKind.Ron:
-                    (submitResult, submittedRequestId) = await SubmitCapturedSettlementWithIdAsync(captured, TableSettlementAction.Ron)
+                    if (modelWindowBinding != null)
+                    {
+                        await FreezeAndExecuteSettlementAsync(
+                            captured, modelWindowBinding, binding, observedProfileId, observedStrategyId, legalKinds, chosen,
+                            TableSettlementAction.Ron, abortiveReason: null).ConfigureAwait(false);
+                        _lastDecisionKeys[seat] = string.Empty;
+                        return;
+                    }
+
+                    (submitResult, submittedRequestId) = await SubmitCapturedSettlementWithIdAsync(
+                            captured, TableSettlementAction.Ron, abortiveReason: null, null)
                         .ConfigureAwait(false);
                     break;
                 case LegalActionKind.Other when observation.BasicContext != null &&
                     observation.BasicContext.TryGetFacts(chosen, out BasicCandidateFacts otherFacts) &&
                     otherFacts.AbortiveDraw == BasicAbortiveDrawKind.NineTerminals:
+                    if (modelWindowBinding != null)
+                    {
+                        await FreezeAndExecuteSettlementAsync(
+                            captured, modelWindowBinding, binding, observedProfileId, observedStrategyId, legalKinds, chosen,
+                            TableSettlementAction.AbortiveDraw, SettlementAbortiveDrawReason.NineTerminals).ConfigureAwait(false);
+                        _lastDecisionKeys[seat] = string.Empty;
+                        return;
+                    }
+
                     (submitResult, submittedRequestId) = await SubmitCapturedSettlementWithIdAsync(
                             captured,
                             TableSettlementAction.AbortiveDraw,
-                            SettlementAbortiveDrawReason.NineTerminals)
+                            SettlementAbortiveDrawReason.NineTerminals,
+                            null)
                         .ConfigureAwait(false);
                     break;
             }
 
             if (command != null)
             {
+                if (modelWindowBinding != null)
+                {
+                    FrozenAiSubmission frozenOrd = BuildFrozenOrdinaryCommandSubmission(
+                        captured,
+                        command,
+                        CapturedCommandApi(chosen),
+                        modelWindowBinding,
+                        binding,
+                        observedProfileId,
+                        observedStrategyId,
+                        legalKinds,
+                        chosen);
+                    SaveFrozenRetry(frozenOrd);
+                    await ExecuteFrozenOrdinarySubmissionAsync(frozenOrd, observation).ConfigureAwait(false);
+                    _lastDecisionKeys[seat] = string.Empty;
+                    return;
+                }
+
                 (submitResult, submittedRequestId) = await SubmitCapturedAiCommandWithIdAsync(
                         captured,
                         command,
-                        CapturedCommandApi(chosen))
+                        CapturedCommandApi(chosen),
+                        null)
                     .ConfigureAwait(false);
             }
 
             if (submitResult != null)
             {
                 AiSubmitCompletedForTest?.Invoke(seat, observation, submitResult);
-                bool accepted = submitResult.Status == TableOperationStatus.Accepted ||
-                                submitResult.Status == TableOperationStatus.Replayed;
+                bool accepted = submitResult.IsSuccess;
                 Observe(
                     observation.RoundId,
                     seat,
@@ -1562,15 +1951,18 @@ namespace Mahjong.LocalHost
             }
         }
 
-        private async Task<(TableOperationResult Result, string RequestId)> SubmitCapturedAiCommandWithIdAsync(
+        private static TableCommandEnvelope BuildCapturedAiCommandEnvelope(
             TableAiObservationResult captured,
             RoundCommand command,
-            string api)
+            string api,
+            RequestScopeId scopeId,
+            long requestNumber,
+            out RequestId reqId,
+            out TablePayloadSha256 payloadSha)
         {
             Mahjong.Ai.AiObservation observation = captured.Observation!;
             var decisionId = new DecisionId(observation.DecisionKey.DecisionId);
-            string requestId = "local-ai-" + Interlocked.Increment(ref _requestCounter)
-                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string requestId = "local-ai-" + requestNumber.ToString(System.Globalization.CultureInfo.InvariantCulture);
             byte[] business = System.Text.Encoding.UTF8.GetBytes(
                 api + "|" + requestId + "|" + observation.RoundId + "|" + observation.StateVersion +
                 "|" + observation.Seat + "|" + command.Action + "|" +
@@ -1578,32 +1970,36 @@ namespace Mahjong.LocalHost
                 (command.MeldTiles == null || command.MeldTiles.Count == 0
                     ? "-"
                     : string.Join(",", command.MeldTiles.Select(t => t.Value))));
-            var envelope = new TableCommandEnvelope(
+            payloadSha = TablePayloadSha256.Compute(business);
+            reqId = new RequestId(requestId);
+            return new TableCommandEnvelope(
                 command,
-                new RequestId(requestId),
+                reqId,
                 new StateVersion((ulong)observation.StateVersion),
                 captured.OwnerEpoch,
                 new ControlEpoch(unchecked((ulong)observation.ControlEpoch)),
                 decisionId,
                 captured.RecoveryGeneration,
-                _scopes[observation.Seat],
+                scopeId,
                 api,
-                TablePayloadSha256.Compute(business),
+                payloadSha,
                 observation.DecisionDeadlineMillis);
-            TableOperationResult result = await _actor.SubmitAsync(envelope, _stop.Token).ConfigureAwait(false);
-            return (result, requestId);
         }
 
-        private async Task<(TableOperationResult Result, string RequestId)> SubmitCapturedSettlementWithIdAsync(
+        private static TableSettlementRequest BuildCapturedSettlementRequest(
             TableAiObservationResult captured,
             TableSettlementAction action,
-            SettlementAbortiveDrawReason? abortiveReason = null)
+            SettlementAbortiveDrawReason? abortiveReason,
+            RequestScopeId scopeId,
+            long requestNumber,
+            out RequestId reqId,
+            out string api,
+            out TablePayloadSha256 payloadSha)
         {
             Mahjong.Ai.AiObservation observation = captured.Observation!;
             var decisionId = new DecisionId(observation.DecisionKey.DecisionId);
-            string requestId = "local-ai-settle-" + Interlocked.Increment(ref _requestCounter)
-                .ToString(System.Globalization.CultureInfo.InvariantCulture);
-            string api = action == TableSettlementAction.Tsumo
+            string requestId = "local-ai-settle-" + requestNumber.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            api = action == TableSettlementAction.Tsumo
                 ? "AI_TSUMO"
                 : action == TableSettlementAction.Ron
                     ? "AI_RON"
@@ -1611,21 +2007,1094 @@ namespace Mahjong.LocalHost
             byte[] business = System.Text.Encoding.UTF8.GetBytes(
                 api + "|" + requestId + "|" + observation.RoundId + "|" + observation.StateVersion +
                 "|" + observation.Seat + "|" + (abortiveReason?.ToString() ?? "-"));
-            var request = new TableSettlementRequest(
+            payloadSha = TablePayloadSha256.Compute(business);
+            reqId = new RequestId(requestId);
+            return new TableSettlementRequest(
                 new TableSettlementIntent(observation.RoundId, action, observation.Seat, abortiveReason),
-                new RequestId(requestId),
+                reqId,
                 new StateVersion((ulong)observation.StateVersion),
                 captured.OwnerEpoch,
                 new ControlEpoch(unchecked((ulong)observation.ControlEpoch)),
                 decisionId,
                 captured.RecoveryGeneration,
-                _scopes[observation.Seat],
+                scopeId,
                 api,
-                TablePayloadSha256.Compute(business),
+                payloadSha,
                 observation.DecisionDeadlineMillis);
-            TableOperationResult result = await _actor.SubmitSettlementAsync(request, _stop.Token).ConfigureAwait(false);
+        }
+
+        private FrozenAiSubmission BuildFrozenOrdinaryCommandSubmission(
+            TableAiObservationResult captured,
+            RoundCommand command,
+            string api,
+            AiWindowBinding windowBinding,
+            SeatAiBinding seatBinding,
+            string observedProfileId,
+            string observedStrategyId,
+            string legalKinds,
+            LegalActionOption chosen)
+        {
+            Mahjong.Ai.AiObservation observation = captured.Observation!;
+            TableCommandEnvelope envelope = BuildCapturedAiCommandEnvelope(
+                captured,
+                command,
+                api,
+                _scopes[observation.Seat],
+                Interlocked.Increment(ref _requestCounter),
+                out RequestId reqId,
+                out TablePayloadSha256 payloadSha);
+            AiWindowBinding bound = windowBinding.WithRequestIdentity(_scopes[observation.Seat], reqId, api, payloadSha);
+            return new FrozenAiSubmission(
+                bound,
+                seatBinding,
+                observedProfileId,
+                observedStrategyId,
+                captured.RecoveryGeneration,
+                legalKinds,
+                commandEnvelope: envelope,
+                ordinaryOption: chosen,
+                ordinaryObservation: observation);
+        }
+
+        private Task FreezeAndExecuteSettlementAsync(
+            TableAiObservationResult captured,
+            AiWindowBinding windowBinding,
+            SeatAiBinding seatBinding,
+            string observedProfileId,
+            string observedStrategyId,
+            string legalKinds,
+            LegalActionOption chosen,
+            TableSettlementAction action,
+            SettlementAbortiveDrawReason? abortiveReason)
+        {
+            Mahjong.Ai.AiObservation observation = captured.Observation!;
+            TableSettlementRequest request = BuildCapturedSettlementRequest(
+                captured,
+                action,
+                abortiveReason,
+                _scopes[observation.Seat],
+                Interlocked.Increment(ref _requestCounter),
+                out RequestId reqId,
+                out string api,
+                out TablePayloadSha256 payloadSha);
+            AiWindowBinding bound = windowBinding.WithRequestIdentity(_scopes[observation.Seat], reqId, api, payloadSha);
+            var frozen = new FrozenAiSubmission(
+                bound,
+                seatBinding,
+                observedProfileId,
+                observedStrategyId,
+                captured.RecoveryGeneration,
+                legalKinds,
+                settlementRequest: request,
+                ordinaryOption: chosen,
+                ordinaryObservation: observation);
+            SaveFrozenRetry(frozen);
+            return ExecuteFrozenOrdinarySubmissionAsync(frozen, observation);
+        }
+
+        private async Task ExecuteFrozenOrdinarySubmissionAsync(
+            FrozenAiSubmission frozen,
+            Mahjong.Ai.AiObservation currentObservation)
+        {
+            AiWindowBinding bound = frozen.BoundIdentity;
+            int seat = bound.Seat;
+            string submittedRequestId = bound.RequestId?.Value ?? string.Empty;
+            LegalActionOption chosen = frozen.OrdinaryOption!;
+
+            TableOperationResult submitResult;
+            TableOperationResult? preflightFailure = await PersistPendingAndRevalidateAsync(bound).ConfigureAwait(false);
+            if (preflightFailure != null)
+            {
+                if (IsDefinitiveOutcome(preflightFailure.Status))
+                {
+                    ClearFrozenAndPending(seat, bound.WindowKind, frozen);
+                }
+
+                submitResult = preflightFailure;
+            }
+            else
+            {
+                (submitResult, _) = await SubmitFrozenToActorAsync(
+                        bound,
+                        frozen,
+                        token => (frozen.SettlementRequest != null
+                            ? _actor.SubmitSettlementAsync(frozen.SettlementRequest, token)
+                            : _actor.SubmitAsync(frozen.CommandEnvelope!, token)).AsTask())
+                    .ConfigureAwait(false);
+            }
+
+            AiSubmitCompletedForTest?.Invoke(seat, currentObservation, submitResult);
+            bool accepted = submitResult.IsSuccess;
+            Observe(
+                currentObservation.RoundId,
+                seat,
+                currentObservation.Phase,
+                (ulong)currentObservation.StateVersion,
+                accepted ? "ordinary" : "ordinary-rejected",
+                chosen.OptionId ?? chosen.Kind.ToString(),
+                "mahjong",
+                accepted ? "accepted" : "rejected",
+                submitResult.ReasonCode,
+                submitResult.Detail ?? string.Empty,
+                frozen.ObservedProfileId,
+                frozen.ObservedStrategyId,
+                controlEpoch: currentObservation.ControlEpoch,
+                recoveryGeneration: frozen.RecoveryGeneration,
+                decisionId: currentObservation.DecisionKey.DecisionId,
+                requestId: submitResult.Receipt?.RequestId.Value ?? submittedRequestId,
+                legalOptionCount: currentObservation.LegalActions.Count,
+                legalCapabilities: frozen.LegalKindsOrCapabilities,
+                authoritativeStateVersionAfter: checked((long)(submitResult.CommandVersion?.Value ?? submitResult.EvaluatedStateVersion.Value)),
+                eventSeq: submitResult.LastEventSeq.HasValue ? checked((long)submitResult.LastEventSeq.Value.Value) : (long?)null,
+                receiptStatus: submitResult.Receipt?.Status.ToString() ?? submitResult.Status.ToString(),
+                replayed: submitResult.Replayed);
+        }
+
+        private async Task<(TableOperationResult Result, string RequestId)> SubmitCapturedAiCommandWithIdAsync(
+            TableAiObservationResult captured,
+            RoundCommand command,
+            string api,
+            AiWindowBinding? windowBinding = null)
+        {
+            Mahjong.Ai.AiObservation observation = captured.Observation!;
+            TableCommandEnvelope envelope = BuildCapturedAiCommandEnvelope(
+                captured,
+                command,
+                api,
+                _scopes[observation.Seat],
+                Interlocked.Increment(ref _requestCounter),
+                out RequestId reqId,
+                out TablePayloadSha256 payloadSha);
+            string requestId = reqId.Value;
+
+            AiWindowBinding? bound = null;
+            if (windowBinding != null)
+            {
+                bound = windowBinding.WithRequestIdentity(_scopes[observation.Seat], reqId, api, payloadSha);
+                TableOperationResult? preflightFailure = await PersistPendingAndRevalidateAsync(bound).ConfigureAwait(false);
+                if (preflightFailure != null)
+                {
+                    return (preflightFailure, requestId);
+                }
+            }
+
+            long submitStart = Stopwatch.GetTimestamp();
+            TableOperationResult result = await _actor.SubmitAsync(envelope, _stop.Token).ConfigureAwait(false);
+            if (bound != null)
+            {
+                _scheduler?.RecordSubmitTiming((Stopwatch.GetTimestamp() - submitStart) * 1000.0 / Stopwatch.Frequency);
+                if (IsDefinitiveOutcome(result.Status))
+                {
+                    TryClearPendingBinding(observation.Seat, bound.WindowKind);
+                }
+            }
+
             return (result, requestId);
         }
+
+        private async Task<(TableOperationResult Result, string RequestId)> SubmitCapturedSettlementWithIdAsync(
+            TableAiObservationResult captured,
+            TableSettlementAction action,
+            SettlementAbortiveDrawReason? abortiveReason = null,
+            AiWindowBinding? windowBinding = null)
+        {
+            Mahjong.Ai.AiObservation observation = captured.Observation!;
+            TableSettlementRequest request = BuildCapturedSettlementRequest(
+                captured,
+                action,
+                abortiveReason,
+                _scopes[observation.Seat],
+                Interlocked.Increment(ref _requestCounter),
+                out RequestId reqId,
+                out string api,
+                out TablePayloadSha256 payloadSha);
+            string requestId = reqId.Value;
+
+            AiWindowBinding? bound = null;
+            if (windowBinding != null)
+            {
+                bound = windowBinding.WithRequestIdentity(_scopes[observation.Seat], reqId, api, payloadSha);
+                TableOperationResult? preflightFailure = await PersistPendingAndRevalidateAsync(bound).ConfigureAwait(false);
+                if (preflightFailure != null)
+                {
+                    return (preflightFailure, requestId);
+                }
+            }
+
+            long submitStart = Stopwatch.GetTimestamp();
+            TableOperationResult result = await _actor.SubmitSettlementAsync(request, _stop.Token).ConfigureAwait(false);
+            if (bound != null)
+            {
+                _scheduler?.RecordSubmitTiming((Stopwatch.GetTimestamp() - submitStart) * 1000.0 / Stopwatch.Frequency);
+                if (IsDefinitiveOutcome(result.Status))
+                {
+                    TryClearPendingBinding(observation.Seat, bound.WindowKind);
+                }
+            }
+
+            return (result, requestId);
+        }
+
+        private LegalActionOption? SelectFallbackOrdinaryAction(
+            Mahjong.Ai.AiObservation observation,
+            SeatAiBinding binding,
+            string observedProfileId,
+            string observedStrategyId,
+            long recoveryGeneration,
+            string legalKinds,
+            IAiStrategy? strategyOverride = null)
+        {
+            LegalActionOption? chosen = null;
+            IAiStrategy? strategy = strategyOverride ?? binding.OrdinaryStrategy;
+            if (strategy != null)
+            {
+                try
+                {
+                    chosen = strategy.Decide(observation, _stop.Token).Action;
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    Observe(
+                        observation.RoundId,
+                        observation.Seat,
+                        observation.Phase,
+                        (ulong)observation.StateVersion,
+                        "ordinary-fallback",
+                        string.Empty,
+                        "mahjong",
+                        "fallback",
+                        "BASIC_STRATEGY_FALLBACK",
+                        exception.GetType().Name + ": " + exception.Message,
+                        observedProfileId,
+                        observedStrategyId,
+                        controlEpoch: observation.ControlEpoch,
+                        recoveryGeneration: recoveryGeneration,
+                        decisionId: observation.DecisionKey.DecisionId,
+                        legalOptionCount: observation.LegalActions.Count,
+                        legalCapabilities: legalKinds,
+                        receiptStatus: "Fallback");
+                }
+            }
+
+            for (int i = 0; chosen == null && i < observation.LegalActions.Count; i++)
+            {
+                LegalActionOption option = observation.LegalActions[i];
+                if (option.Kind == LegalActionKind.Ron || option.Kind == LegalActionKind.Tsumo)
+                {
+                    chosen = option;
+                    break;
+                }
+            }
+
+            if (chosen == null)
+            {
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                {
+                    LegalActionOption option = observation.LegalActions[i];
+                    if (option.Kind == LegalActionKind.Kan &&
+                        option.OptionId != null &&
+                        option.OptionId.StartsWith("added-kan", StringComparison.Ordinal))
+                    {
+                        chosen = option;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen == null)
+            {
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                {
+                    LegalActionOption option = observation.LegalActions[i];
+                    if (option.Kind == LegalActionKind.Pon)
+                    {
+                        chosen = option;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen == null && observation.MyDrawnTileId.HasValue)
+            {
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                {
+                    LegalActionOption option = observation.LegalActions[i];
+                    if (option.Kind == LegalActionKind.Discard &&
+                        option.Tile.HasValue &&
+                        option.Tile.Value == observation.MyDrawnTileId.Value)
+                    {
+                        chosen = option;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen == null)
+            {
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                {
+                    LegalActionOption option = observation.LegalActions[i];
+                    if (option.Kind == LegalActionKind.Discard)
+                    {
+                        chosen = option;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen == null)
+            {
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                {
+                    LegalActionOption option = observation.LegalActions[i];
+                    if (option.Kind == LegalActionKind.Pass)
+                    {
+                        chosen = option;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen == null && observation.LegalActions.Count > 0)
+            {
+                chosen = observation.LegalActions[0];
+            }
+
+            return chosen;
+        }
+
+        private void OnActorWindowInvalidated(TableAiWindowInvalidation notification)
+        {
+            PruneStaleFrozenRetriesOnInvalidation(notification);
+
+            if (_scheduler == null)
+            {
+                return;
+            }
+
+            switch (notification.Kind)
+            {
+                case TableAiInvalidationKind.ControlChanged:
+                    if (notification.Seat.HasValue)
+                    {
+                        _scheduler.InvalidateSeatIfStale(
+                            notification.Seat.Value,
+                            notification.RoundId,
+                            notification.ControlEpoch,
+                            null,
+                            notification.RecoveryGeneration,
+                            notification.StateVersion.Value,
+                            notification.Reason);
+                    }
+                    break;
+
+                case TableAiInvalidationKind.StateAdvanced:
+                    _scheduler.InvalidateAllIfStale(
+                        notification.RoundId,
+                        notification.RecoveryGeneration,
+                        notification.StateVersion.Value,
+                        notification.Reason);
+                    break;
+
+                case TableAiInvalidationKind.RecoveryCompleted:
+                    _scheduler.InvalidateAll(
+                        newRoundId: string.IsNullOrEmpty(notification.RoundId) ? null : notification.RoundId,
+                        reasonCode: notification.Reason);
+                    break;
+
+                case TableAiInvalidationKind.RecoveryStarted:
+                case TableAiInvalidationKind.LeaseLost:
+                case TableAiInvalidationKind.Faulted:
+                case TableAiInvalidationKind.Closed:
+                    _scheduler.InvalidateAll(newRoundId: null, reasonCode: notification.Reason);
+                    break;
+            }
+        }
+
+        private async Task<bool> ReconcileAnyPendingSeatsBeforeActionAsync(TableSnapshot snapshot, bool[] blockedSeats)
+        {
+            bool hasAny;
+            lock (_pendingBySeat)
+            {
+                hasAny = _pendingBySeat.Count > 0;
+            }
+
+            if (!hasAny)
+            {
+                return false;
+            }
+
+            bool anyAccepted = false;
+            for (int seat = 0; seat < 4; seat++)
+            {
+                SeatAiBinding binding = GetActiveBinding(seat);
+                (bool blocked, bool accepted, _) = await ReconcileAllPendingForSeatCoreAsync(
+                    seat,
+                    currentWindow: null,
+                    (pending, rec, isAccepted) => Observe(
+                        pending.RoundId,
+                        seat,
+                        snapshot.Phase,
+                        (ulong)pending.StateVersion.Value,
+                        pending.WindowKind != AiEncodingWindowKind.Ordinary
+                            ? (isAccepted ? "cheat" : "cheat-fallback")
+                            : (isAccepted ? "ordinary" : "ordinary-rejected"),
+                        "reconciled",
+                        pending.WindowKind != AiEncodingWindowKind.Ordinary ? "cheat" : "mahjong",
+                        isAccepted ? "accepted" : "rejected",
+                        rec.ReceiptResult?.ReasonCode ?? rec.ReasonCode,
+                        rec.Detail,
+                        binding.Profile.ProfileId,
+                        binding.EffectiveStrategyId,
+                        controlEpoch: pending.ControlEpoch,
+                        recoveryGeneration: pending.RecoveryGeneration,
+                        decisionId: pending.DecisionId ?? string.Empty,
+                        requestId: pending.RequestId?.Value ?? string.Empty,
+                        offerId: pending.OfferId ?? string.Empty,
+                        windowId: pending.WindowId ?? string.Empty,
+                        authoritativeStateVersionAfter: checked((long)(rec.ReceiptResult!.CommandVersion?.Value ?? rec.ReceiptResult.EvaluatedStateVersion.Value)),
+                        eventSeq: rec.ReceiptResult.LastEventSeq.HasValue ? checked((long)rec.ReceiptResult.LastEventSeq.Value.Value) : (long?)null,
+                        receiptStatus: rec.ReceiptResult.Receipt?.Status.ToString() ?? rec.ReceiptResult.Status.ToString(),
+                        replayed: true),
+                    (pending, rec) => Observe(
+                        pending.RoundId,
+                        seat,
+                        snapshot.Phase,
+                        (ulong)pending.StateVersion.Value,
+                        pending.WindowKind != AiEncodingWindowKind.Ordinary ? "cheat-fallback" : "ordinary-rejected",
+                        "reconcile-conflict",
+                        pending.WindowKind != AiEncodingWindowKind.Ordinary ? "cheat" : "mahjong",
+                        "rejected",
+                        rec.ReasonCode,
+                        rec.Detail,
+                        binding.Profile.ProfileId,
+                        binding.EffectiveStrategyId,
+                        controlEpoch: pending.ControlEpoch,
+                        recoveryGeneration: pending.RecoveryGeneration,
+                        requestId: pending.RequestId?.Value ?? string.Empty,
+                        receiptStatus: "Conflict"),
+                    currentSnapshot: (snapshot.RoundId, snapshot.StateVersion)).ConfigureAwait(false);
+                if (blocked)
+                {
+                    blockedSeats[seat] = true;
+                }
+
+                if (accepted)
+                {
+                    anyAccepted = true;
+                }
+            }
+
+            return anyAccepted;
+        }
+
+        private async Task<(bool BlockedOrHandled, bool Accepted, FrozenAiSubmission? RetryFrozen)> ReconcileSeatPendingForCheatAsync(
+            int seat,
+            AiWindowBinding currentWindow,
+            TableSnapshot snapshot,
+            SeatAiBinding binding,
+            string legalCapabilities,
+            string safeDefaultOptionId,
+            bool hasThirdCandidate,
+            int spentThisRound,
+            AiCheatOpportunity view)
+        {
+            (bool blocked, bool accepted, FrozenAiSubmission? retryFrozen) = await ReconcileAllPendingForSeatCoreAsync(
+                seat,
+                currentWindow,
+                (pending, rec, isAccepted) => Observe(
+                    pending.RoundId,
+                    seat,
+                    snapshot.Phase,
+                    (ulong)pending.StateVersion.Value,
+                    isAccepted ? "cheat" : "cheat-fallback",
+                    "reconciled",
+                    "cheat",
+                    isAccepted ? "accepted" : "rejected",
+                    rec.ReceiptResult?.ReasonCode ?? rec.ReasonCode,
+                    rec.Detail,
+                    binding.Profile.ProfileId,
+                    binding.EffectiveStrategyId,
+                    controlEpoch: pending.ControlEpoch,
+                    recoveryGeneration: pending.RecoveryGeneration,
+                    decisionId: pending.DecisionId ?? string.Empty,
+                    requestId: pending.RequestId?.Value ?? string.Empty,
+                    offerId: pending.OfferId ?? string.Empty,
+                    windowId: pending.WindowId ?? string.Empty,
+                    isOfferChoice: view.IsOfferChoice,
+                    hasThirdCandidate: hasThirdCandidate,
+                    safeDefaultOptionId: safeDefaultOptionId,
+                    legalOptionCount: view.Options.Count,
+                    legalCapabilities: legalCapabilities,
+                    cheatPointsBefore: view.CheatPoints,
+                    spentThisRoundBefore: spentThisRound,
+                    authoritativeStateVersionAfter: checked((long)(rec.ReceiptResult!.CommandVersion?.Value ?? rec.ReceiptResult.EvaluatedStateVersion.Value)),
+                    eventSeq: rec.ReceiptResult.LastEventSeq.HasValue ? checked((long)rec.ReceiptResult.LastEventSeq.Value.Value) : (long?)null,
+                    receiptStatus: rec.ReceiptResult.Receipt?.Status.ToString() ?? rec.ReceiptResult.Status.ToString(),
+                    replayed: true),
+                (pending, rec) => Observe(
+                    pending.RoundId,
+                    seat,
+                    snapshot.Phase,
+                    (ulong)pending.StateVersion.Value,
+                    "cheat-fallback",
+                    "reconcile-conflict",
+                    "cheat",
+                    "rejected",
+                    rec.ReasonCode,
+                    rec.Detail,
+                    binding.Profile.ProfileId,
+                    binding.EffectiveStrategyId,
+                    controlEpoch: pending.ControlEpoch,
+                    recoveryGeneration: pending.RecoveryGeneration,
+                    requestId: pending.RequestId?.Value ?? string.Empty,
+                    receiptStatus: "Conflict")).ConfigureAwait(false);
+
+            if (blocked)
+            {
+                return (true, false, null);
+            }
+
+            if (accepted)
+            {
+                return (true, true, null);
+            }
+
+            return (false, false, retryFrozen);
+        }
+
+        private async Task<(bool BlockedOrHandled, FrozenAiSubmission? RetryFrozen)> ReconcileSeatPendingForOrdinaryAsync(
+            int seat,
+            AiWindowBinding currentWindow,
+            Mahjong.Ai.AiObservation observation,
+            long recoveryGeneration,
+            SeatAiBinding binding,
+            string legalKinds)
+        {
+            (bool blocked, bool accepted, FrozenAiSubmission? retryFrozen) = await ReconcileAllPendingForSeatCoreAsync(
+                seat,
+                currentWindow,
+                (pending, rec, isAccepted) => Observe(
+                    pending.RoundId,
+                    seat,
+                    observation.Phase,
+                    (ulong)pending.StateVersion.Value,
+                    isAccepted ? "ordinary" : "ordinary-rejected",
+                    "reconciled",
+                    "mahjong",
+                    isAccepted ? "accepted" : "rejected",
+                    rec.ReceiptResult?.ReasonCode ?? rec.ReasonCode,
+                    rec.Detail,
+                    binding.Profile.ProfileId,
+                    binding.EffectiveStrategyId,
+                    controlEpoch: pending.ControlEpoch,
+                    recoveryGeneration: recoveryGeneration,
+                    decisionId: pending.DecisionId ?? string.Empty,
+                    requestId: pending.RequestId?.Value ?? string.Empty,
+                    legalOptionCount: observation.LegalActions.Count,
+                    legalCapabilities: legalKinds,
+                    authoritativeStateVersionAfter: checked((long)(rec.ReceiptResult!.CommandVersion?.Value ?? rec.ReceiptResult.EvaluatedStateVersion.Value)),
+                    eventSeq: rec.ReceiptResult.LastEventSeq.HasValue ? checked((long)rec.ReceiptResult.LastEventSeq.Value.Value) : (long?)null,
+                    receiptStatus: rec.ReceiptResult.Receipt?.Status.ToString() ?? rec.ReceiptResult.Status.ToString(),
+                    replayed: true),
+                (pending, rec) => Observe(
+                    pending.RoundId,
+                    seat,
+                    observation.Phase,
+                    (ulong)pending.StateVersion.Value,
+                    "ordinary-rejected",
+                    "reconcile-conflict",
+                    "mahjong",
+                    "rejected",
+                    rec.ReasonCode,
+                    rec.Detail,
+                    binding.Profile.ProfileId,
+                    binding.EffectiveStrategyId,
+                    controlEpoch: pending.ControlEpoch,
+                    recoveryGeneration: recoveryGeneration,
+                    requestId: pending.RequestId?.Value ?? string.Empty,
+                    receiptStatus: "Conflict")).ConfigureAwait(false);
+
+            return (blocked || accepted, retryFrozen);
+        }
+
+        private async Task<(bool Blocked, bool Accepted, FrozenAiSubmission? RetryFrozen)> ReconcileAllPendingForSeatCoreAsync(
+            int seat,
+            AiWindowBinding? currentWindow,
+            Action<AiWindowBinding, AiReceiptReconcileResult, bool> observeReconciled,
+            Action<AiWindowBinding, AiReceiptReconcileResult> observeConflict,
+            (string RoundId, StateVersion StateVersion)? currentSnapshot = null)
+        {
+            List<AiWindowBinding>? pendingList = SnapshotPendingBindingsForSeat(seat);
+            if (pendingList == null || pendingList.Count == 0)
+            {
+                return (false, false, null);
+            }
+
+            bool blocked = false;
+            bool anyAccepted = false;
+            FrozenAiSubmission? retryFrozen = null;
+            for (int i = 0; i < pendingList.Count; i++)
+            {
+                AiWindowBinding pending = pendingList[i];
+                if (!pending.HasRequestIdentity)
+                {
+                    TryClearPendingBinding(pending.Seat, pending.WindowKind);
+                    ClearFrozenRetryIfMatching(pending.Seat, pending.WindowKind, pending.RequestId);
+                    continue;
+                }
+
+                AiReceiptReconcileResult rec = await _actor
+                    .ReconcileAiRequestAsync(pending, _stop.Token)
+                    .ConfigureAwait(false);
+                if (rec.Status == AiReceiptReconcileStatus.NotFound)
+                {
+                    FrozenAiSubmission? frozen = PeekFrozenRetry(pending.Seat, pending.WindowKind);
+                    if (frozen != null && frozen.BoundIdentity.RequestId == pending.RequestId)
+                    {
+                        if (frozen.MayHaveReachedActor)
+                        {
+                            blocked = true;
+                            continue;
+                        }
+
+                        if (IsWindowPastAuthoritativeDeadline(frozen.BoundIdentity) ||
+                            (currentSnapshot.HasValue &&
+                             (!string.Equals(frozen.BoundIdentity.RoundId, currentSnapshot.Value.RoundId, StringComparison.Ordinal) ||
+                              frozen.BoundIdentity.StateVersion.Value < currentSnapshot.Value.StateVersion.Value)))
+                        {
+                            ClearFrozenAndPending(pending.Seat, pending.WindowKind, frozen);
+                            continue;
+                        }
+
+                        if (currentWindow == null)
+                        {
+                            // Pre-action reconciliation sweep: preserve pending & frozen retry until the window handler checks currentWindow.
+                            continue;
+                        }
+
+                        if (MatchesFrozenWindow(frozen.BoundIdentity, currentWindow) &&
+                            !IsWindowPastAuthoritativeDeadline(currentWindow))
+                        {
+                            if (pending.WindowKind == currentWindow.WindowKind)
+                            {
+                                retryFrozen ??= frozen;
+                            }
+
+                            continue;
+                        }
+
+                        ClearFrozenAndPending(pending.Seat, pending.WindowKind, frozen);
+                        continue;
+                    }
+
+                    TryClearPendingBinding(pending.Seat, pending.WindowKind);
+                    continue;
+                }
+
+                if (rec.Status == AiReceiptReconcileStatus.Reconciled && rec.ReceiptResult != null)
+                {
+                    _scheduler?.RecordReconciledOriginalRequest();
+                    ClearFrozenRetryIfMatching(pending.Seat, pending.WindowKind, pending.RequestId);
+                    TryClearPendingBinding(pending.Seat, pending.WindowKind);
+                    bool accepted = rec.ReceiptResult.IsSuccess;
+                    observeReconciled(pending, rec, accepted);
+                    if (accepted)
+                    {
+                        anyAccepted = true;
+                    }
+
+                    continue;
+                }
+
+                if (rec.Status == AiReceiptReconcileStatus.Conflict)
+                {
+                    // Retain the pending binding so conflicting/tampered state continues to block duplicate submission.
+                    observeConflict(pending, rec);
+                    blocked = true;
+                    continue;
+                }
+
+                if (rec.Status == AiReceiptReconcileStatus.Failed)
+                {
+                    // Lookup unavailable: preserve original pending binding and block new evaluations/submissions for this seat.
+                    blocked = true;
+                }
+            }
+
+            return (blocked, anyAccepted, retryFrozen);
+        }
+
+        private void SaveFrozenRetry(FrozenAiSubmission frozen)
+        {
+            lock (_pendingBySeat)
+            {
+                _frozenRetryBySeat[(frozen.BoundIdentity.Seat, frozen.BoundIdentity.WindowKind)] = frozen;
+            }
+        }
+
+        private FrozenAiSubmission? PeekFrozenRetry(int seat, AiEncodingWindowKind kind)
+        {
+            lock (_pendingBySeat)
+            {
+                return _frozenRetryBySeat.TryGetValue((seat, kind), out FrozenAiSubmission? frozen) ? frozen : null;
+            }
+        }
+
+        private async Task<(TableOperationResult Result, bool Definitive)> SubmitFrozenToActorAsync(
+            AiWindowBinding bound,
+            FrozenAiSubmission frozen,
+            Func<CancellationToken, Task<TableOperationResult>> submitAction)
+        {
+            if (BeforeFrozenSubmitForTest != null)
+            {
+                await BeforeFrozenSubmitForTest(bound).ConfigureAwait(false);
+            }
+
+            SetFrozenReachedActor(bound.Seat, bound.WindowKind, frozen, reached: true);
+            long submitStart = Stopwatch.GetTimestamp();
+            TableOperationResult result = await submitAction(_stop.Token).ConfigureAwait(false);
+            _scheduler?.RecordSubmitTiming((Stopwatch.GetTimestamp() - submitStart) * 1000.0 / Stopwatch.Frequency);
+            bool definitive = CompleteFrozenSubmissionAttempt(bound.Seat, bound.WindowKind, frozen, result);
+            return (result, definitive);
+        }
+
+        /// <summary>
+        /// Reconciles post-submit state for one frozen submission: definitive outcomes clear the pending
+        /// binding; typed non-admission (<see cref="TableOperationResult.Admitted"/> is false) proves
+        /// nothing entered the actor mailbox so <c>MayHaveReachedActor</c> returns to false; uncertain
+        /// admitted failures keep the conservative lock for receipt reconciliation.
+        /// </summary>
+        private bool CompleteFrozenSubmissionAttempt(
+            int seat,
+            AiEncodingWindowKind kind,
+            FrozenAiSubmission expected,
+            TableOperationResult result)
+        {
+            if (IsDefinitiveOutcome(result.Status))
+            {
+                ClearFrozenAndPending(seat, kind, expected);
+                return true;
+            }
+
+            if (!result.Admitted)
+            {
+                SetFrozenReachedActor(seat, kind, expected, reached: false);
+            }
+
+            return false;
+        }
+
+        private void SetFrozenReachedActor(int seat, AiEncodingWindowKind kind, FrozenAiSubmission expected, bool reached)
+        {
+            lock (_pendingBySeat)
+            {
+                if (_frozenRetryBySeat.TryGetValue((seat, kind), out FrozenAiSubmission? current) &&
+                    ReferenceEquals(current, expected))
+                {
+                    current.MayHaveReachedActor = reached;
+                }
+            }
+        }
+
+        private void ClearFrozenRetryIfMatching(int seat, AiEncodingWindowKind kind, RequestId? requestId)
+        {
+            lock (_pendingBySeat)
+            {
+                if (_frozenRetryBySeat.TryGetValue((seat, kind), out FrozenAiSubmission? existing) &&
+                    existing.BoundIdentity.RequestId == requestId)
+                {
+                    _frozenRetryBySeat.Remove((seat, kind));
+                }
+            }
+        }
+
+        private void ClearFrozenAndPending(int seat, AiEncodingWindowKind kind, FrozenAiSubmission expected)
+        {
+            lock (_pendingBySeat)
+            {
+                if (_frozenRetryBySeat.TryGetValue((seat, kind), out FrozenAiSubmission? current) &&
+                    ReferenceEquals(current, expected))
+                {
+                    _frozenRetryBySeat.Remove((seat, kind));
+                }
+            }
+
+            TryClearPendingBinding(seat, kind);
+        }
+
+        private void PruneStaleFrozenRetriesOnInvalidation(TableAiWindowInvalidation notification)
+        {
+            lock (_pendingBySeat)
+            {
+                if (_frozenRetryBySeat.Count == 0)
+                {
+                    return;
+                }
+
+                List<(int Seat, AiEncodingWindowKind Kind)>? toRemove = null;
+                foreach (KeyValuePair<(int Seat, AiEncodingWindowKind Kind), FrozenAiSubmission> pair in _frozenRetryBySeat)
+                {
+                    FrozenAiSubmission frozen = pair.Value;
+                    if (frozen.MayHaveReachedActor)
+                    {
+                        continue;
+                    }
+
+                    bool stale = notification.Kind switch
+                    {
+                        TableAiInvalidationKind.ControlChanged =>
+                            !notification.Seat.HasValue ||
+                            (pair.Key.Seat == notification.Seat.Value &&
+                             (!string.Equals(frozen.BoundIdentity.RoundId, notification.RoundId, StringComparison.Ordinal) ||
+                              frozen.BoundIdentity.ControlEpoch != notification.ControlEpoch ||
+                              frozen.BoundIdentity.RecoveryGeneration != notification.RecoveryGeneration ||
+                              frozen.BoundIdentity.StateVersion.Value < notification.StateVersion.Value)),
+                        TableAiInvalidationKind.StateAdvanced =>
+                            !string.Equals(frozen.BoundIdentity.RoundId, notification.RoundId, StringComparison.Ordinal) ||
+                            frozen.BoundIdentity.RecoveryGeneration != notification.RecoveryGeneration ||
+                            frozen.BoundIdentity.StateVersion.Value < notification.StateVersion.Value,
+                        _ => true
+                    };
+
+                    if (stale)
+                    {
+                        toRemove ??= new List<(int, AiEncodingWindowKind)>(2);
+                        toRemove.Add(pair.Key);
+                    }
+                }
+
+                if (toRemove != null)
+                {
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        _frozenRetryBySeat.Remove(toRemove[i]);
+                    }
+                }
+            }
+        }
+
+        private static bool MatchesFrozenWindow(AiWindowBinding frozen, AiWindowBinding current)
+        {
+            return string.Equals(frozen.SessionId, current.SessionId, StringComparison.Ordinal) &&
+                   string.Equals(frozen.RoundId, current.RoundId, StringComparison.Ordinal) &&
+                   frozen.Seat == current.Seat &&
+                   frozen.WindowKind == current.WindowKind &&
+                   frozen.Phase == current.Phase &&
+                   frozen.StateVersion == current.StateVersion &&
+                   frozen.ControlEpoch == current.ControlEpoch &&
+                   frozen.OwnerEpoch == current.OwnerEpoch &&
+                   frozen.RecoveryGeneration == current.RecoveryGeneration &&
+                   string.Equals(frozen.DecisionId, current.DecisionId, StringComparison.Ordinal) &&
+                   string.Equals(frozen.OfferId, current.OfferId, StringComparison.Ordinal) &&
+                   string.Equals(frozen.WindowId, current.WindowId, StringComparison.Ordinal);
+        }
+
+        private bool IsWindowPastAuthoritativeDeadline(AiWindowBinding window) =>
+            window.EffectiveDeadlineMillis.HasValue &&
+            _clock.MonotonicMillis >= window.EffectiveDeadlineMillis.Value;
+
+        private sealed class FrozenAiSubmission
+        {
+            public FrozenAiSubmission(
+                AiWindowBinding boundIdentity,
+                SeatAiBinding seatBinding,
+                string observedProfileId,
+                string observedStrategyId,
+                long recoveryGeneration,
+                string legalKindsOrCapabilities,
+                TableCommandEnvelope? commandEnvelope = null,
+                LegalActionOption? ordinaryOption = null,
+                Mahjong.Ai.AiObservation? ordinaryObservation = null,
+                TableSettlementRequest? settlementRequest = null,
+                TableAiCheatPlan? cheatPlan = null,
+                bool allowTakeoverPaidCheats = false,
+                AiCheatOpportunity? cheatOpportunity = null,
+                int spentThisRoundBefore = 0,
+                string safeDefaultOptionId = "",
+                bool hasThirdCandidate = false,
+                bool usedSafeDefaultFallback = false)
+            {
+                BoundIdentity = boundIdentity;
+                SeatBinding = seatBinding;
+                ObservedProfileId = observedProfileId;
+                ObservedStrategyId = observedStrategyId;
+                RecoveryGeneration = recoveryGeneration;
+                LegalKindsOrCapabilities = legalKindsOrCapabilities;
+                CommandEnvelope = commandEnvelope;
+                OrdinaryOption = ordinaryOption;
+                OrdinaryObservation = ordinaryObservation;
+                SettlementRequest = settlementRequest;
+                CheatPlan = cheatPlan;
+                AllowTakeoverPaidCheats = allowTakeoverPaidCheats;
+                CheatOpportunity = cheatOpportunity;
+                SpentThisRoundBefore = spentThisRoundBefore;
+                SafeDefaultOptionId = safeDefaultOptionId;
+                HasThirdCandidate = hasThirdCandidate;
+                UsedSafeDefaultFallback = usedSafeDefaultFallback;
+            }
+
+            public AiWindowBinding BoundIdentity { get; }
+            public SeatAiBinding SeatBinding { get; }
+            public string ObservedProfileId { get; }
+            public string ObservedStrategyId { get; }
+            public long RecoveryGeneration { get; }
+            public string LegalKindsOrCapabilities { get; }
+            public TableCommandEnvelope? CommandEnvelope { get; }
+            public LegalActionOption? OrdinaryOption { get; }
+            public Mahjong.Ai.AiObservation? OrdinaryObservation { get; }
+            public TableSettlementRequest? SettlementRequest { get; }
+            public TableAiCheatPlan? CheatPlan { get; }
+            public bool AllowTakeoverPaidCheats { get; }
+            public AiCheatOpportunity? CheatOpportunity { get; }
+            public int SpentThisRoundBefore { get; }
+            public string SafeDefaultOptionId { get; }
+            public bool HasThirdCandidate { get; }
+            public bool UsedSafeDefaultFallback { get; }
+            public bool MayHaveReachedActor { get; set; }
+        }
+
+        private List<AiWindowBinding>? SnapshotPendingBindingsForSeat(int seat)
+        {
+            lock (_pendingBySeat)
+            {
+                if (_pendingBySeat.Count == 0)
+                {
+                    return null;
+                }
+
+                List<AiWindowBinding>? list = null;
+                foreach (KeyValuePair<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding> pair in _pendingBySeat)
+                {
+                    if (pair.Key.Seat == seat)
+                    {
+                        list ??= new List<AiWindowBinding>(2);
+                        list.Add(pair.Value);
+                    }
+                }
+
+                return list;
+            }
+        }
+
+        private async Task<TableOperationResult?> PersistPendingAndRevalidateAsync(AiWindowBinding bound)
+        {
+            long persistStart = Stopwatch.GetTimestamp();
+            try
+            {
+                SetPendingBinding(bound.Seat, bound.WindowKind, bound);
+            }
+            catch (LocalTableException exception) when (exception.ErrorKind == LocalTableErrorKind.CorruptState)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _scheduler?.RecordPreSubmitPersistTiming((Stopwatch.GetTimestamp() - persistStart) * 1000.0 / Stopwatch.Frequency);
+                bool ambiguousPostInstall = exception.Message.Contains("outcome ambiguous", StringComparison.Ordinal);
+                return TableOperationResult.Failed(
+                    bound.StateVersion,
+                    ambiguousPostInstall ? TableRuntimeReasonCode.CommitOutcomeUnknown : TableRuntimeReasonCode.CommitFailed,
+                    "AI pending sidecar persistence failed before actor admission: " + exception.Message);
+            }
+
+            _scheduler?.RecordPreSubmitPersistTiming((Stopwatch.GetTimestamp() - persistStart) * 1000.0 / Stopwatch.Frequency);
+
+            long revalStart = Stopwatch.GetTimestamp();
+            TableOperationResult reval = await _actor
+                .RevalidateAiWindowAsync(bound, _stop.Token)
+                .ConfigureAwait(false);
+            _scheduler?.RecordRevalidateTiming((Stopwatch.GetTimestamp() - revalStart) * 1000.0 / Stopwatch.Frequency);
+            if (reval.Status != TableOperationStatus.Configured)
+            {
+                _scheduler?.RecordStaleWindowRejected();
+                if (IsDefinitiveOutcome(reval.Status))
+                {
+                    TryClearPendingBinding(bound.Seat, bound.WindowKind);
+                }
+
+                return reval;
+            }
+
+            return null;
+        }
+
+        private void SetPendingBinding(int seat, AiEncodingWindowKind kind, AiWindowBinding binding)
+        {
+            lock (_pendingBySeat)
+            {
+                try
+                {
+                    _store.SaveAiPendingBinding(binding);
+                    _pendingBySeat[(seat, kind)] = binding;
+                }
+                catch
+                {
+                    SyncPendingFromStoreLocked();
+                    throw;
+                }
+            }
+        }
+
+        private void ClearPendingBinding(int seat, AiEncodingWindowKind kind)
+        {
+            lock (_pendingBySeat)
+            {
+                if (!_pendingBySeat.ContainsKey((seat, kind)))
+                {
+                    return;
+                }
+
+                try
+                {
+                    _store.RemoveAiPendingBinding(seat, kind);
+                    _pendingBySeat.Remove((seat, kind));
+                }
+                catch
+                {
+                    SyncPendingFromStoreLocked();
+                    throw;
+                }
+            }
+        }
+
+        private void TryClearPendingBinding(int seat, AiEncodingWindowKind kind)
+        {
+            long clearStart = Stopwatch.GetTimestamp();
+            try
+            {
+                ClearPendingBinding(seat, kind);
+            }
+            catch (LocalTableException exception) when (exception.ErrorKind == LocalTableErrorKind.CorruptState)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                _lastLoopErrorForTest = exception.GetType().Name + ":" + exception.Message;
+            }
+            finally
+            {
+                _scheduler?.RecordPostSubmitPersistTiming((Stopwatch.GetTimestamp() - clearStart) * 1000.0 / Stopwatch.Frequency);
+            }
+        }
+
+        private void SyncPendingFromStoreLocked()
+        {
+            IReadOnlyList<AiWindowBinding> storeBindings = _store.LoadAiPendingBindings();
+            _pendingBySeat.Clear();
+            for (int i = 0; i < storeBindings.Count; i++)
+            {
+                AiWindowBinding restored = storeBindings[i];
+                _pendingBySeat[(restored.Seat, restored.WindowKind)] = restored;
+            }
+        }
+
+        private static bool IsDefinitiveOutcome(TableOperationStatus status) =>
+            status == TableOperationStatus.Accepted ||
+            status == TableOperationStatus.Replayed ||
+            status == TableOperationStatus.Rejected ||
+            status == TableOperationStatus.Conflict;
 
         private async Task SubmitExhaustiveDrawAsync(TableSnapshot snapshot, int seat)
         {
@@ -1649,7 +3118,7 @@ namespace Mahjong.LocalHost
                 "AI_EXHAUSTIVE_DRAW",
                 TablePayloadSha256.Compute(business));
             TableOperationResult result = await _actor.SubmitSettlementAsync(request, _stop.Token).ConfigureAwait(false);
-            if (result.Status != TableOperationStatus.Accepted && result.Status != TableOperationStatus.Replayed)
+            if (!result.IsSuccess)
             {
                 _lastOpenResultForTest = "exhaust:" + result.Status + ":" + result.ReasonCode + ":" + result.Detail;
             }

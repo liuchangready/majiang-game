@@ -13,6 +13,7 @@ namespace Mahjong.Ai
         public const string Basic = "baseline-basic";
         public const string RandomCheatBasic = "baseline-basic-random-cheat";
         public const string ScoredCheatBasic = "scored-cheat-basic";
+        public const string ModelInference = "model-inference";
         public const string SupportedHeuristicModelVersion = "heuristic-v1";
 
         public static bool IsBuiltIn(string? profileId)
@@ -20,7 +21,8 @@ namespace Mahjong.Ai
             return string.Equals(profileId, LegacyHeuristic, StringComparison.Ordinal) ||
                    string.Equals(profileId, Basic, StringComparison.Ordinal) ||
                    string.Equals(profileId, RandomCheatBasic, StringComparison.Ordinal) ||
-                   string.Equals(profileId, ScoredCheatBasic, StringComparison.Ordinal);
+                   string.Equals(profileId, ScoredCheatBasic, StringComparison.Ordinal) ||
+                   string.Equals(profileId, ModelInference, StringComparison.Ordinal);
         }
 
         public static bool IsCompatibleHeuristicModelVersion(string? modelVersion)
@@ -251,6 +253,24 @@ namespace Mahjong.Ai
                 AiProfileIds.ScoredCheatBasic,
                 style,
                 cheatPolicy ?? new AiCheatPolicy(enabled: true),
+                modelVersion: modelVersion,
+                fallbackStrategyId: fallbackStrategyId,
+                seed: seed);
+        }
+
+        public static CharacterAiProfile CreateModel(
+            string profileId = AiProfileIds.ModelInference,
+            CharacterStyle? style = null,
+            AiCheatPolicy? cheatPolicy = null,
+            string? modelVersion = null,
+            string? fallbackStrategyId = AiProfileIds.Basic,
+            ulong? seed = null)
+        {
+            return new CharacterAiProfile(
+                profileId,
+                AiProfileIds.ModelInference,
+                style,
+                cheatPolicy ?? new AiCheatPolicy(enabled: false),
                 modelVersion: modelVersion,
                 fallbackStrategyId: fallbackStrategyId,
                 seed: seed);

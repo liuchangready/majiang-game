@@ -109,11 +109,33 @@ namespace Mahjong.LocalHost
                     environment.ResolveId()).ScopeId;
             }
 
+            IReadOnlyList<AiWindowBinding> unresolvedPending = store.LoadAiPendingBindings();
+            for (int i = 0; i < unresolvedPending.Count; i++)
+            {
+                AiWindowBinding pending = unresolvedPending[i];
+                if (pending.WindowKind == Mahjong.Ai.AiEncodingWindowKind.Ordinary &&
+                    string.Equals(pending.SessionId, options.RoomId, StringComparison.Ordinal) &&
+                    pending.ScopeId.HasValue &&
+                    !pending.ScopeId.Value.IsEmpty &&
+                    store.Scopes.ReadScopeForCommit(pending.ScopeId.Value) == null)
+                {
+                    TableScopeRecord historical = store.IssueScope(
+                        "local-" + options.RoomId + "-seat" + pending.Seat,
+                        TableScopeRole.Player,
+                        options.RoomId,
+                        now,
+                        expires,
+                        pending.ScopeId.Value.Value);
+                    store.Scopes.Revoke(historical.ScopeId, now);
+                }
+            }
+
             _driver = new LocalTableDriver(
                 actor, options, store, scopes,
                 () => room != null ? room.CanTickAuthority : _sessionOpen,
                 _temporaryFuriten, _riichiFuriten,
-                room != null ? new Func<int, bool>(room.CanOpenHumanDecision) : null);
+                room != null ? new Func<int, bool>(room.CanOpenHumanDecision) : null,
+                environment.ResolveClock());
             if (options.AutoPlay && !deferDriver)
             {
                 _driver.Start();
@@ -157,6 +179,7 @@ namespace Mahjong.LocalHost
             bool[] riichiFuriten = store.LoadRiichiFuriten();
             try
             {
+                _ = store.LoadAiPendingBindings();
                 var facts = new LocalSnapshotFacts(environment, clock);
                 TableActor actor;
                 if (store.Exists)
@@ -413,9 +436,12 @@ namespace Mahjong.LocalHost
                 }
             };
 
+            IReceiptStore receiptPort = options.WrapReceiptStoreForTest != null
+                ? options.WrapReceiptStoreForTest(store)
+                : store;
             var durable = new TableDurableContext(
                 store,
-                store,
+                receiptPort,
                 store,
                 store,
                 store.Scopes,
