@@ -92,6 +92,12 @@ namespace Mahjong.TableRuntime
 
         private readonly Dictionary<string, CheatRequestBinding> _cheatRequestBindings =
             new Dictionary<string, CheatRequestBinding>(StringComparer.Ordinal);
+        private readonly Dictionary<string, CheatRequestBinding> _inMemoryOrdinaryReceipts =
+            new Dictionary<string, CheatRequestBinding>(StringComparer.Ordinal);
+        private readonly Dictionary<string, int> _knownRequestSeats =
+            new Dictionary<string, int>(StringComparer.Ordinal);
+
+        public event Action<TableAiWindowInvalidation>? AiWindowInvalidated;
         private StateVersion _stateVersion;
         private EventSeq _lastEventSeq = new EventSeq(0);
         private OwnerEpoch _ownerEpoch;
@@ -797,6 +803,62 @@ namespace Mahjong.TableRuntime
         }
 
         /// <summary>
+        /// Serially re-validates a host-held <see cref="AiWindowBinding"/> inside the actor's
+        /// single-consumer mailbox without mutating game state or ledger.
+        /// </summary>
+        public ValueTask<TableOperationResult> RevalidateAiWindowAsync(
+            AiWindowBinding binding,
+            CancellationToken cancellationToken = default)
+        {
+            if (binding == null)
+            {
+                throw new ArgumentNullException(nameof(binding));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = new RevalidateAiWindowMailboxMessage(binding);
+            TableMailboxEnqueueStatus enqueue = _mailbox.TryEnqueueControl(message);
+            if (enqueue != TableMailboxEnqueueStatus.Enqueued)
+            {
+                return new ValueTask<TableOperationResult>(AdmissionFailure(enqueue));
+            }
+
+            EnsurePump();
+            return new ValueTask<TableOperationResult>(message.Completion.Task);
+        }
+
+        /// <summary>
+        /// Reconciles an unresolved AI request inside the actor's serial queue using the original
+        /// request identity (<c>(ScopeId, RequestId, Api, PayloadSha256)</c>) before any retry or
+        /// fallback submission may proceed.
+        /// </summary>
+        public ValueTask<AiReceiptReconcileResult> ReconcileAiRequestAsync(
+            AiWindowBinding binding,
+            CancellationToken cancellationToken = default)
+        {
+            if (binding == null)
+            {
+                throw new ArgumentNullException(nameof(binding));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = new ReconcileAiRequestMailboxMessage(binding);
+            TableMailboxEnqueueStatus enqueue = _mailbox.TryEnqueueControl(message);
+            if (enqueue != TableMailboxEnqueueStatus.Enqueued)
+            {
+                return new ValueTask<AiReceiptReconcileResult>(
+                    AiReceiptReconcileResult.Failed(
+                        enqueue == TableMailboxEnqueueStatus.Full
+                            ? TableRuntimeReasonCode.MailboxFull
+                            : TableRuntimeReasonCode.ActorClosed,
+                        "The AI reconciliation message was not admitted."));
+            }
+
+            EnsurePump();
+            return new ValueTask<AiReceiptReconcileResult>(message.Completion.Task);
+        }
+
+        /// <summary>
         /// Disconnect is an authority message: the connection status, grace deadline and any
         /// immediate takeover are applied on the actor, using the actor monotonic clock.
         /// </summary>
@@ -1252,6 +1314,14 @@ namespace Mahjong.TableRuntime
                                 aiCheatSubmit.Plan,
                                 aiCheatSubmit.AllowTakeoverPaidCheats).ConfigureAwait(false));
                         break;
+                    case RevalidateAiWindowMailboxMessage revalidateAi:
+                        revalidateAi.Completion.TrySetResult(
+                            ProcessRevalidateAiWindow(revalidateAi.Binding));
+                        break;
+                    case ReconcileAiRequestMailboxMessage reconcileAi:
+                        reconcileAi.Completion.TrySetResult(
+                            await ProcessReconcileAiRequestAsync(reconcileAi.Binding).ConfigureAwait(false));
+                        break;
                     case ControlSnapshotMailboxMessage controlSnapshot:
                         controlSnapshot.Completion.TrySetResult(BuildControlSnapshot());
                         break;
@@ -1287,6 +1357,7 @@ namespace Mahjong.TableRuntime
                         CloseAllStreams(TableStreamTerminationKind.ActorClosed, ProtocolErrorCode.LocalClosed, "actor closed");
                         _lifecycle = TableActorLifecycle.Closed;
                         _lifecycleReason = "actor closed";
+                        RaiseAiWindowInvalidated(TableAiInvalidationKind.Closed, null, "actor closed");
                         close.Completion.TrySetResult(true);
                         break;
                     case DurableRecoveryMailboxMessage recovery:
@@ -1328,9 +1399,34 @@ namespace Mahjong.TableRuntime
             TableCommandEnvelope command,
             Func<ValueTask<TableOperationResult>> core)
         {
+            if (command.HasDurableIdentity && _knownRequestSeats.Count < _options.CheatRequestBindingCapacity)
+            {
+                string scopedKey = command.ScopeId!.Value.Value + "|" + command.RequestId.Value;
+                if (!_knownRequestSeats.ContainsKey(scopedKey))
+                {
+                    _knownRequestSeats[scopedKey] = command.Command.Seat;
+                }
+            }
+
             if (_durable == null)
             {
-                return await core().ConfigureAwait(false);
+                TableOperationResult nonDurableResult = await core().ConfigureAwait(false);
+                if (command.HasDurableIdentity &&
+                    (nonDurableResult.Status == TableOperationStatus.Accepted ||
+                     (nonDurableResult.Status == TableOperationStatus.Rejected &&
+                      ShouldPersistRejection(nonDurableResult.ReasonCode))) &&
+                    _inMemoryOrdinaryReceipts.Count < _options.CheatRequestBindingCapacity)
+                {
+                    _inMemoryOrdinaryReceipts[command.RequestId.Value] = new CheatRequestBinding(
+                        command.ScopeId!.Value,
+                        command.Api!,
+                        command.PayloadSha256!.Value,
+                        nonDurableResult,
+                        command.Command.Seat,
+                        command.Command.RoundId);
+                }
+
+                return nonDurableResult;
             }
 
             if (!command.HasDurableIdentity)
@@ -4462,12 +4558,15 @@ namespace Mahjong.TableRuntime
                     string.Equals(cheatEnvelope.Api, AiCheatApi, StringComparison.Ordinal);
                 if (internalAiCheat)
                 {
-                    // Host-generated AI cheat: there is no client scope or durable receipt to
-                    // look up. The command still travels through the same journal, commit,
-                    // recovery and Domain validation path.
+                    // Host-generated AI cheat: internal command skips player scope lookup, while still persisting
+                    // an idempotent canonical durable receipt ("system" account + "ai-seat:<n>" metadata) so cold
+                    // reconciliation survives checkpoints and control-epoch rotations cleanly.
                     accountId = "system";
                     scopeId = cheatEnvelope!.ScopeId!.Value;
                     api = cheatEnvelope.Api!;
+                    TablePayloadSha256 canonicalDigest = cheatEnvelope.PayloadSha256 ??
+                        TablePayloadSha256.Compute(
+                            System.Text.Encoding.UTF8.GetBytes(BuildAiCheatDigestInput(cheatCommand!)));
                     commandPayload = TableCheatCommandCodec.Encode(new RoundCheatJournal(
                         cheatCommand!,
                         context.TurnNumber,
@@ -4477,6 +4576,18 @@ namespace Mahjong.TableRuntime
                         context.BootId));
                     journalSchema = 2;
                     digest = TablePayloadSha256.Compute(commandPayload);
+                    durableReceipt = new TableDurableReceipt(
+                        accountId,
+                        scopeId,
+                        cheatEnvelope.RequestId,
+                        api,
+                        canonicalDigest,
+                        change.Accepted
+                            ? Receipt.Applied(evaluated, commandVersion, lastEventSeq, null, createdUtc == 0 ? (ulong?)null : createdUtc)
+                            : Receipt.Rejected(evaluated, reasonCode),
+                        "ai-seat:" + cheatCommand!.Seat.ToString(CultureInfo.InvariantCulture),
+                        createdUtc,
+                        ReceiptExpiry(createdUtc, durable));
                 }
                 else
                 {
@@ -5728,15 +5839,9 @@ namespace Mahjong.TableRuntime
             _lifecycle = TableActorLifecycle.Recovering;
             _lifecycleReason = reason ?? string.Empty;
             _pending.Clear();
-            // Fence every existing outbox to the new generation before any further work can be
-            // processed. The in-flight sink call (if any) cannot be recalled, but queued old
-            // update frames are dropped and can never be dispatched after this point.
             FenceAndPurgeStreamsForRecovery(_recoveryGeneration);
-            // Weakly-held observation generations from earlier recovery generations remain
-            // collectible; IsCurrentObservation checks the current generation on submission.
-            // Keep the reserve ledger and active round until the baseline proves whether they
-            // are still valid. Open timings are removed; tick/AI are refused while recovering.
             _decisionClock.ClearTimings();
+            RaiseAiWindowInvalidated(TableAiInvalidationKind.RecoveryStarted, null, _lifecycleReason);
             return TableOperationResult.Configured(
                 _stateVersion,
                 "Recovery started; new state-changing and control work is refused.");
@@ -6109,20 +6214,29 @@ namespace Mahjong.TableRuntime
                     for (int i = 0; i < allCommands.Count; i++)
                     {
                         TableCommandJournalRecord journal = allCommands[i];
+                        if (journal.SchemaVersion == 1 && _knownRequestSeats.Count < _options.CheatRequestBindingCapacity)
+                        {
+                            try
+                            {
+                                RoundCommand cmd = RoundCommandCodec.Decode(journal.CommandPayload);
+                                _knownRequestSeats[journal.ScopeId.Value + "|" + journal.RequestId.Value] = cmd.Seat;
+                            }
+                            catch
+                            {
+                            }
+
+                            continue;
+                        }
+
                         if (journal.SchemaVersion != 2)
                         {
                             continue;
                         }
 
-                        RoundCheatJournal cheatJournal = TableCheatCommandCodec.Decode(journal.CommandPayload);
                         string key = journal.RequestId.Value;
                         if (!_cheatRequestBindings.ContainsKey(key))
                         {
-                            _cheatRequestBindings[key] = new CheatRequestBinding(
-                                journal.ScopeId,
-                                journal.Api,
-                                journal.PayloadSha256,
-                                null);
+                            _cheatRequestBindings[key] = BuildRecoveredCheatBinding(journal);
                         }
                     }
                 }
@@ -6135,7 +6249,8 @@ namespace Mahjong.TableRuntime
                     return TableOperationResult.Failed(
                         _stateVersion,
                         TableRuntimeReasonCode.RecoveryStateChanged,
-                        "Cheat receipt identity reconstruction failed.");
+                        "Cheat receipt identity reconstruction failed: " +
+                        exception.GetType().Name + ": " + exception.Message);
                 }
             }
 
@@ -7440,7 +7555,451 @@ namespace Mahjong.TableRuntime
                     _ownerEpoch,
                     visibleContext,
                     spentThisRound,
-                    encodingContext));
+                    encodingContext,
+                    _options.RoomId,
+                    _round.Phase));
+        }
+
+        private TableOperationResult ProcessRevalidateAiWindow(AiWindowBinding binding)
+        {
+            TableOperationResult? guard = GuardServing();
+            if (guard != null)
+            {
+                return guard;
+            }
+
+            if (!TryReadClock(out long now, out _, out string clockFailure))
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    clockFailure,
+                    "The monotonic clock is not safe for authority.");
+            }
+
+            if (!string.Equals(binding.SessionId, _options.RoomId, StringComparison.Ordinal))
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.RoundMismatch,
+                    "AI window session '" + binding.SessionId + "' does not match '" + _options.RoomId + "'.");
+            }
+
+            if (binding.RecoveryGeneration != _recoveryGeneration)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.StaleRecoveryGeneration,
+                    "AI window recovery generation " + binding.RecoveryGeneration +
+                    " is not current generation " + _recoveryGeneration + ".");
+            }
+
+            if (binding.OwnerEpoch != _ownerEpoch)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.StaleOwnerEpoch,
+                    "AI window owner epoch " + binding.OwnerEpoch + " is not current " + _ownerEpoch + ".");
+            }
+
+            if (!string.Equals(binding.RoundId, _round.RoundId, StringComparison.Ordinal))
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.RoundMismatch,
+                    "AI window round '" + binding.RoundId + "' does not match '" + _round.RoundId + "'.");
+            }
+
+            if (binding.StateVersion != _stateVersion)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.StaleStateVersion,
+                    "Expected state version " + binding.StateVersion + ", actual " + _stateVersion + ".");
+            }
+
+            if (binding.Phase != _round.Phase)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.StaleDecision,
+                    "AI window phase " + binding.Phase + " no longer matches " + _round.Phase + ".");
+            }
+
+            if (_round.IsFinished)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.StaleDecision,
+                    "The round is already terminal.");
+            }
+
+            ControlValidation control = _control.ValidateAutomatedAction(binding.Seat, binding.ControlEpoch);
+            if (!control.IsValid)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    control.Code == ControlValidationCode.EpochMismatch
+                        ? TableRuntimeReasonCode.StaleControlEpoch
+                        : TableRuntimeReasonCode.SeatNotAutomated,
+                    control.Message);
+            }
+
+            _pending.TryGetValue(binding.Seat, out PendingDecision? pending);
+            if (binding.WindowKind == AiEncodingWindowKind.Ordinary)
+            {
+                if (pending == null ||
+                    string.IsNullOrEmpty(binding.DecisionId) ||
+                    !string.Equals(pending.Key.DecisionId, binding.DecisionId, StringComparison.Ordinal))
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.DecisionMismatch,
+                        "The ordinary AI decision is no longer active.");
+                }
+
+                DecisionTiming? timing = _decisionClock.Timing(binding.Seat);
+                if (timing == null ||
+                    timing.Key != pending.Key ||
+                    timing.DeadlineMillis != binding.DecisionDeadlineMillis)
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.DecisionMismatch,
+                        "The ordinary AI decision timing changed since capture.");
+                }
+
+                if (now >= timing.DeadlineMillis)
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.DeadlineExpired,
+                        "The ordinary AI decision reached its authoritative deadline.");
+                }
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(binding.DecisionId))
+                {
+                    if (pending == null ||
+                        !string.Equals(pending.Key.DecisionId, binding.DecisionId, StringComparison.Ordinal))
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DecisionMismatch,
+                            "The cheat window's bound decision is no longer active.");
+                    }
+
+                    DecisionTiming? timing = _decisionClock.Timing(binding.Seat);
+                    if (timing == null ||
+                        timing.Key != pending.Key ||
+                        timing.DeadlineMillis != binding.DecisionDeadlineMillis)
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DecisionMismatch,
+                            "The cheat window's bound decision timing changed since capture.");
+                    }
+
+                    if (now >= timing.DeadlineMillis)
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DeadlineExpired,
+                            "The cheat window's bound decision deadline expired.");
+                    }
+                }
+                else if (pending != null)
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.DecisionMismatch,
+                        "A decision opened after the cheat window was captured.");
+                }
+
+                SleeveBloomOffer? immediate = _cheat?.SleeveBloom.ImmediateOffer;
+                SleeveBloomOffer? offTurn = _cheat?.SleeveBloom.OffTurnOfferFor(binding.Seat);
+                BeamSwapOffer? beam = _cheat?.BeamSwap.Offer;
+                string? currentOfferId = immediate?.Seat == binding.Seat
+                    ? immediate.OfferId
+                    : offTurn?.OfferId ?? (beam != null && beam.Seat == binding.Seat ? beam.OfferId : null);
+
+                if (binding.WindowKind == AiEncodingWindowKind.CheatPaidOffer)
+                {
+                    if (string.IsNullOrEmpty(currentOfferId) ||
+                        !string.Equals(currentOfferId, binding.OfferId, StringComparison.Ordinal))
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.StaleDecision,
+                            "The paid cheat offer is no longer active.");
+                    }
+
+                    if (offTurn != null)
+                    {
+                        if (!string.Equals(offTurn.WindowId, binding.WindowId, StringComparison.Ordinal) ||
+                            offTurn.DeadlineMillis != binding.OfferDeadlineMillis)
+                        {
+                            return TableOperationResult.Rejected(
+                                _stateVersion,
+                                TableRuntimeReasonCode.StaleDecision,
+                                "The off-turn cheat offer window changed since capture.");
+                        }
+
+                        if (now >= offTurn.DeadlineMillis)
+                        {
+                            return TableOperationResult.Rejected(
+                                _stateVersion,
+                                TableRuntimeReasonCode.DeadlineExpired,
+                                "The off-turn cheat offer deadline has been reached.");
+                        }
+                    }
+                }
+                else if (!string.IsNullOrEmpty(currentOfferId))
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.StaleDecision,
+                        "A paid cheat offer opened since optional cheat capture.");
+                }
+            }
+
+            return TableOperationResult.Configured(
+                _stateVersion,
+                "AI window binding validated on serial actor queue.");
+        }
+
+        private async ValueTask<AiReceiptReconcileResult> ProcessReconcileAiRequestAsync(AiWindowBinding binding)
+        {
+            if (_lifecycle == TableActorLifecycle.Closed || _lifecycle == TableActorLifecycle.Faulted)
+            {
+                return AiReceiptReconcileResult.Failed(
+                    _lifecycle == TableActorLifecycle.Closed
+                        ? TableRuntimeReasonCode.ActorClosed
+                        : TableRuntimeReasonCode.InternalError,
+                    _lifecycleReason);
+            }
+
+            if (!string.Equals(binding.SessionId, _options.RoomId, StringComparison.Ordinal))
+            {
+                return AiReceiptReconcileResult.Failed(
+                    TableRuntimeReasonCode.RoundMismatch,
+                    "AI receipt query session '" + binding.SessionId + "' does not match '" + _options.RoomId + "'.");
+            }
+
+            if (!binding.HasRequestIdentity)
+            {
+                return binding.RequestId.HasValue && !binding.RequestId.Value.IsEmpty
+                    ? AiReceiptReconcileResult.Failed(
+                        TableRuntimeReasonCode.PayloadIdentityRequired,
+                        "Reconciliation requires ScopeId, RequestId, Api, and PayloadSha256.")
+                    : AiReceiptReconcileResult.NotFound();
+            }
+
+            RequestId reqId = binding.RequestId!.Value;
+            RequestScopeId reqScope = binding.ScopeId!.Value;
+            bool isInternalAiCheat = string.Equals(binding.Api, AiCheatApi, StringComparison.Ordinal) ||
+                                     string.Equals(reqScope.Value, "system", StringComparison.Ordinal);
+
+            if (isInternalAiCheat)
+            {
+                if (!_cheatRequestBindings.TryGetValue(reqId.Value, out CheatRequestBinding? prior) && _durable != null)
+                {
+                    try
+                    {
+                        IReadOnlyList<TableCommandJournalRecord> allCommands = await _durable.Store
+                            .LoadCommandsAfterAsync(_options.RoomId, new StateVersion(0), CancellationToken.None)
+                            .ConfigureAwait(false);
+                        for (int i = 0; i < allCommands.Count; i++)
+                        {
+                            TableCommandJournalRecord journal = allCommands[i];
+                            if (journal.SchemaVersion == 2 &&
+                                string.Equals(journal.RequestId.Value, reqId.Value, StringComparison.Ordinal))
+                            {
+                                prior = BuildRecoveredCheatBinding(journal);
+                                if (_cheatRequestBindings.Count < _options.CheatRequestBindingCapacity)
+                                {
+                                    _cheatRequestBindings[reqId.Value] = prior;
+                                }
+
+                                break;
+                            }
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            TableRuntimeReasonCode.CommitFailed,
+                            "Durable cheat journal lookup failed: " + exception.GetType().Name + ": " + exception.Message);
+                    }
+                }
+
+                if (prior != null)
+                {
+                    if (prior.Seat.HasValue && prior.Seat.Value != binding.Seat)
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            TableRuntimeReasonCode.SeatMismatch,
+                            "The AI cheat request belongs to another seat.");
+                    }
+
+                    if (!Nullable.Equals(prior.ScopeId, binding.ScopeId) ||
+                        !string.Equals(prior.Api, binding.Api, StringComparison.Ordinal) ||
+                        prior.Payload != binding.PayloadSha256!.Value)
+                    {
+                        return AiReceiptReconcileResult.Conflict(
+                            "The AI cheat request id matched a different scope, API, or payload digest.");
+                    }
+
+                    if (prior.Result == null)
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            TableRuntimeReasonCode.CommitOutcomeUnknown,
+                            "The AI cheat request binding has no confirmed authoritative receipt.");
+                    }
+
+                    return AiReceiptReconcileResult.Reconciled(
+                        prior.Result,
+                        "Reconciled committed AI cheat request.");
+                }
+
+                if (_durable != null)
+                {
+                    try
+                    {
+                        TableDurableReceipt? durableCheat = await _durable.Receipts
+                            .TryGetAsync("system", reqScope, reqId, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (durableCheat != null)
+                        {
+                            if (durableCheat.Detail.StartsWith("ai-seat:", StringComparison.Ordinal) &&
+                                int.TryParse(
+                                    durableCheat.Detail.Substring("ai-seat:".Length),
+                                    NumberStyles.Integer,
+                                    CultureInfo.InvariantCulture,
+                                    out int storedSeat) &&
+                                storedSeat != binding.Seat)
+                            {
+                                return AiReceiptReconcileResult.Failed(
+                                    TableRuntimeReasonCode.SeatMismatch,
+                                    "The AI cheat receipt belongs to another seat.");
+                            }
+
+                            if (durableCheat.ScopeId != reqScope ||
+                                !durableCheat.Matches(binding.Api!, binding.PayloadSha256!.Value))
+                            {
+                                return AiReceiptReconcileResult.Conflict(
+                                    "The AI cheat receipt id matched a different scope, API, or payload digest.");
+                            }
+
+                            return AiReceiptReconcileResult.Reconciled(
+                                TableOperationResult.FromReplay(durableCheat),
+                                "Reconciled durable receipt for original AI cheat request.");
+                        }
+                    }
+                    catch (Exception exception)
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            TableRuntimeReasonCode.CommitFailed,
+                            "Durable cheat receipt lookup failed: " + exception.GetType().Name + ": " + exception.Message);
+                    }
+                }
+
+                return AiReceiptReconcileResult.NotFound();
+            }
+
+            if (_durable != null)
+            {
+                try
+                {
+                    TableScopeLookup lookup = await _durable.Scopes
+                        .LookupAsync(reqScope, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    if (!lookup.Found || lookup.Scope == null)
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            ProtocolErrorCode.Unauthenticated,
+                            "The host-issued request scope does not exist.");
+                    }
+
+                    if (!string.Equals(lookup.Scope.RoomId, _options.RoomId, StringComparison.Ordinal))
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            ProtocolErrorCode.Unauthenticated,
+                            "The host-issued request scope belongs to another room.");
+                    }
+
+                    string seatScopedKey = reqScope.Value + "|" + reqId.Value;
+                    if (_knownRequestSeats.TryGetValue(seatScopedKey, out int knownSeat) && knownSeat != binding.Seat)
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            TableRuntimeReasonCode.SeatMismatch,
+                            "The request belongs to another seat.");
+                    }
+
+                    string aiPrefix = "local-" + _options.RoomId + "-seat";
+                    if (lookup.Scope.AccountId.StartsWith(aiPrefix, StringComparison.Ordinal) &&
+                        !string.Equals(
+                            lookup.Scope.AccountId,
+                            aiPrefix + binding.Seat.ToString(CultureInfo.InvariantCulture),
+                            StringComparison.Ordinal))
+                    {
+                        return AiReceiptReconcileResult.Failed(
+                            TableRuntimeReasonCode.SeatMismatch,
+                            "The host AI scope belongs to another seat.");
+                    }
+
+                    TableDurableReceipt? existing = await _durable.Receipts
+                        .TryGetAsync(lookup.Scope.AccountId, reqScope, reqId, CancellationToken.None)
+                        .ConfigureAwait(false);
+                    if (existing != null)
+                    {
+                        if (existing.ScopeId != reqScope || !existing.Matches(binding.Api!, binding.PayloadSha256!.Value))
+                        {
+                            return AiReceiptReconcileResult.Conflict(
+                                "The original AI request id matched a different scope, API, or payload digest.");
+                        }
+
+                        return AiReceiptReconcileResult.Reconciled(
+                            TableOperationResult.FromReplay(existing),
+                            "Reconciled durable receipt for original AI request.");
+                    }
+
+                    return AiReceiptReconcileResult.NotFound();
+                }
+                catch (Exception exception)
+                {
+                    return AiReceiptReconcileResult.Failed(
+                        TableRuntimeReasonCode.CommitFailed,
+                        "Durable receipt lookup failed: " + exception.GetType().Name + ": " + exception.Message);
+                }
+            }
+
+            if (_inMemoryOrdinaryReceipts.TryGetValue(reqId.Value, out CheatRequestBinding? memPrior))
+            {
+                if (memPrior.Seat.HasValue && memPrior.Seat.Value != binding.Seat)
+                {
+                    return AiReceiptReconcileResult.Failed(
+                        TableRuntimeReasonCode.SeatMismatch,
+                        "The in-memory request binding belongs to another seat.");
+                }
+
+                if (!Nullable.Equals(memPrior.ScopeId, binding.ScopeId) ||
+                    !string.Equals(memPrior.Api, binding.Api, StringComparison.Ordinal) ||
+                    memPrior.Payload != binding.PayloadSha256!.Value)
+                {
+                    return AiReceiptReconcileResult.Conflict(
+                        "The in-memory request binding matched a different scope, API, or payload.");
+                }
+
+                if (memPrior.Result != null)
+                {
+                    return AiReceiptReconcileResult.Reconciled(
+                        memPrior.Result,
+                        "Reconciled in-memory receipt for original AI ordinary request.");
+                }
+            }
+
+            return AiReceiptReconcileResult.NotFound();
         }
 
         private ScoredCheatVisibleContext BuildScoredVisibleContextForSeat(
@@ -7586,8 +8145,7 @@ namespace Mahjong.TableRuntime
                         "The same AI cheat request id was used with a different API.");
                 }
 
-                if (prior.Result != null &&
-                    envelope.PayloadSha256.HasValue &&
+                if (envelope.PayloadSha256.HasValue &&
                     prior.Payload != envelope.PayloadSha256.Value)
                 {
                     return TableOperationResult.Conflict(
@@ -7676,7 +8234,9 @@ namespace Mahjong.TableRuntime
                     envelope.ScopeId!.Value,
                     envelope.Api!,
                     envelope.PayloadSha256!.Value,
-                    committed);
+                    committed,
+                    command.Seat,
+                    command.RoundId);
             }
 
             return committed;
@@ -11036,6 +11596,42 @@ namespace Mahjong.TableRuntime
             }
         }
 
+        private CheatRequestBinding BuildRecoveredCheatBinding(TableCommandJournalRecord journal)
+        {
+            RoundCheatJournal cheatJournal = TableCheatCommandCodec.Decode(journal.CommandPayload);
+            TablePayloadSha256 canonicalDigest = string.Equals(journal.Api, AiCheatApi, StringComparison.Ordinal)
+                ? TablePayloadSha256.Compute(
+                    System.Text.Encoding.UTF8.GetBytes(BuildAiCheatDigestInput(cheatJournal.Command)))
+                : journal.PayloadSha256;
+            EventSeq lastEventSeq = new EventSeq(Math.Max(1UL, journal.CommandVersion.Value));
+            for (int i = _committedEventLog.Count - 1; i >= 0; i--)
+            {
+                if (_committedEventLog[i].CommandVersion == journal.CommandVersion)
+                {
+                    lastEventSeq = _committedEventLog[i].Seq;
+                    break;
+                }
+            }
+
+            var durableReceipt = new TableDurableReceipt(
+                journal.AccountId,
+                journal.ScopeId,
+                journal.RequestId,
+                journal.Api,
+                canonicalDigest,
+                Receipt.Applied(journal.EvaluatedStateVersion, journal.CommandVersion, lastEventSeq, null),
+                "Reconstructed from committed command journal.",
+                0UL,
+                ulong.MaxValue);
+            return new CheatRequestBinding(
+                journal.ScopeId,
+                journal.Api,
+                canonicalDigest,
+                TableOperationResult.FromReplay(durableReceipt),
+                cheatJournal.Command.Seat,
+                cheatJournal.Command.RoundId);
+        }
+
         private sealed class CheatRequestBinding
         {
             public CheatRequestBinding(
@@ -11043,11 +11639,24 @@ namespace Mahjong.TableRuntime
                 string api,
                 TablePayloadSha256 payload,
                 TableOperationResult? result)
+                : this(scopeId, api, payload, result, null, null)
+            {
+            }
+
+            public CheatRequestBinding(
+                RequestScopeId scopeId,
+                string api,
+                TablePayloadSha256 payload,
+                TableOperationResult? result,
+                int? seat = null,
+                string? roundId = null)
             {
                 ScopeId = scopeId;
                 Api = api;
                 Payload = payload;
                 Result = result;
+                Seat = seat;
+                RoundId = roundId;
             }
 
             public RequestScopeId ScopeId { get; }
@@ -11057,6 +11666,10 @@ namespace Mahjong.TableRuntime
             public TablePayloadSha256 Payload { get; }
 
             public TableOperationResult? Result { get; }
+
+            public int? Seat { get; }
+
+            public string? RoundId { get; }
         }
 
         private sealed class StreamFrameException : Exception
@@ -11105,6 +11718,41 @@ namespace Mahjong.TableRuntime
             // sink is still synchronous for P3.1 compatibility, but a slow stream consumer
             // cannot delay the actor or the other streams.
             PublishToStreams(publication);
+            switch (publication.Kind)
+            {
+                case TablePublicationKind.Applied:
+                    RaiseAiWindowInvalidated(TableAiInvalidationKind.StateAdvanced, null, "state advanced");
+                    break;
+                case TablePublicationKind.ControlChanged:
+                    if (publication.ControlEvents.Count > 0)
+                    {
+                        for (int i = 0; i < publication.ControlEvents.Count; i++)
+                        {
+                            RaiseAiWindowInvalidated(
+                                TableAiInvalidationKind.ControlChanged,
+                                publication.ControlEvents[i].Seat,
+                                publication.ControlEvents[i].Reason);
+                        }
+                    }
+                    else
+                    {
+                        RaiseAiWindowInvalidated(TableAiInvalidationKind.ControlChanged, null, "control changed");
+                    }
+
+                    break;
+                case TablePublicationKind.Recovered:
+                    RaiseAiWindowInvalidated(TableAiInvalidationKind.RecoveryCompleted, null, "recovery completed");
+                    break;
+                case TablePublicationKind.LeaseLost:
+                    RaiseAiWindowInvalidated(
+                        _lifecycle == TableActorLifecycle.Faulted
+                            ? TableAiInvalidationKind.Faulted
+                            : TableAiInvalidationKind.LeaseLost,
+                        null,
+                        _lifecycleReason);
+                    break;
+            }
+
             if (_publicationSink == null)
             {
                 return;
@@ -11117,6 +11765,34 @@ namespace Mahjong.TableRuntime
             catch (Exception exception)
             {
                 _publicationFault = exception.GetType().Name + ": " + exception.Message;
+            }
+        }
+
+        private void RaiseAiWindowInvalidated(TableAiInvalidationKind kind, int? seat, string reason)
+        {
+            Action<TableAiWindowInvalidation>? handler = AiWindowInvalidated;
+            if (handler == null)
+            {
+                return;
+            }
+
+            long? controlEpoch = seat.HasValue && seat.Value >= 0 && seat.Value <= 3
+                ? _control.GetState(seat.Value).ControlEpoch
+                : (long?)null;
+            var signal = new TableAiWindowInvalidation(
+                kind,
+                _round.RoundId,
+                _stateVersion,
+                seat,
+                controlEpoch,
+                _recoveryGeneration,
+                reason);
+            try
+            {
+                handler(signal);
+            }
+            catch
+            {
             }
         }
 
@@ -11300,6 +11976,17 @@ namespace Mahjong.TableRuntime
                 case AiCheatSubmitMailboxMessage aiCheatSubmit:
                     aiCheatSubmit.Completion.TrySetResult(TableOperationResult.Failed(
                         _stateVersion,
+                        TableRuntimeReasonCode.InternalError,
+                        detail));
+                    break;
+                case RevalidateAiWindowMailboxMessage revalidateAi:
+                    revalidateAi.Completion.TrySetResult(TableOperationResult.Failed(
+                        _stateVersion,
+                        TableRuntimeReasonCode.InternalError,
+                        detail));
+                    break;
+                case ReconcileAiRequestMailboxMessage reconcileAi:
+                    reconcileAi.Completion.TrySetResult(AiReceiptReconcileResult.Failed(
                         TableRuntimeReasonCode.InternalError,
                         detail));
                     break;

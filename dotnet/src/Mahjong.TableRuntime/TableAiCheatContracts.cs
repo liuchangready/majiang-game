@@ -24,6 +24,21 @@ namespace Mahjong.TableRuntime
         /// <summary>Opaque correlation id bound to this prepared plan's envelope.</summary>
         public string RequestId => Envelope.RequestId.Value;
 
+        /// <summary>Binds this plan's immutable request identity into <paramref name="windowBinding"/>.</summary>
+        public AiWindowBinding BindRequestIdentity(AiWindowBinding windowBinding)
+        {
+            if (windowBinding == null)
+            {
+                throw new ArgumentNullException(nameof(windowBinding));
+            }
+
+            return windowBinding.WithRequestIdentity(
+                Envelope.ScopeId,
+                Envelope.RequestId,
+                Envelope.Api!,
+                Envelope.PayloadSha256!.Value);
+        }
+
         /// <summary>Host-only command built from the same frozen snapshot as the option.</summary>
         internal TableCheatCommandEnvelope Envelope { get; }
     }
@@ -50,7 +65,9 @@ namespace Mahjong.TableRuntime
             OwnerEpoch ownerEpoch = default,
             ScoredCheatVisibleContext? visibleContext = null,
             int spentThisRound = 0,
-            AiEncodingTableContext? encodingContext = null)
+            AiEncodingTableContext? encodingContext = null,
+            string sessionId = "",
+            Mahjong.Domain.RoundPhase phase = Mahjong.Domain.RoundPhase.CheatWindow)
         {
             View = view ?? throw new ArgumentNullException(nameof(view));
             if (plans == null)
@@ -75,9 +92,15 @@ namespace Mahjong.TableRuntime
             VisibleContext = visibleContext;
             SpentThisRound = spentThisRound < 0 ? 0 : spentThisRound;
             EncodingContext = encodingContext;
+            SessionId = sessionId ?? string.Empty;
+            Phase = phase;
         }
 
         public AiCheatOpportunity View { get; }
+
+        public string SessionId { get; }
+
+        public Mahjong.Domain.RoundPhase Phase { get; }
 
         public int Seat => View.Seat;
 

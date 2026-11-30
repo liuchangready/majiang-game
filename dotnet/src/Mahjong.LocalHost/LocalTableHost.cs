@@ -85,6 +85,9 @@ namespace Mahjong.LocalHost
         /// <summary>Test seam only: replaces the file primitives. Production leaves this null.</summary>
         internal ILocalFileSystem? FileSystemForTest { get; set; }
 
+        /// <summary>Test seam only: wraps the receipt store port. Production leaves this null.</summary>
+        internal Func<IReceiptStore, IReceiptStore>? WrapReceiptStoreForTest { get; set; }
+
         internal void Validate()
         {
             if (string.IsNullOrWhiteSpace(SaveDirectory))
