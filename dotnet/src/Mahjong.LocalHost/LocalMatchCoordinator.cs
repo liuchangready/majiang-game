@@ -38,6 +38,10 @@ namespace Mahjong.LocalHost
 
         public ILocalAiDecisionObserver? AiDecisionObserver { get; set; }
 
+        public ILocalAiDatasetObserver? AiDatasetObserver { get; set; }
+
+        public IReadOnlyList<bool>? AiDatasetAuthorizedSeats { get; set; }
+
         public bool DeclareAgariYameAtFinalRound { get; set; }
 
         /// <summary>
@@ -620,7 +624,9 @@ namespace Mahjong.LocalHost
                 CharacterIds = Array.AsReadOnly(LocalMatchState.CopyStrings(state.CharacterIds)),
                 CharacterTraitsVersions = Array.AsReadOnly(LocalMatchState.CopyInts(state.CharacterTraitsVersions)),
                 Ai = roundAi,
-                AiDecisionObserver = _options.AiDecisionObserver
+                AiDecisionObserver = _options.AiDecisionObserver,
+                AiDatasetObserver = _options.AiDatasetObserver,
+                AiDatasetAuthorizedSeats = _options.AiDatasetAuthorizedSeats
             };
             RoundStateMachine initialRound = _options.RoundFactory != null
                 ? _options.RoundFactory(state, roundOptions)

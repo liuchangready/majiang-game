@@ -64,11 +64,15 @@ namespace Mahjong.Ai
         private ModelInferenceOutcome(
             ModelInferenceStatus status,
             int? selectedSlot,
-            string reasonCode)
+            string reasonCode,
+            float? behaviorLogProb = null,
+            float? valueEstimate = null)
         {
             Status = status;
             SelectedSlot = selectedSlot;
             ReasonCode = reasonCode ?? string.Empty;
+            BehaviorLogProb = behaviorLogProb;
+            ValueEstimate = valueEstimate;
         }
 
         public ModelInferenceStatus Status { get; }
@@ -77,11 +81,26 @@ namespace Mahjong.Ai
 
         public string ReasonCode { get; }
 
+        public float? BehaviorLogProb { get; }
+
+        public float? ValueEstimate { get; }
+
         public static ModelInferenceOutcome FromLogits() =>
             new ModelInferenceOutcome(ModelInferenceStatus.Succeeded, null, string.Empty);
 
         public static ModelInferenceOutcome FromSelectedSlot(int slot) =>
             new ModelInferenceOutcome(ModelInferenceStatus.Succeeded, slot, string.Empty);
+
+        public static ModelInferenceOutcome FromSampledSlot(
+            int slot,
+            float behaviorLogProb,
+            float? valueEstimate = null) =>
+            new ModelInferenceOutcome(
+                ModelInferenceStatus.Succeeded,
+                slot,
+                string.Empty,
+                behaviorLogProb,
+                valueEstimate);
 
         public static ModelInferenceOutcome Cancelled(string reasonCode = "INFERENCE_CANCELLED") =>
             new ModelInferenceOutcome(

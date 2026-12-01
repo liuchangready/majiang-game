@@ -33,6 +33,10 @@ namespace Mahjong.LocalHost
         private readonly bool[] _fallbackLogged = new bool[4];
         private readonly bool[] _takeoverFallbackLogged = new bool[4];
         private readonly ILocalAiDecisionObserver? _aiObserver;
+        private readonly ILocalAiDatasetObserver? _datasetObserver;
+        private readonly bool[] _datasetAuthorizedSeats = new bool[4];
+        private readonly AiEncodedBuffers? _datasetEncodeBuffers;
+        private readonly string? _datasetModelVersion;
         private readonly ITableClock _clock;
         private readonly AiInferenceScheduler? _scheduler;
         private readonly Dictionary<(int Seat, AiEncodingWindowKind Kind), AiWindowBinding> _pendingBySeat =
@@ -125,6 +129,17 @@ namespace Mahjong.LocalHost
             _clock = clock ?? SystemTableClock.Instance;
             LocalAiOptions ai = options.Ai ?? new LocalAiOptions();
             _aiObserver = options.AiDecisionObserver;
+            _datasetObserver = options.AiDatasetObserver;
+            _datasetModelVersion = ai.ModelSession?.ModelVersion;
+            if (_datasetObserver != null)
+            {
+                _datasetEncodeBuffers = new AiEncodedBuffers();
+                for (int seatIdx = 0; seatIdx < 4; seatIdx++)
+                {
+                    _datasetAuthorizedSeats[seatIdx] = options.AiDatasetAuthorizedSeats == null ||
+                                                       options.AiDatasetAuthorizedSeats[seatIdx];
+                }
+            }
             _scheduler = ai.ModelSession != null
                 ? new AiInferenceScheduler(ai.ModelSession, _clock, ai.InferenceScheduler)
                 : null;
@@ -1044,6 +1059,15 @@ namespace Mahjong.LocalHost
             bool usedSafeDefaultFallback = false;
             string skipOrFallbackReason = "STRATEGY_SKIPPED";
             string skipOrFallbackDetail = "Strategy skipped optional paid cheat activation.";
+            bool captureDataset = IsDatasetSeatAuthorized(seat);
+            bool datasetIsFallback = binding.IsDegradedFallback;
+            bool datasetIsSoftTimeout = false;
+            string datasetFallbackReason = binding.FallbackReason;
+            int? datasetModelSlot = null;
+            float? datasetBehaviorLogProb = null;
+            float? datasetValueEstimate = null;
+            AiEncodedInputsSnapshot? datasetInputs = null;
+            bool datasetInputsOverflow = false;
 
             if (canRunCheatStrategy && binding.UsesModelInference && _scheduler != null)
             {
@@ -1058,12 +1082,69 @@ namespace Mahjong.LocalHost
                     windowBinding,
                     binding.Profile,
                     binding.EffectiveCheatPolicy,
-                    _stop.Token).ConfigureAwait(false);
+                    _stop.Token,
+                    captureDataset).ConfigureAwait(false);
                 LastEvalWallMsForTest = (Stopwatch.GetTimestamp() - evalStart) * 1000.0 / Stopwatch.Frequency;
+                datasetInputs = outcome.CapturedInputs;
 
                 if (outcome.Kind == AiScheduledDecisionKind.AuthoritativeDeadlineReached ||
                     outcome.Kind == AiScheduledDecisionKind.Invalidated)
                 {
+                    if (captureDataset)
+                    {
+                        bool authTimeout = outcome.Kind == AiScheduledDecisionKind.AuthoritativeDeadlineReached;
+                        if (datasetInputs == null)
+                        {
+                            (datasetInputs, datasetInputsOverflow, _) = EncodeCheatDatasetSnapshot(
+                                view,
+                                captured.Opportunity.VisibleContext,
+                                captured.Opportunity.SpentThisRound,
+                                captured.Opportunity.EncodingContext,
+                                binding.EffectiveCheatPolicy,
+                                binding.Profile.Style);
+                        }
+
+                        EmitDatasetWindowTrace(
+                            roomId: snapshot.RoomId,
+                            roundId: view.RoundId,
+                            seat: seat,
+                            phase: snapshot.Phase.ToString(),
+                            windowKind: windowBinding.WindowKind,
+                            actionHead: "cheat",
+                            stateVersion: view.StateVersion,
+                            authoritativeStateVersionAfter: null,
+                            eventSeq: null,
+                            controlEpoch: view.ControlEpoch,
+                            recoveryGeneration: view.RecoveryGeneration,
+                            decisionId: view.DecisionId ?? string.Empty,
+                            offerId: view.OfferId ?? string.Empty,
+                            windowId: view.WindowId ?? string.Empty,
+                            requestId: string.Empty,
+                            windowKey: windowBinding.WindowKey,
+                            binding: binding,
+                            observedProfileId: binding.Profile.ProfileId,
+                            observedStrategyId: binding.EffectiveStrategyId,
+                            legalOptionCount: view.Options.Count,
+                            selectedIndex: -1,
+                            selectedOptionId: string.Empty,
+                            selectedCapabilityId: string.Empty,
+                            optionCost: 0,
+                            decisionStatus: authTimeout ? "authoritative_timeout" : "invalidated",
+                            authoritativeAccepted: false,
+                            receiptStatus: authTimeout ? "AuthoritativeTimeout" : "Invalidated",
+                            replayed: false,
+                            reasonCode: outcome.ReasonCode,
+                            fallbackReasonCode: outcome.ReasonCode,
+                            isFallback: authTimeout,
+                            isSoftTimeout: false,
+                            isAuthoritativeTimeout: authTimeout,
+                            isRejected: false,
+                            isCapacityOverflow: datasetInputsOverflow,
+                            behaviorLogProb: null,
+                            valueEstimate: null,
+                            inputs: datasetInputs);
+                    }
+
                     return false;
                 }
 
@@ -1080,6 +1161,61 @@ namespace Mahjong.LocalHost
                         hasThirdCandidate,
                         outcome.IsFallback ? outcome.ReasonCode : "MODEL_SKIPPED",
                         outcome.IsFallback ? outcome.Detail : "Model selected slot 0 skip for optional cheat activation.");
+                    if (captureDataset)
+                    {
+                        bool softTimeout = outcome.IsFallback && string.Equals(outcome.ReasonCode, "SOFT_TIMEOUT", StringComparison.Ordinal);
+                        if (datasetInputs == null)
+                        {
+                            (datasetInputs, datasetInputsOverflow, _) = EncodeCheatDatasetSnapshot(
+                                view,
+                                captured.Opportunity.VisibleContext,
+                                captured.Opportunity.SpentThisRound,
+                                captured.Opportunity.EncodingContext,
+                                binding.EffectiveCheatPolicy,
+                                binding.Profile.Style);
+                        }
+
+                        EmitDatasetWindowTrace(
+                            roomId: snapshot.RoomId,
+                            roundId: view.RoundId,
+                            seat: seat,
+                            phase: snapshot.Phase.ToString(),
+                            windowKind: windowBinding.WindowKind,
+                            actionHead: "cheat",
+                            stateVersion: view.StateVersion,
+                            authoritativeStateVersionAfter: null,
+                            eventSeq: null,
+                            controlEpoch: view.ControlEpoch,
+                            recoveryGeneration: view.RecoveryGeneration,
+                            decisionId: view.DecisionId ?? string.Empty,
+                            offerId: view.OfferId ?? string.Empty,
+                            windowId: view.WindowId ?? string.Empty,
+                            requestId: string.Empty,
+                            windowKey: windowBinding.WindowKey,
+                            binding: binding,
+                            observedProfileId: binding.Profile.ProfileId,
+                            observedStrategyId: binding.EffectiveStrategyId,
+                            legalOptionCount: view.Options.Count,
+                            selectedIndex: outcome.SelectedSlot ?? 0,
+                            selectedOptionId: "none",
+                            selectedCapabilityId: "none",
+                            optionCost: 0,
+                            decisionStatus: softTimeout ? "soft_timeout" : (outcome.IsFallback || datasetInputsOverflow ? "fallback" : "optional_skip"),
+                            authoritativeAccepted: false,
+                            receiptStatus: outcome.IsFallback ? "Fallback" : "SkippedNoSubmission",
+                            replayed: false,
+                            reasonCode: outcome.IsFallback ? outcome.ReasonCode : "MODEL_SKIPPED",
+                            fallbackReasonCode: outcome.IsFallback ? outcome.ReasonCode : string.Empty,
+                            isFallback: outcome.IsFallback || binding.IsDegradedFallback || datasetInputsOverflow,
+                            isSoftTimeout: softTimeout,
+                            isAuthoritativeTimeout: false,
+                            isRejected: false,
+                            isCapacityOverflow: datasetInputsOverflow,
+                            behaviorLogProb: outcome.IsFallback ? null : outcome.BehaviorLogProb,
+                            valueEstimate: outcome.IsFallback ? null : outcome.ValueEstimate,
+                            inputs: datasetInputs);
+                    }
+
                     return false;
                 }
 
@@ -1087,8 +1223,17 @@ namespace Mahjong.LocalHost
                 usedSafeDefaultFallback = outcome.IsSafeDefault;
                 if (outcome.IsFallback)
                 {
+                    datasetIsFallback = true;
+                    datasetIsSoftTimeout = string.Equals(outcome.ReasonCode, "SOFT_TIMEOUT", StringComparison.Ordinal);
+                    datasetFallbackReason = outcome.ReasonCode;
                     skipOrFallbackReason = outcome.ReasonCode;
                     skipOrFallbackDetail = outcome.Detail;
+                }
+                else
+                {
+                    datasetModelSlot = outcome.SelectedSlot;
+                    datasetBehaviorLogProb = outcome.BehaviorLogProb;
+                    datasetValueEstimate = outcome.ValueEstimate;
                 }
             }
             else
@@ -1109,6 +1254,25 @@ namespace Mahjong.LocalHost
                 {
                     optionId = safeDefaultOptionId;
                     usedSafeDefaultFallback = true;
+                    datasetIsFallback = true;
+                    datasetFallbackReason = string.IsNullOrEmpty(datasetFallbackReason) ? "PAID_OFFER_SAFE_DEFAULT" : datasetFallbackReason;
+                }
+            }
+
+            if (captureDataset && datasetInputs == null)
+            {
+                string encErr;
+                (datasetInputs, datasetInputsOverflow, encErr) = EncodeCheatDatasetSnapshot(
+                    view,
+                    captured.Opportunity.VisibleContext,
+                    captured.Opportunity.SpentThisRound,
+                    captured.Opportunity.EncodingContext,
+                    binding.EffectiveCheatPolicy,
+                    binding.Profile.Style);
+                if (datasetInputsOverflow)
+                {
+                    datasetIsFallback = true;
+                    datasetFallbackReason = string.IsNullOrEmpty(datasetFallbackReason) ? encErr : datasetFallbackReason;
                 }
             }
 
@@ -1125,6 +1289,49 @@ namespace Mahjong.LocalHost
                     hasThirdCandidate,
                     skipOrFallbackReason,
                     skipOrFallbackDetail);
+                if (captureDataset)
+                {
+                    EmitDatasetWindowTrace(
+                        roomId: snapshot.RoomId,
+                        roundId: view.RoundId,
+                        seat: seat,
+                        phase: snapshot.Phase.ToString(),
+                        windowKind: windowBinding.WindowKind,
+                        actionHead: "cheat",
+                        stateVersion: view.StateVersion,
+                        authoritativeStateVersionAfter: null,
+                        eventSeq: null,
+                        controlEpoch: view.ControlEpoch,
+                        recoveryGeneration: view.RecoveryGeneration,
+                        decisionId: view.DecisionId ?? string.Empty,
+                        offerId: view.OfferId ?? string.Empty,
+                        windowId: view.WindowId ?? string.Empty,
+                        requestId: string.Empty,
+                        windowKey: windowBinding.WindowKey,
+                        binding: binding,
+                        observedProfileId: binding.Profile.ProfileId,
+                        observedStrategyId: binding.EffectiveStrategyId,
+                        legalOptionCount: view.Options.Count,
+                        selectedIndex: datasetInputsOverflow ? -1 : 0,
+                        selectedOptionId: "none",
+                        selectedCapabilityId: "none",
+                        optionCost: 0,
+                        decisionStatus: datasetIsSoftTimeout ? "soft_timeout" : (datasetIsFallback ? "fallback" : "optional_skip"),
+                        authoritativeAccepted: false,
+                        receiptStatus: datasetIsFallback ? "Fallback" : "SkippedNoSubmission",
+                        replayed: false,
+                        reasonCode: skipOrFallbackReason,
+                        fallbackReasonCode: datasetFallbackReason,
+                        isFallback: datasetIsFallback,
+                        isSoftTimeout: datasetIsSoftTimeout,
+                        isAuthoritativeTimeout: false,
+                        isRejected: false,
+                        isCapacityOverflow: datasetInputsOverflow,
+                        behaviorLogProb: null,
+                        valueEstimate: null,
+                        inputs: datasetInputs);
+                }
+
                 return false;
             }
 
@@ -1133,6 +1340,8 @@ namespace Mahjong.LocalHost
             {
                 plan = captured.Opportunity.PlanFor(safeDefaultOptionId);
                 usedSafeDefaultFallback = true;
+                datasetIsFallback = true;
+                datasetFallbackReason = string.IsNullOrEmpty(datasetFallbackReason) ? "OPTION_NOT_FOUND_SAFE_DEFAULT" : datasetFallbackReason;
             }
 
             if (plan == null)
@@ -1161,8 +1370,70 @@ namespace Mahjong.LocalHost
                     cheatPointsBefore: view.CheatPoints,
                     spentThisRoundBefore: captured.Opportunity.SpentThisRound,
                     receiptStatus: "OptionNotFound");
+                if (captureDataset)
+                {
+                    EmitDatasetWindowTrace(
+                        roomId: snapshot.RoomId,
+                        roundId: view.RoundId,
+                        seat: seat,
+                        phase: snapshot.Phase.ToString(),
+                        windowKind: windowBinding.WindowKind,
+                        actionHead: "cheat",
+                        stateVersion: view.StateVersion,
+                        authoritativeStateVersionAfter: null,
+                        eventSeq: null,
+                        controlEpoch: view.ControlEpoch,
+                        recoveryGeneration: view.RecoveryGeneration,
+                        decisionId: view.DecisionId ?? string.Empty,
+                        offerId: view.OfferId ?? string.Empty,
+                        windowId: view.WindowId ?? string.Empty,
+                        requestId: string.Empty,
+                        windowKey: windowBinding.WindowKey,
+                        binding: binding,
+                        observedProfileId: binding.Profile.ProfileId,
+                        observedStrategyId: binding.EffectiveStrategyId,
+                        legalOptionCount: view.Options.Count,
+                        selectedIndex: -1,
+                        selectedOptionId: optionId,
+                        selectedCapabilityId: string.Empty,
+                        optionCost: 0,
+                        decisionStatus: "rejected",
+                        authoritativeAccepted: false,
+                        receiptStatus: "OptionNotFound",
+                        replayed: false,
+                        reasonCode: "OPTION_NOT_FOUND",
+                        fallbackReasonCode: datasetFallbackReason,
+                        isFallback: true,
+                        isSoftTimeout: datasetIsSoftTimeout,
+                        isAuthoritativeTimeout: false,
+                        isRejected: true,
+                        isCapacityOverflow: datasetInputsOverflow,
+                        behaviorLogProb: null,
+                        valueEstimate: null,
+                        inputs: datasetInputs);
+                }
+
                 return false;
             }
+
+            int cheatSelectedSlot = datasetModelSlot ?? FindCheatSlotIndex(view.Options, plan.Option.OptionId);
+            if (datasetInputsOverflow || cheatSelectedSlot > AiFeatureEncoder.CheatMaxRealOptions)
+            {
+                cheatSelectedSlot = -1;
+            }
+
+            DatasetFrozenTraceContext? cheatDatasetContext = captureDataset
+                ? new DatasetFrozenTraceContext(
+                    binding,
+                    datasetInputs,
+                    datasetInputsOverflow,
+                    cheatSelectedSlot,
+                    datasetIsFallback,
+                    datasetIsSoftTimeout,
+                    datasetFallbackReason,
+                    datasetBehaviorLogProb,
+                    datasetValueEstimate)
+                : null;
 
             _lastCheatSkipKeys[seat] = string.Empty;
             if (binding.UsesModelInference && _scheduler != null)
@@ -1181,7 +1452,8 @@ namespace Mahjong.LocalHost
                     spentThisRoundBefore: captured.Opportunity.SpentThisRound,
                     safeDefaultOptionId: safeDefaultOptionId,
                     hasThirdCandidate: hasThirdCandidate,
-                    usedSafeDefaultFallback: usedSafeDefaultFallback);
+                    usedSafeDefaultFallback: usedSafeDefaultFallback,
+                    datasetContext: cheatDatasetContext);
                 SaveFrozenRetry(frozenCheat);
                 return await ExecuteFrozenCheatSubmissionAsync(frozenCheat, snapshot, view).ConfigureAwait(false);
             }
@@ -1223,6 +1495,22 @@ namespace Mahjong.LocalHost
                 receiptStatus: nonModelResult.Receipt?.Status.ToString() ?? nonModelResult.Status.ToString(),
                 replayed: nonModelResult.Replayed,
                 isDefaultResolution: usedSafeDefaultFallback);
+            if (cheatDatasetContext != null)
+            {
+                EmitCheatSubmissionDatasetTrace(
+                    snapshot.RoomId,
+                    snapshot.Phase.ToString(),
+                    windowBinding.WindowKind,
+                    windowBinding.WindowKey,
+                    view,
+                    plan,
+                    nonModelResult,
+                    plan.RequestId,
+                    binding.Profile.ProfileId,
+                    binding.EffectiveStrategyId,
+                    cheatDatasetContext);
+            }
+
             return nonModelAccepted;
         }
 
@@ -1274,6 +1562,22 @@ namespace Mahjong.LocalHost
                     receiptStatus: preflightFailure.Status.ToString(),
                     isDefaultResolution: frozen.UsedSafeDefaultFallback);
                 AiCheatSubmitCompletedForTest?.Invoke(seat, view, preflightFailure);
+                if (frozen.DatasetContext != null)
+                {
+                    EmitCheatSubmissionDatasetTrace(
+                        snapshot.RoomId,
+                        snapshot.Phase.ToString(),
+                        boundCheat.WindowKind,
+                        boundCheat.WindowKey,
+                        view,
+                        plan,
+                        preflightFailure,
+                        plan.RequestId,
+                        frozen.ObservedProfileId,
+                        frozen.ObservedStrategyId,
+                        frozen.DatasetContext);
+                }
+
                 return !definitivePreflight;
             }
 
@@ -1317,6 +1621,22 @@ namespace Mahjong.LocalHost
                 receiptStatus: result.Receipt?.Status.ToString() ?? result.Status.ToString(),
                 replayed: result.Replayed,
                 isDefaultResolution: frozen.UsedSafeDefaultFallback);
+            if (frozen.DatasetContext != null)
+            {
+                EmitCheatSubmissionDatasetTrace(
+                    snapshot.RoomId,
+                    snapshot.Phase.ToString(),
+                    boundCheat.WindowKind,
+                    boundCheat.WindowKey,
+                    view,
+                    plan,
+                    result,
+                    result.Receipt?.RequestId.Value ?? plan.RequestId,
+                    frozen.ObservedProfileId,
+                    frozen.ObservedStrategyId,
+                    frozen.DatasetContext);
+            }
+
             return accepted || !definitiveResult;
         }
 
@@ -1373,7 +1693,7 @@ namespace Mahjong.LocalHost
 
         private void ObserveTickTimeouts(TableTickResult tickResult, TableSnapshot snapshot)
         {
-            if (_aiObserver == null || tickResult.Entries.Count == 0)
+            if ((_aiObserver == null && _datasetObserver == null) || tickResult.Entries.Count == 0)
             {
                 return;
             }
@@ -1416,6 +1736,50 @@ namespace Mahjong.LocalHost
                     receiptStatus: transition.Receipt?.Status.ToString() ?? transition.Status.ToString(),
                     replayed: transition.Replayed,
                     isDefaultResolution: true);
+
+                if (IsDatasetSeatAuthorized(seat))
+                {
+                    bool isCheatOfferTimeout = entry.Action == null;
+                    EmitDatasetWindowTrace(
+                        roomId: snapshot.RoomId,
+                        roundId: snapshot.RoundId,
+                        seat: seat,
+                        phase: snapshot.Phase.ToString(),
+                        windowKind: isCheatOfferTimeout ? AiEncodingWindowKind.CheatPaidOffer : AiEncodingWindowKind.Ordinary,
+                        actionHead: isCheatOfferTimeout ? "cheat" : "ordinary",
+                        stateVersion: checked((long)transition.EvaluatedStateVersion.Value),
+                        authoritativeStateVersionAfter: checked((long)(transition.CommandVersion?.Value ?? transition.EvaluatedStateVersion.Value)),
+                        eventSeq: transition.LastEventSeq.HasValue ? checked((long)transition.LastEventSeq.Value.Value) : (long?)null,
+                        controlEpoch: _controlEpochs[seat],
+                        recoveryGeneration: _actor.RecoveryGeneration,
+                        decisionId: entry.DecisionId,
+                        offerId: string.Empty,
+                        windowId: string.Empty,
+                        requestId: transition.Receipt?.RequestId.Value ?? string.Empty,
+                        windowKey: string.Empty,
+                        binding: binding,
+                        observedProfileId: binding?.Profile.ProfileId ?? string.Empty,
+                        observedStrategyId: binding?.EffectiveStrategyId ?? string.Empty,
+                        legalOptionCount: 0,
+                        selectedIndex: -1,
+                        selectedOptionId: entry.Action?.OptionId ?? "timeout-default",
+                        selectedCapabilityId: isCheatOfferTimeout ? "cheat_offer" : "mahjong",
+                        optionCost: 0,
+                        decisionStatus: "authoritative_timeout",
+                        authoritativeAccepted: false,
+                        receiptStatus: transition.Receipt?.Status.ToString() ?? transition.Status.ToString(),
+                        replayed: transition.Replayed,
+                        reasonCode: transition.ReasonCode,
+                        fallbackReasonCode: "AUTHORITATIVE_TIMEOUT",
+                        isFallback: true,
+                        isSoftTimeout: false,
+                        isAuthoritativeTimeout: true,
+                        isRejected: false,
+                        isCapacityOverflow: false,
+                        behaviorLogProb: null,
+                        valueEstimate: null,
+                        inputs: null);
+                }
             }
         }
 
@@ -1615,6 +1979,16 @@ namespace Mahjong.LocalHost
             SeatAiBinding binding = GetActiveBinding(seat);
             string observedProfileId = binding.Profile.ProfileId;
             string observedStrategyId = StrategyForTest?.AlgorithmId ?? binding.EffectiveStrategyId;
+            bool captureDataset = IsDatasetSeatAuthorized(seat);
+            bool datasetIsFallback = binding.IsDegradedFallback;
+            bool datasetIsSoftTimeout = false;
+            string datasetFallbackReason = binding.FallbackReason;
+            int? datasetModelSlot = null;
+            float? datasetBehaviorLogProb = null;
+            float? datasetValueEstimate = null;
+            AiEncodedInputsSnapshot? datasetInputs = null;
+            bool datasetInputsOverflow = false;
+            string ordinaryWindowKey = AiWindowBinding.FromObservation(captured).WindowKey;
 
             AiWindowBinding? modelWindowBinding = null;
             if (StrategyForTest == null && binding.UsesModelInference && _scheduler != null)
@@ -1666,12 +2040,66 @@ namespace Mahjong.LocalHost
                     modelWindowBinding,
                     binding.Profile,
                     obs => SelectFallbackOrdinaryAction(obs, binding, observedProfileId, observedStrategyId, captured.RecoveryGeneration, legalKinds)!,
-                    _stop.Token).ConfigureAwait(false);
+                    _stop.Token,
+                    captureDataset).ConfigureAwait(false);
                 LastEvalWallMsForTest = (Stopwatch.GetTimestamp() - evalStart) * 1000.0 / Stopwatch.Frequency;
+                datasetInputs = scheduledOutcome.CapturedInputs;
 
                 if (scheduledOutcome.Kind == AiScheduledDecisionKind.AuthoritativeDeadlineReached ||
                     scheduledOutcome.Kind == AiScheduledDecisionKind.Invalidated)
                 {
+                    if (captureDataset)
+                    {
+                        bool authTimeout = scheduledOutcome.Kind == AiScheduledDecisionKind.AuthoritativeDeadlineReached;
+                        if (datasetInputs == null)
+                        {
+                            (datasetInputs, datasetInputsOverflow, _) = EncodeOrdinaryDatasetSnapshot(
+                                observation,
+                                captured.EncodingContext,
+                                binding.Profile.Style);
+                        }
+
+                        EmitDatasetWindowTrace(
+                            roomId: observation.SessionId,
+                            roundId: observation.RoundId,
+                            seat: seat,
+                            phase: observation.Phase.ToString(),
+                            windowKind: AiEncodingWindowKind.Ordinary,
+                            actionHead: "ordinary",
+                            stateVersion: observation.StateVersion,
+                            authoritativeStateVersionAfter: null,
+                            eventSeq: null,
+                            controlEpoch: observation.ControlEpoch,
+                            recoveryGeneration: captured.RecoveryGeneration,
+                            decisionId: observation.DecisionKey.DecisionId,
+                            offerId: string.Empty,
+                            windowId: string.Empty,
+                            requestId: string.Empty,
+                            windowKey: modelWindowBinding.WindowKey,
+                            binding: binding,
+                            observedProfileId: observedProfileId,
+                            observedStrategyId: observedStrategyId,
+                            legalOptionCount: observation.LegalActions.Count,
+                            selectedIndex: -1,
+                            selectedOptionId: string.Empty,
+                            selectedCapabilityId: string.Empty,
+                            optionCost: 0,
+                            decisionStatus: authTimeout ? "authoritative_timeout" : "invalidated",
+                            authoritativeAccepted: false,
+                            receiptStatus: authTimeout ? "AuthoritativeTimeout" : "Invalidated",
+                            replayed: false,
+                            reasonCode: scheduledOutcome.ReasonCode,
+                            fallbackReasonCode: scheduledOutcome.ReasonCode,
+                            isFallback: authTimeout,
+                            isSoftTimeout: false,
+                            isAuthoritativeTimeout: authTimeout,
+                            isRejected: false,
+                            isCapacityOverflow: datasetInputsOverflow,
+                            behaviorLogProb: null,
+                            valueEstimate: null,
+                            inputs: datasetInputs);
+                    }
+
                     _lastDecisionKeys[seat] = string.Empty;
                     return;
                 }
@@ -1679,6 +2107,9 @@ namespace Mahjong.LocalHost
                 chosen = scheduledOutcome.Option;
                 if (scheduledOutcome.IsFallback)
                 {
+                    datasetIsFallback = true;
+                    datasetIsSoftTimeout = string.Equals(scheduledOutcome.ReasonCode, "SOFT_TIMEOUT", StringComparison.Ordinal);
+                    datasetFallbackReason = scheduledOutcome.ReasonCode;
                     Observe(
                         observation.RoundId,
                         seat,
@@ -1700,6 +2131,12 @@ namespace Mahjong.LocalHost
                         receiptStatus: "Fallback",
                         isDefaultResolution: true);
                 }
+                else
+                {
+                    datasetModelSlot = scheduledOutcome.SelectedSlot;
+                    datasetBehaviorLogProb = scheduledOutcome.BehaviorLogProb;
+                    datasetValueEstimate = scheduledOutcome.ValueEstimate;
+                }
             }
             else
             {
@@ -1710,13 +2147,51 @@ namespace Mahjong.LocalHost
                     observedStrategyId,
                     captured.RecoveryGeneration,
                     legalKinds,
-                    StrategyForTest);
+                    StrategyForTest,
+                    reason =>
+                    {
+                        datasetIsFallback = true;
+                        datasetFallbackReason = reason;
+                    });
             }
 
             if (chosen == null)
             {
                 return;
             }
+
+            if (captureDataset && datasetInputs == null)
+            {
+                string encErr;
+                (datasetInputs, datasetInputsOverflow, encErr) = EncodeOrdinaryDatasetSnapshot(
+                    observation,
+                    captured.EncodingContext,
+                    binding.Profile.Style);
+                if (datasetInputsOverflow)
+                {
+                    datasetIsFallback = true;
+                    datasetFallbackReason = string.IsNullOrEmpty(datasetFallbackReason) ? encErr : datasetFallbackReason;
+                }
+            }
+
+            int ordinarySelectedIndex = datasetModelSlot ?? FindOrdinaryOptionIndex(observation.LegalActions, chosen);
+            if (datasetInputsOverflow || ordinarySelectedIndex >= AiFeatureEncoder.OrdinaryMaxActions)
+            {
+                ordinarySelectedIndex = -1;
+            }
+
+            DatasetFrozenTraceContext? ordinaryDatasetContext = captureDataset
+                ? new DatasetFrozenTraceContext(
+                    binding,
+                    datasetInputs,
+                    datasetInputsOverflow,
+                    ordinarySelectedIndex,
+                    datasetIsFallback,
+                    datasetIsSoftTimeout,
+                    datasetFallbackReason,
+                    datasetBehaviorLogProb,
+                    datasetValueEstimate)
+                : null;
 
             var intent = new Mahjong.Ai.CommandIntent(observation, chosen, "local-ai", 1);
             _ = new Mahjong.Ai.AiDecision(observation, intent, 1.0d);
@@ -1817,7 +2292,7 @@ namespace Mahjong.LocalHost
                     {
                         await FreezeAndExecuteSettlementAsync(
                             captured, modelWindowBinding, binding, observedProfileId, observedStrategyId, legalKinds, chosen,
-                            TableSettlementAction.Tsumo, abortiveReason: null).ConfigureAwait(false);
+                            TableSettlementAction.Tsumo, abortiveReason: null, ordinaryDatasetContext).ConfigureAwait(false);
                         _lastDecisionKeys[seat] = string.Empty;
                         return;
                     }
@@ -1831,7 +2306,7 @@ namespace Mahjong.LocalHost
                     {
                         await FreezeAndExecuteSettlementAsync(
                             captured, modelWindowBinding, binding, observedProfileId, observedStrategyId, legalKinds, chosen,
-                            TableSettlementAction.Ron, abortiveReason: null).ConfigureAwait(false);
+                            TableSettlementAction.Ron, abortiveReason: null, ordinaryDatasetContext).ConfigureAwait(false);
                         _lastDecisionKeys[seat] = string.Empty;
                         return;
                     }
@@ -1847,7 +2322,7 @@ namespace Mahjong.LocalHost
                     {
                         await FreezeAndExecuteSettlementAsync(
                             captured, modelWindowBinding, binding, observedProfileId, observedStrategyId, legalKinds, chosen,
-                            TableSettlementAction.AbortiveDraw, SettlementAbortiveDrawReason.NineTerminals).ConfigureAwait(false);
+                            TableSettlementAction.AbortiveDraw, SettlementAbortiveDrawReason.NineTerminals, ordinaryDatasetContext).ConfigureAwait(false);
                         _lastDecisionKeys[seat] = string.Empty;
                         return;
                     }
@@ -1874,7 +2349,8 @@ namespace Mahjong.LocalHost
                         observedProfileId,
                         observedStrategyId,
                         legalKinds,
-                        chosen);
+                        chosen,
+                        ordinaryDatasetContext);
                     SaveFrozenRetry(frozenOrd);
                     await ExecuteFrozenOrdinarySubmissionAsync(frozenOrd, observation).ConfigureAwait(false);
                     _lastDecisionKeys[seat] = string.Empty;
@@ -1916,6 +2392,19 @@ namespace Mahjong.LocalHost
                     eventSeq: submitResult.LastEventSeq.HasValue ? checked((long)submitResult.LastEventSeq.Value.Value) : (long?)null,
                     receiptStatus: submitResult.Receipt?.Status.ToString() ?? submitResult.Status.ToString(),
                     replayed: submitResult.Replayed);
+                if (ordinaryDatasetContext != null)
+                {
+                    EmitOrdinarySubmissionDatasetTrace(
+                        observation,
+                        captured.RecoveryGeneration,
+                        ordinaryWindowKey,
+                        chosen,
+                        submitResult,
+                        submitResult.Receipt?.RequestId.Value ?? submittedRequestId,
+                        observedProfileId,
+                        observedStrategyId,
+                        ordinaryDatasetContext);
+                }
             }
 
             _lastDecisionKeys[seat] = string.Empty;
@@ -2032,7 +2521,8 @@ namespace Mahjong.LocalHost
             string observedProfileId,
             string observedStrategyId,
             string legalKinds,
-            LegalActionOption chosen)
+            LegalActionOption chosen,
+            DatasetFrozenTraceContext? datasetContext = null)
         {
             Mahjong.Ai.AiObservation observation = captured.Observation!;
             TableCommandEnvelope envelope = BuildCapturedAiCommandEnvelope(
@@ -2053,7 +2543,8 @@ namespace Mahjong.LocalHost
                 legalKinds,
                 commandEnvelope: envelope,
                 ordinaryOption: chosen,
-                ordinaryObservation: observation);
+                ordinaryObservation: observation,
+                datasetContext: datasetContext);
         }
 
         private Task FreezeAndExecuteSettlementAsync(
@@ -2065,7 +2556,8 @@ namespace Mahjong.LocalHost
             string legalKinds,
             LegalActionOption chosen,
             TableSettlementAction action,
-            SettlementAbortiveDrawReason? abortiveReason)
+            SettlementAbortiveDrawReason? abortiveReason,
+            DatasetFrozenTraceContext? datasetContext = null)
         {
             Mahjong.Ai.AiObservation observation = captured.Observation!;
             TableSettlementRequest request = BuildCapturedSettlementRequest(
@@ -2087,7 +2579,8 @@ namespace Mahjong.LocalHost
                 legalKinds,
                 settlementRequest: request,
                 ordinaryOption: chosen,
-                ordinaryObservation: observation);
+                ordinaryObservation: observation,
+                datasetContext: datasetContext);
             SaveFrozenRetry(frozen);
             return ExecuteFrozenOrdinarySubmissionAsync(frozen, observation);
         }
@@ -2148,6 +2641,19 @@ namespace Mahjong.LocalHost
                 eventSeq: submitResult.LastEventSeq.HasValue ? checked((long)submitResult.LastEventSeq.Value.Value) : (long?)null,
                 receiptStatus: submitResult.Receipt?.Status.ToString() ?? submitResult.Status.ToString(),
                 replayed: submitResult.Replayed);
+            if (frozen.DatasetContext != null)
+            {
+                EmitOrdinarySubmissionDatasetTrace(
+                    currentObservation,
+                    frozen.RecoveryGeneration,
+                    bound.WindowKey,
+                    chosen,
+                    submitResult,
+                    submitResult.Receipt?.RequestId.Value ?? submittedRequestId,
+                    frozen.ObservedProfileId,
+                    frozen.ObservedStrategyId,
+                    frozen.DatasetContext);
+            }
         }
 
         private async Task<(TableOperationResult Result, string RequestId)> SubmitCapturedAiCommandWithIdAsync(
@@ -2242,7 +2748,8 @@ namespace Mahjong.LocalHost
             string observedStrategyId,
             long recoveryGeneration,
             string legalKinds,
-            IAiStrategy? strategyOverride = null)
+            IAiStrategy? strategyOverride = null,
+            Action<string>? onFallback = null)
         {
             LegalActionOption? chosen = null;
             IAiStrategy? strategy = strategyOverride ?? binding.OrdinaryStrategy;
@@ -2254,6 +2761,7 @@ namespace Mahjong.LocalHost
                 }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
+                    onFallback?.Invoke("BASIC_STRATEGY_FALLBACK");
                     Observe(
                         observation.RoundId,
                         observation.Seat,
@@ -2699,6 +3207,22 @@ namespace Mahjong.LocalHost
                     TryClearPendingBinding(pending.Seat, pending.WindowKind);
                     bool accepted = rec.ReceiptResult.IsSuccess;
                     observeReconciled(pending, rec, accepted);
+                    if (IsDatasetSeatAuthorized(pending.Seat))
+                    {
+                        _datasetObserver!.OnRequestReconciled(new LocalAiDatasetReconcileTrace(
+                            pending.SessionId,
+                            pending.RoundId,
+                            pending.Seat,
+                            pending.WindowKind,
+                            pending.WindowKey,
+                            pending.RequestId?.Value ?? string.Empty,
+                            accepted,
+                            rec.ReceiptResult.Receipt?.Status.ToString() ?? rec.ReceiptResult.Status.ToString(),
+                            rec.ReceiptResult.ReasonCode ?? rec.ReasonCode,
+                            checked((long)(rec.ReceiptResult.CommandVersion?.Value ?? rec.ReceiptResult.EvaluatedStateVersion.Value)),
+                            rec.ReceiptResult.LastEventSeq.HasValue ? checked((long)rec.ReceiptResult.LastEventSeq.Value.Value) : (long?)null));
+                    }
+
                     if (accepted)
                     {
                         anyAccepted = true;
@@ -2913,7 +3437,8 @@ namespace Mahjong.LocalHost
                 int spentThisRoundBefore = 0,
                 string safeDefaultOptionId = "",
                 bool hasThirdCandidate = false,
-                bool usedSafeDefaultFallback = false)
+                bool usedSafeDefaultFallback = false,
+                DatasetFrozenTraceContext? datasetContext = null)
             {
                 BoundIdentity = boundIdentity;
                 SeatBinding = seatBinding;
@@ -2932,6 +3457,7 @@ namespace Mahjong.LocalHost
                 SafeDefaultOptionId = safeDefaultOptionId;
                 HasThirdCandidate = hasThirdCandidate;
                 UsedSafeDefaultFallback = usedSafeDefaultFallback;
+                DatasetContext = datasetContext;
             }
 
             public AiWindowBinding BoundIdentity { get; }
@@ -2951,7 +3477,382 @@ namespace Mahjong.LocalHost
             public string SafeDefaultOptionId { get; }
             public bool HasThirdCandidate { get; }
             public bool UsedSafeDefaultFallback { get; }
+            public DatasetFrozenTraceContext? DatasetContext { get; }
             public bool MayHaveReachedActor { get; set; }
+        }
+
+        private sealed class DatasetFrozenTraceContext
+        {
+            public DatasetFrozenTraceContext(
+                SeatAiBinding binding,
+                AiEncodedInputsSnapshot? inputs,
+                bool isCapacityOverflow,
+                int selectedIndex,
+                bool isFallback,
+                bool isSoftTimeout,
+                string fallbackReasonCode,
+                float? behaviorLogProb,
+                float? valueEstimate)
+            {
+                Binding = binding;
+                Inputs = inputs;
+                IsCapacityOverflow = isCapacityOverflow;
+                SelectedIndex = selectedIndex;
+                IsFallback = isFallback;
+                IsSoftTimeout = isSoftTimeout;
+                FallbackReasonCode = fallbackReasonCode ?? string.Empty;
+                BehaviorLogProb = behaviorLogProb;
+                ValueEstimate = valueEstimate;
+            }
+
+            public SeatAiBinding Binding { get; }
+            public AiEncodedInputsSnapshot? Inputs { get; }
+            public bool IsCapacityOverflow { get; }
+            public int SelectedIndex { get; }
+            public bool IsFallback { get; }
+            public bool IsSoftTimeout { get; }
+            public string FallbackReasonCode { get; }
+            public float? BehaviorLogProb { get; }
+            public float? ValueEstimate { get; }
+        }
+
+        private bool IsDatasetSeatAuthorized(int seat) =>
+            _datasetObserver != null && seat is >= 0 and <= 3 && _datasetAuthorizedSeats[seat];
+
+        private (AiEncodedInputsSnapshot? Snapshot, bool IsOverflow, string ErrorReason) EncodeOrdinaryDatasetSnapshot(
+            Mahjong.Ai.AiObservation observation,
+            AiEncodingTableContext? encodingContext,
+            CharacterStyle style)
+        {
+            if (_datasetEncodeBuffers == null)
+            {
+                return (null, false, "NO_BUFFERS");
+            }
+
+            AiFeatureEncodingResult result = AiFeatureEncoder.EncodeOrdinary(
+                observation,
+                _datasetEncodeBuffers.AsInputSpans(),
+                encodingContext,
+                style);
+            if (!result.IsSuccess)
+            {
+                return (null, string.Equals(result.ReasonCode, "ORDINARY_CAPACITY_OVERFLOW", StringComparison.Ordinal), result.ReasonCode);
+            }
+
+            return (AiEncodedInputsSnapshot.CloneFrom(_datasetEncodeBuffers), false, string.Empty);
+        }
+
+        private (AiEncodedInputsSnapshot? Snapshot, bool IsOverflow, string ErrorReason) EncodeCheatDatasetSnapshot(
+            AiCheatOpportunity view,
+            ScoredCheatVisibleContext? visibleContext,
+            int spentThisRound,
+            AiEncodingTableContext? encodingContext,
+            AiCheatPolicy policy,
+            CharacterStyle style)
+        {
+            if (_datasetEncodeBuffers == null)
+            {
+                return (null, false, "NO_BUFFERS");
+            }
+
+            AiFeatureEncodingResult result = AiFeatureEncoder.EncodeCheat(
+                view,
+                visibleContext,
+                spentThisRound,
+                _datasetEncodeBuffers.AsInputSpans(),
+                encodingContext,
+                policy,
+                style);
+            if (!result.IsSuccess)
+            {
+                return (null, string.Equals(result.ReasonCode, "CHEAT_CAPACITY_OVERFLOW", StringComparison.Ordinal), result.ReasonCode);
+            }
+
+            return (AiEncodedInputsSnapshot.CloneFrom(_datasetEncodeBuffers), false, string.Empty);
+        }
+
+        private static int FindOrdinaryOptionIndex(IReadOnlyList<LegalActionOption> actions, LegalActionOption? chosen)
+        {
+            if (chosen == null)
+            {
+                return -1;
+            }
+
+            for (int i = 0; i < actions.Count; i++)
+            {
+                if (ReferenceEquals(actions[i], chosen))
+                {
+                    return i;
+                }
+            }
+
+            for (int i = 0; i < actions.Count; i++)
+            {
+                if (string.Equals(actions[i].OptionId, chosen.OptionId, StringComparison.Ordinal))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        private static int FindCheatSlotIndex(IReadOnlyList<AiCheatOption> options, string? optionId)
+        {
+            if (optionId == null)
+            {
+                return 0;
+            }
+
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (string.Equals(options[i].OptionId, optionId, StringComparison.Ordinal))
+                {
+                    return i + 1;
+                }
+            }
+
+            return -1;
+        }
+
+        private string ResolveTeacherOrModelVersion(SeatAiBinding? binding)
+        {
+            if (binding == null)
+            {
+                return string.Empty;
+            }
+
+            if (binding.UsesModelInference)
+            {
+                return _datasetModelVersion ?? binding.Profile.ModelVersion ?? "model-unknown";
+            }
+
+            string ver = string.IsNullOrWhiteSpace(binding.Profile.ModelVersion)
+                ? AiProfileIds.SupportedHeuristicModelVersion
+                : binding.Profile.ModelVersion!;
+            return binding.EffectiveStrategyId + "@" + ver;
+        }
+
+        private void EmitOrdinarySubmissionDatasetTrace(
+            Mahjong.Ai.AiObservation observation,
+            long recoveryGeneration,
+            string windowKey,
+            LegalActionOption chosen,
+            TableOperationResult submitResult,
+            string requestId,
+            string observedProfileId,
+            string observedStrategyId,
+            DatasetFrozenTraceContext ctx)
+        {
+            bool accepted = submitResult.IsSuccess;
+            bool definitive = IsDefinitiveOutcome(submitResult.Status);
+            bool rejected = !accepted && definitive;
+            bool pending = !accepted && !definitive;
+            string decisionStatus = ctx.IsSoftTimeout
+                ? "soft_timeout"
+                : (ctx.IsCapacityOverflow
+                    ? "capacity_overflow_fallback"
+                    : (ctx.IsFallback ? "fallback" : (accepted ? "accepted" : (definitive ? "rejected" : "pending"))));
+            float? preservedLogProb = ((accepted || pending) && !ctx.IsFallback) ? ctx.BehaviorLogProb : null;
+            float? preservedValue = ((accepted || pending) && !ctx.IsFallback) ? ctx.ValueEstimate : null;
+            EmitDatasetWindowTrace(
+                roomId: observation.SessionId,
+                roundId: observation.RoundId,
+                seat: observation.Seat,
+                phase: observation.Phase.ToString(),
+                windowKind: AiEncodingWindowKind.Ordinary,
+                actionHead: "ordinary",
+                stateVersion: observation.StateVersion,
+                authoritativeStateVersionAfter: checked((long)(submitResult.CommandVersion?.Value ?? submitResult.EvaluatedStateVersion.Value)),
+                eventSeq: submitResult.LastEventSeq.HasValue ? checked((long)submitResult.LastEventSeq.Value.Value) : (long?)null,
+                controlEpoch: observation.ControlEpoch,
+                recoveryGeneration: recoveryGeneration,
+                decisionId: observation.DecisionKey.DecisionId,
+                offerId: string.Empty,
+                windowId: string.Empty,
+                requestId: requestId,
+                windowKey: windowKey,
+                binding: ctx.Binding,
+                observedProfileId: observedProfileId,
+                observedStrategyId: observedStrategyId,
+                legalOptionCount: observation.LegalActions.Count,
+                selectedIndex: ctx.SelectedIndex,
+                selectedOptionId: chosen.OptionId ?? chosen.Kind.ToString(),
+                selectedCapabilityId: "mahjong",
+                optionCost: 0,
+                decisionStatus: decisionStatus,
+                authoritativeAccepted: accepted,
+                receiptStatus: submitResult.Receipt?.Status.ToString() ?? submitResult.Status.ToString(),
+                replayed: submitResult.Replayed,
+                reasonCode: submitResult.ReasonCode ?? string.Empty,
+                fallbackReasonCode: ctx.FallbackReasonCode,
+                isFallback: ctx.IsFallback,
+                isSoftTimeout: ctx.IsSoftTimeout,
+                isAuthoritativeTimeout: false,
+                isRejected: rejected,
+                isCapacityOverflow: ctx.IsCapacityOverflow,
+                behaviorLogProb: preservedLogProb,
+                valueEstimate: preservedValue,
+                inputs: ctx.Inputs);
+        }
+
+        private void EmitCheatSubmissionDatasetTrace(
+            string roomId,
+            string phase,
+            AiEncodingWindowKind windowKind,
+            string windowKey,
+            AiCheatOpportunity view,
+            TableAiCheatPlan plan,
+            TableOperationResult result,
+            string requestId,
+            string observedProfileId,
+            string observedStrategyId,
+            DatasetFrozenTraceContext ctx)
+        {
+            bool accepted = result.IsSuccess;
+            bool definitive = IsDefinitiveOutcome(result.Status);
+            bool rejected = !accepted && definitive;
+            bool pending = !accepted && !definitive;
+            string decisionStatus = ctx.IsSoftTimeout
+                ? "soft_timeout"
+                : (ctx.IsCapacityOverflow
+                    ? "capacity_overflow_fallback"
+                    : (ctx.IsFallback ? "fallback" : (accepted ? "accepted" : (definitive ? "rejected" : "pending"))));
+            float? preservedLogProb = ((accepted || pending) && !ctx.IsFallback) ? ctx.BehaviorLogProb : null;
+            float? preservedValue = ((accepted || pending) && !ctx.IsFallback) ? ctx.ValueEstimate : null;
+            EmitDatasetWindowTrace(
+                roomId: roomId,
+                roundId: view.RoundId,
+                seat: view.Seat,
+                phase: phase,
+                windowKind: windowKind,
+                actionHead: "cheat",
+                stateVersion: view.StateVersion,
+                authoritativeStateVersionAfter: checked((long)(result.CommandVersion?.Value ?? result.EvaluatedStateVersion.Value)),
+                eventSeq: result.LastEventSeq.HasValue ? checked((long)result.LastEventSeq.Value.Value) : (long?)null,
+                controlEpoch: view.ControlEpoch,
+                recoveryGeneration: view.RecoveryGeneration,
+                decisionId: view.DecisionId ?? string.Empty,
+                offerId: view.OfferId ?? string.Empty,
+                windowId: view.WindowId ?? string.Empty,
+                requestId: requestId,
+                windowKey: windowKey,
+                binding: ctx.Binding,
+                observedProfileId: observedProfileId,
+                observedStrategyId: observedStrategyId,
+                legalOptionCount: view.Options.Count,
+                selectedIndex: ctx.SelectedIndex,
+                selectedOptionId: plan.Option.OptionId,
+                selectedCapabilityId: plan.Option.CapabilityId,
+                optionCost: plan.Option.Cost,
+                decisionStatus: decisionStatus,
+                authoritativeAccepted: accepted,
+                receiptStatus: result.Receipt?.Status.ToString() ?? result.Status.ToString(),
+                replayed: result.Replayed,
+                reasonCode: result.ReasonCode ?? string.Empty,
+                fallbackReasonCode: ctx.FallbackReasonCode,
+                isFallback: ctx.IsFallback,
+                isSoftTimeout: ctx.IsSoftTimeout,
+                isAuthoritativeTimeout: false,
+                isRejected: rejected,
+                isCapacityOverflow: ctx.IsCapacityOverflow,
+                behaviorLogProb: preservedLogProb,
+                valueEstimate: preservedValue,
+                inputs: ctx.Inputs);
+        }
+
+        private void EmitDatasetWindowTrace(
+            string roomId,
+            string roundId,
+            int seat,
+            string phase,
+            AiEncodingWindowKind windowKind,
+            string actionHead,
+            long stateVersion,
+            long? authoritativeStateVersionAfter,
+            long? eventSeq,
+            long controlEpoch,
+            long recoveryGeneration,
+            string decisionId,
+            string offerId,
+            string windowId,
+            string requestId,
+            string windowKey,
+            SeatAiBinding? binding,
+            string observedProfileId,
+            string observedStrategyId,
+            int legalOptionCount,
+            int selectedIndex,
+            string selectedOptionId,
+            string selectedCapabilityId,
+            int optionCost,
+            string decisionStatus,
+            bool authoritativeAccepted,
+            string receiptStatus,
+            bool replayed,
+            string reasonCode,
+            string fallbackReasonCode,
+            bool isFallback,
+            bool isSoftTimeout,
+            bool isAuthoritativeTimeout,
+            bool isRejected,
+            bool isCapacityOverflow,
+            float? behaviorLogProb,
+            float? valueEstimate,
+            AiEncodedInputsSnapshot? inputs)
+        {
+            if (_datasetObserver == null)
+            {
+                return;
+            }
+
+            string policyKind = (isFallback || isSoftTimeout || isAuthoritativeTimeout)
+                ? "fallback"
+                : (binding != null && binding.UsesModelInference ? "model" : "teacher");
+            string version = ResolveTeacherOrModelVersion(binding);
+            _datasetObserver.OnWindowEvaluated(new LocalAiDatasetWindowTrace(
+                roomId: roomId,
+                roundId: roundId,
+                seat: seat,
+                phase: phase,
+                windowKind: windowKind,
+                actionHead: actionHead,
+                stateVersion: stateVersion,
+                authoritativeStateVersionAfter: authoritativeStateVersionAfter,
+                eventSeq: eventSeq,
+                controlEpoch: controlEpoch,
+                recoveryGeneration: recoveryGeneration,
+                decisionId: decisionId,
+                offerId: offerId,
+                windowId: windowId,
+                requestId: requestId,
+                windowKey: windowKey,
+                profileId: observedProfileId,
+                strategyId: observedStrategyId,
+                policyKind: policyKind,
+                teacherOrModelVersion: version,
+                legalOptionCount: legalOptionCount,
+                selectedIndex: selectedIndex,
+                selectedOptionId: selectedOptionId,
+                selectedCapabilityId: selectedCapabilityId,
+                optionCost: optionCost,
+                decisionStatus: decisionStatus,
+                authoritativeAccepted: authoritativeAccepted,
+                receiptStatus: receiptStatus,
+                replayed: replayed,
+                reasonCode: reasonCode,
+                fallbackReasonCode: fallbackReasonCode,
+                isFallback: isFallback,
+                isSoftTimeout: isSoftTimeout,
+                isAuthoritativeTimeout: isAuthoritativeTimeout,
+                isRejected: isRejected,
+                isCapacityOverflow: isCapacityOverflow,
+                hasBehaviorLogProb: behaviorLogProb.HasValue,
+                behaviorLogProb: behaviorLogProb ?? 0.0f,
+                hasValueEstimate: valueEstimate.HasValue,
+                valueEstimate: valueEstimate ?? 0.0f,
+                encodedInputsValid: inputs != null,
+                inputs: inputs));
         }
 
         private List<AiWindowBinding>? SnapshotPendingBindingsForSeat(int seat)

@@ -72,6 +72,18 @@ namespace Mahjong.LocalHost
         /// <summary>Optional sanitized decision sink (validation/evidence only).</summary>
         public ILocalAiDecisionObserver? AiDecisionObserver { get; set; }
 
+        /// <summary>
+        /// Optional opt-in sink receiving authorized per-window frozen tensor snapshots
+        /// and authoritative receipt outcomes for offline dataset export (M2-04).
+        /// </summary>
+        public ILocalAiDatasetObserver? AiDatasetObserver { get; set; }
+
+        /// <summary>
+        /// Optional four-seat training authorization flags (seats 0..3). When null and
+        /// <see cref="AiDatasetObserver"/> is set, all four seats are treated as authorized.
+        /// </summary>
+        public IReadOnlyList<bool>? AiDatasetAuthorizedSeats { get; set; }
+
         public int MaxSpectators { get; set; } = 4;
 
         public bool AllowSpectators { get; set; } = true;
@@ -141,6 +153,13 @@ namespace Mahjong.LocalHost
             }
 
             Ai.Validate();
+
+            if (AiDatasetAuthorizedSeats != null && AiDatasetAuthorizedSeats.Count != 4)
+            {
+                throw new LocalTableException(
+                    LocalTableErrorKind.InvalidOptions,
+                    "AiDatasetAuthorizedSeats must contain exactly 4 seat flags when specified.");
+            }
 
             LocalTableHostPaths.ResolveSaveDirectory(SaveDirectory);
         }
