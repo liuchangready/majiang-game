@@ -25,6 +25,11 @@ internal static class Program
             return RunPairedStatisticsSelfTest();
         }
 
+        if (args.Length == 1 && args[0] == "--self-test-dataset-export")
+        {
+            return ContractSamplesAndPpoFixtureExporter.RunDatasetSelfTest();
+        }
+
         var options = RunnerOptions.Parse(args);
         if (options == null)
         {
@@ -35,6 +40,11 @@ internal static class Program
         if (options.PlanPairs > 0)
         {
             return await RunPlanOnlyAsync(options).ConfigureAwait(false);
+        }
+
+        if (options.ExportDataset)
+        {
+            return await RunDatasetExportDispatchAsync(options).ConfigureAwait(false);
         }
 
         if (options.RunPairs > 0)
@@ -70,9 +80,12 @@ internal static class Program
     {
         Console.Error.WriteLine(
             "usage:\n" +
-            "  CheatAiBatchRunner --rounds N [--seed N] [--output DIR] [--round-timeout-seconds N] [--overall-timeout-minutes N] [--seat-profiles P0,P1,P2,P3]\n" +
+            "  CheatAiBatchRunner --rounds N [--seed N] [--output DIR] [--round-timeout-seconds N] [--overall-timeout-minutes N] [--seat-profiles P0,P1,P2,P3] [--disable-ai-cheats]\n" +
             "  CheatAiBatchRunner --plan-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--output DIR]\n" +
             "  CheatAiBatchRunner --run-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--opponent-profile ID] [--character-ids C0,C1,C2,C3] [--ruleset-version V] [--max-spend-per-round M] [--reserve-points R] [--round-timeout-seconds N | --round-timeout-ms MS] [--overall-timeout-minutes N | --overall-timeout-ms MS] [--preregistration-path FILE] [--preregistration-sha256 HEX] [--output DIR]\n" +
+            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1]\n" +
+            "  CheatAiBatchRunner --export-dataset --export-contract-samples FILE --output DIR\n" +
+            "  CheatAiBatchRunner --export-dataset --export-ppo-fixture --output DIR [--seed N]\n" +
             "  CheatAiBatchRunner --self-test-paired-statistics");
     }
 
@@ -112,6 +125,491 @@ internal static class Program
         Console.WriteLine("paired_plan=" + result.planPath);
         Console.WriteLine("manifest=" + result.pairedManifestPath);
         return 3;
+    }
+
+    private static async Task<int> RunDatasetExportDispatchAsync(RunnerOptions options)
+    {
+        if (!string.IsNullOrEmpty(options.ExportContractSamplesPath))
+        {
+            try
+            {
+                DatasetPublishResult res = ContractSamplesAndPpoFixtureExporter.ExportContractSamples(
+                    options.ExportContractSamplesPath,
+                    options.OutputDirectory);
+                PrintDatasetPublishSummary("contract-samples", res);
+                return 0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FileNotFoundException or ArgumentException)
+            {
+                Console.Error.WriteLine("ERROR: contract sample dataset export failed: " + ex.Message);
+                return 2;
+            }
+        }
+
+        if (options.ExportPpoFixture)
+        {
+            try
+            {
+                DatasetPublishResult res = await ContractSamplesAndPpoFixtureExporter.ExportShortPpoFixtureAsync(
+                    options.OutputDirectory,
+                    options.Seed,
+                    (int)options.EffectiveRoundTimeout.TotalMilliseconds).ConfigureAwait(false);
+                PrintDatasetPublishSummary("synthetic-ppo-fixture", res);
+                return 0;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                Console.Error.WriteLine("ERROR: PPO fixture export failed: " + ex.Message);
+                return 2;
+            }
+        }
+
+        if (!TryParseAuthorizedSeats(options.AuthorizedSeatsArg, options.RunPairs > 0 || options.PairedRotations, out bool[]? fixedAuthorized, out bool targetSeatOnly))
+        {
+            Console.Error.WriteLine("ERROR: invalid --authorized-seats value: " + options.AuthorizedSeatsArg);
+            return 2;
+        }
+
+        if (options.RunPairs > 0)
+        {
+            return await RunDatasetPairedExportAsync(options, fixedAuthorized, targetSeatOnly).ConfigureAwait(false);
+        }
+
+        if (options.SeatProfiles.Count > 0)
+        {
+            string[] unavailable = options.SeatProfiles
+                .Where(profile => !LocalAiProfiles.IsKnown(profile))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (unavailable.Length > 0)
+            {
+                Console.Error.WriteLine("NOT_RUN: unavailable profile(s): " + string.Join(",", unavailable) + ".");
+                return 3;
+            }
+
+            if (options.SeatProfiles.Count != 4)
+            {
+                Console.Error.WriteLine(
+                    "NOT_RUN: --seat-profiles=[" + string.Join(",", options.SeatProfiles) +
+                    "]; four-seat LocalHost execution requires exactly 4 profiles.");
+                return 3;
+            }
+        }
+
+        return await RunDatasetRoundsExportAsync(options, fixedAuthorized, targetSeatOnly).ConfigureAwait(false);
+    }
+
+    private static async Task<int> RunDatasetPairedExportAsync(
+        RunnerOptions options,
+        bool[]? fixedAuthorized,
+        bool targetSeatOnly)
+    {
+        string[] profilesToCheck = new[]
+        {
+            options.CandidateProfile,
+            options.ControlProfile,
+            options.OpponentProfile,
+        };
+        string[] unavailable = profilesToCheck
+            .Where(profile => !LocalAiProfiles.IsKnown(profile))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (unavailable.Length > 0)
+        {
+            Console.Error.WriteLine("NOT_RUN: unavailable profile(s): " + string.Join(",", unavailable) + ".");
+            return 3;
+        }
+
+        string rulesetVerStr = options.RulesetVersion == 1
+            ? "v5-riichi-standard-1"
+            : "v5-riichi-ruleset-" + options.RulesetVersion.ToString(CultureInfo.InvariantCulture);
+        var seatMeta = new object[]
+        {
+            new { role = "candidate", profile_id = options.CandidateProfile, cheat_enabled = !options.DisableAiCheats && !string.Equals(options.CandidateProfile, LocalAiProfiles.Basic, StringComparison.Ordinal) },
+            new { role = "control", profile_id = options.ControlProfile, cheat_enabled = !options.DisableAiCheats && !string.Equals(options.ControlProfile, LocalAiProfiles.Basic, StringComparison.Ordinal) },
+            new { role = "opponent", profile_id = options.OpponentProfile, cheat_enabled = !options.DisableAiCheats && !string.Equals(options.OpponentProfile, LocalAiProfiles.Basic, StringComparison.Ordinal) },
+        };
+
+        DatasetExporter exporter;
+        try
+        {
+            exporter = DatasetExporter.CreateExclusive(new DatasetExportOptions
+            {
+                OutputDirectory = options.OutputDirectory,
+                RulesetVersion = rulesetVerStr,
+                RulesetVersionNumber = options.RulesetVersion,
+                ShardMaxSamples = options.ShardMaxSamples,
+                TrainRatio = options.TrainRatio,
+                ValRatio = options.ValRatio,
+                TestRatio = options.TestRatio,
+                AiCheatsEnabled = !options.DisableAiCheats,
+                ExportMode = "paired-localhost",
+                SeatMetadata = seatMeta,
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Console.Error.WriteLine("ERROR: dataset output was not published: " + ex.Message);
+            return 2;
+        }
+
+        string tempRoundsRoot = Path.Combine(Path.GetTempPath(), "mahjong-ds-paired-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture));
+        Directory.CreateDirectory(tempRoundsRoot);
+        using var cancellation = new CancellationTokenSource(options.EffectiveOverallTimeout);
+
+        try
+        {
+            using (exporter)
+            {
+                for (int pairIndex = 1; pairIndex <= options.RunPairs; pairIndex++)
+                {
+                    ulong pairSeed = PairedRunPlan.DerivePairSeed(options.Seed, pairIndex);
+                    string pairId = "pair-" + pairIndex.ToString("D4", CultureInfo.InvariantCulture);
+                    string groupId = "base-0x" + pairSeed.ToString("X16", CultureInfo.InvariantCulture);
+
+                    for (int rotationIndex = 0; rotationIndex < 4; rotationIndex++)
+                    {
+                        ulong rotationSeed = PairedRunPlan.DeriveRotationSeed(pairSeed, rotationIndex);
+                        bool[] authSeats = targetSeatOnly
+                            ? Enumerable.Range(0, 4).Select(s => s == rotationIndex).ToArray()
+                            : (fixedAuthorized ?? new[] { true, true, true, true });
+
+                        foreach ((string legName, string targetProfile) in new[] { ("candidate", options.CandidateProfile), ("control", options.ControlProfile) })
+                        {
+                            cancellation.Token.ThrowIfCancellationRequested();
+                            ulong shuffleSeed = PairedRunPlan.DeriveShuffleSeed(rotationSeed);
+                            ulong strategyBaseSeed = PairedRunPlan.DeriveStrategyBaseSeed(rotationSeed);
+                            var seatSeeds = new ulong[4];
+                            var seatProfiles = new CharacterAiProfile[4];
+                            for (int seat = 0; seat < 4; seat++)
+                            {
+                                seatSeeds[seat] = PairedRunPlan.DeriveSeatStrategySeed(rotationSeed, seat);
+                                string seatProfileId = seat == rotationIndex ? targetProfile : options.OpponentProfile;
+                                seatProfiles[seat] = BuildSeatProfile(
+                                    seatProfileId,
+                                    seatSeeds[seat],
+                                    options.MaxSpendPerRound,
+                                    options.ReservePoints,
+                                    options.DisableAiCheats);
+                            }
+
+                            string roomId = pairId + "-r" + rotationIndex.ToString(CultureInfo.InvariantCulture) + "-" + legName;
+                            string saveDir = Path.Combine(tempRoundsRoot, pairId, "r" + rotationIndex.ToString(CultureInfo.InvariantCulture) + "-" + legName);
+                            Directory.CreateDirectory(saveDir);
+
+                            var collector = new DatasetEpisodeCollector();
+                            var environment = new DeterministicEnvironment(shuffleSeed);
+                            var hostOptions = new LocalTableHostOptions
+                            {
+                                SaveDirectory = saveDir,
+                                RoomId = roomId,
+                                RulesetVersion = options.RulesetVersion,
+                                OwnerInstanceId = "cheat-ai-dataset-exporter",
+                                LeaseDuration = TimeSpan.FromMinutes(10),
+                                AutoFlushInterval = TimeSpan.FromMilliseconds(250),
+                                Environment = environment.Create(),
+                                SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>()),
+                                CharacterIds = options.CharacterIds,
+                                Ai = new LocalAiOptions
+                                {
+                                    Seed = strategyBaseSeed,
+                                    SeatProfiles = seatProfiles,
+                                },
+                                AiDatasetObserver = collector,
+                                AiDatasetAuthorizedSeats = authSeats,
+                            };
+
+                            LocalRoundSummary? summary = null;
+                            await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(hostOptions, cancellation.Token).ConfigureAwait(false))
+                            {
+                                using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                                roundTimeout.CancelAfter(options.EffectiveRoundTimeout);
+                                summary = await WaitForTerminalAsync(saveDir, roundTimeout.Token).ConfigureAwait(false);
+                            }
+
+                            bool conserved = summary != null &&
+                                             summary.Finished &&
+                                             summary.WallConserved &&
+                                             summary.WallAssignedCount == 136 &&
+                                             summary.ConservationErrors.Count == 0 &&
+                                             summary.FinalScores.Count == 4 &&
+                                             summary.RemainingRiichiSticks >= 0 &&
+                                             summary.FinalScores.Sum(score => (decimal)score) + (decimal)summary.RemainingRiichiSticks * 1000m == 100_000m;
+                            if (!conserved)
+                            {
+                                Console.Error.WriteLine($"ERROR: round invariant failed on {roomId}; dataset was not published.");
+                                return 1;
+                            }
+
+                            string episodeId = !string.IsNullOrWhiteSpace(summary!.RoundId) ? summary.RoundId : (roomId + "-r1");
+                            exporter.AddEpisode(
+                                episodeId: episodeId,
+                                groupId: groupId,
+                                provenance: "real-localhost-paired",
+                                pairId: pairId,
+                                rotationIndex: rotationIndex,
+                                leg: legName,
+                                baseSeedHex: "0x" + pairSeed.ToString("X16", CultureInfo.InvariantCulture),
+                                seatSeedHexes: seatSeeds.Select(s => "0x" + s.ToString("X16", CultureInfo.InvariantCulture)).ToArray(),
+                                summary: summary,
+                                conserved: true,
+                                collector: collector,
+                                authorizedSeats: authSeats);
+                        }
+                    }
+                }
+
+                DatasetPublishResult published = exporter.CommitAndPublish();
+                PrintDatasetPublishSummary("paired-localhost", published);
+                return 0;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine("ERROR: dataset paired export timed out or was cancelled; output was not published.");
+            return 1;
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoundsRoot, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static async Task<int> RunDatasetRoundsExportAsync(
+        RunnerOptions options,
+        bool[]? fixedAuthorized,
+        bool targetSeatOnly)
+    {
+        string[] baseProfiles = options.SeatProfiles.Count == 4
+            ? options.SeatProfiles.ToArray()
+            : new[]
+            {
+                options.DisableAiCheats ? LocalAiProfiles.Basic : DefaultProfile,
+                options.DisableAiCheats ? LocalAiProfiles.Basic : DefaultProfile,
+                options.DisableAiCheats ? LocalAiProfiles.Basic : DefaultProfile,
+                options.DisableAiCheats ? LocalAiProfiles.Basic : DefaultProfile,
+            };
+
+        string rulesetVerStr = options.RulesetVersion == 1
+            ? "v5-riichi-standard-1"
+            : "v5-riichi-ruleset-" + options.RulesetVersion.ToString(CultureInfo.InvariantCulture);
+        var seatMeta = Enumerable.Range(0, 4).Select(s => (object)new
+        {
+            seat = s,
+            profile_id = baseProfiles[s],
+            cheat_enabled = !options.DisableAiCheats && !string.Equals(baseProfiles[s], LocalAiProfiles.Basic, StringComparison.Ordinal) && !string.Equals(baseProfiles[s], LocalAiProfiles.LegacyHeuristic, StringComparison.Ordinal),
+            character_id = options.CharacterIds[s],
+        }).ToArray();
+
+        DatasetExporter exporter;
+        try
+        {
+            exporter = DatasetExporter.CreateExclusive(new DatasetExportOptions
+            {
+                OutputDirectory = options.OutputDirectory,
+                RulesetVersion = rulesetVerStr,
+                RulesetVersionNumber = options.RulesetVersion,
+                ShardMaxSamples = options.ShardMaxSamples,
+                TrainRatio = options.TrainRatio,
+                ValRatio = options.ValRatio,
+                TestRatio = options.TestRatio,
+                AiCheatsEnabled = !options.DisableAiCheats,
+                ExportMode = options.PairedRotations ? "rounds-rotated-localhost" : "rounds-localhost",
+                SeatMetadata = seatMeta,
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Console.Error.WriteLine("ERROR: dataset output was not published: " + ex.Message);
+            return 2;
+        }
+
+        string tempRoundsRoot = Path.Combine(Path.GetTempPath(), "mahjong-ds-rounds-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture));
+        Directory.CreateDirectory(tempRoundsRoot);
+        using var cancellation = new CancellationTokenSource(options.EffectiveOverallTimeout);
+
+        try
+        {
+            using (exporter)
+            {
+                int rotationCount = options.PairedRotations ? 4 : 1;
+                for (int index = 1; index <= options.Rounds; index++)
+                {
+                    ulong roundBaseSeed = options.Seed + (ulong)index * 0x9E3779B97F4A7C15UL;
+                    string groupId = "base-0x" + roundBaseSeed.ToString("X16", CultureInfo.InvariantCulture);
+
+                    for (int rotation = 0; rotation < rotationCount; rotation++)
+                    {
+                        cancellation.Token.ThrowIfCancellationRequested();
+                        ulong effectiveSeed = options.PairedRotations
+                            ? PairedRunPlan.DeriveRotationSeed(roundBaseSeed, rotation)
+                            : roundBaseSeed;
+                        ulong shuffleSeed = PairedRunPlan.DeriveShuffleSeed(effectiveSeed);
+                        ulong strategyBase = PairedRunPlan.DeriveStrategyBaseSeed(effectiveSeed);
+                        bool[] authSeats = targetSeatOnly
+                            ? Enumerable.Range(0, 4).Select(s => s == rotation).ToArray()
+                            : (fixedAuthorized ?? new[] { true, true, true, true });
+
+                        var seatSeeds = new ulong[4];
+                        var seatProfiles = new CharacterAiProfile[4];
+                        var charIds = new string[4];
+                        for (int seat = 0; seat < 4; seat++)
+                        {
+                            int srcIdx = (seat - rotation + 4) % 4;
+                            seatSeeds[seat] = PairedRunPlan.DeriveSeatStrategySeed(effectiveSeed, seat);
+                            seatProfiles[seat] = BuildSeatProfile(
+                                baseProfiles[srcIdx],
+                                seatSeeds[seat],
+                                options.MaxSpendPerRound,
+                                options.ReservePoints,
+                                options.DisableAiCheats);
+                            charIds[seat] = options.CharacterIds[srcIdx];
+                        }
+
+                        string roomId = "ds-" + index.ToString("D4", CultureInfo.InvariantCulture) + "-r" + rotation.ToString(CultureInfo.InvariantCulture);
+                        string saveDir = Path.Combine(tempRoundsRoot, roomId);
+                        Directory.CreateDirectory(saveDir);
+
+                        var collector = new DatasetEpisodeCollector();
+                        var environment = new DeterministicEnvironment(shuffleSeed);
+                        var hostOptions = new LocalTableHostOptions
+                        {
+                            SaveDirectory = saveDir,
+                            RoomId = roomId,
+                            RulesetVersion = options.RulesetVersion,
+                            OwnerInstanceId = "cheat-ai-dataset-exporter",
+                            LeaseDuration = TimeSpan.FromMinutes(10),
+                            AutoFlushInterval = TimeSpan.FromMilliseconds(250),
+                            Environment = environment.Create(),
+                            SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>()),
+                            CharacterIds = charIds,
+                            Ai = new LocalAiOptions
+                            {
+                                Seed = strategyBase,
+                                SeatProfiles = seatProfiles,
+                            },
+                            AiDatasetObserver = collector,
+                            AiDatasetAuthorizedSeats = authSeats,
+                        };
+
+                        LocalRoundSummary? summary = null;
+                        await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(hostOptions, cancellation.Token).ConfigureAwait(false))
+                        {
+                            using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                            roundTimeout.CancelAfter(options.EffectiveRoundTimeout);
+                            summary = await WaitForTerminalAsync(saveDir, roundTimeout.Token).ConfigureAwait(false);
+                        }
+
+                        bool conserved = summary != null &&
+                                         summary.Finished &&
+                                         summary.WallConserved &&
+                                         summary.WallAssignedCount == 136 &&
+                                         summary.ConservationErrors.Count == 0 &&
+                                         summary.FinalScores.Count == 4 &&
+                                         summary.RemainingRiichiSticks >= 0 &&
+                                         summary.FinalScores.Sum(score => (decimal)score) + (decimal)summary.RemainingRiichiSticks * 1000m == 100_000m;
+                        if (!conserved)
+                        {
+                            Console.Error.WriteLine($"ERROR: round invariant failed on {roomId}; dataset was not published.");
+                            return 1;
+                        }
+
+                        string episodeId = !string.IsNullOrWhiteSpace(summary!.RoundId) ? summary.RoundId : roomId;
+                        exporter.AddEpisode(
+                            episodeId: episodeId,
+                            groupId: groupId,
+                            provenance: "real-localhost-rounds",
+                            pairId: "round-" + index.ToString("D4", CultureInfo.InvariantCulture),
+                            rotationIndex: rotation,
+                            leg: "rounds",
+                            baseSeedHex: "0x" + roundBaseSeed.ToString("X16", CultureInfo.InvariantCulture),
+                            seatSeedHexes: seatSeeds.Select(s => "0x" + s.ToString("X16", CultureInfo.InvariantCulture)).ToArray(),
+                            summary: summary,
+                            conserved: true,
+                            collector: collector,
+                            authorizedSeats: authSeats);
+                    }
+                }
+
+                DatasetPublishResult published = exporter.CommitAndPublish();
+                PrintDatasetPublishSummary(options.PairedRotations ? "rounds-rotated-localhost" : "rounds-localhost", published);
+                return 0;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine("ERROR: dataset rounds export timed out or was cancelled; output was not published.");
+            return 1;
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoundsRoot, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static bool TryParseAuthorizedSeats(
+        string arg,
+        bool allowTargetKeyword,
+        out bool[]? fixedSeats,
+        out bool targetOnly)
+    {
+        fixedSeats = null;
+        targetOnly = false;
+        if (string.Equals(arg, "all", StringComparison.OrdinalIgnoreCase))
+        {
+            fixedSeats = new[] { true, true, true, true };
+            return true;
+        }
+
+        if (string.Equals(arg, "target", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!allowTargetKeyword)
+            {
+                return false;
+            }
+            targetOnly = true;
+            return true;
+        }
+
+        string[] parts = arg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+        {
+            return false;
+        }
+
+        var mask = new bool[4];
+        for (int i = 0; i < parts.Length; i++)
+        {
+            if (!int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int seat) || seat < 0 || seat > 3)
+            {
+                return false;
+            }
+            mask[seat] = true;
+        }
+        fixedSeats = mask;
+        return true;
+    }
+
+    private static void PrintDatasetPublishSummary(string mode, DatasetPublishResult res)
+    {
+        Console.WriteLine(
+            "dataset_export_done mode=" + mode +
+            " episodes=" + res.TotalEpisodes +
+            " samples=" + res.TotalSamples +
+            " bcEligible=" + res.BcEligibleSamples +
+            " ppoValid=" + res.PpoValidSteps +
+            " rejected=" + res.RejectedSamples +
+            " fallback=" + res.FallbackSamples +
+            " softTimeout=" + res.SoftTimeoutSamples +
+            " authTimeout=" + res.AuthoritativeTimeoutSamples +
+            " replayedDedup=" + res.ReplayedDeduplicatedCount +
+            " shards=" + res.ShardCount);
+        Console.WriteLine("dataset_manifest=" + res.ManifestPath);
+        Console.WriteLine("sha256_manifest=" + res.Sha256ManifestPath);
     }
 
     private static async Task<int> RunPairedBatchAsync(RunnerOptions options)
@@ -663,18 +1161,27 @@ internal static class Program
         return (leg, telemetry);
     }
 
-    private static CharacterAiProfile BuildSeatProfile(string profileId, ulong seatSeed, int maxSpend, int reservePoints)
+    private static CharacterAiProfile BuildSeatProfile(
+        string profileId,
+        ulong seatSeed,
+        int maxSpend,
+        int reservePoints,
+        bool disableAiCheats = false)
     {
+        var cheatPolicy = disableAiCheats
+            ? new AiCheatPolicy(enabled: false, maxSpendPerRound: 0, reservePoints: reservePoints)
+            : new AiCheatPolicy(enabled: true, maxSpendPerRound: maxSpend, reservePoints: reservePoints);
+
         return profileId switch
         {
             LocalAiProfiles.ScoredCheatBasic => CharacterAiProfile.CreateScoredBasic(
                 profileId,
                 CharacterStyle.Neutral,
-                new AiCheatPolicy(enabled: true, maxSpendPerRound: maxSpend, reservePoints: reservePoints),
+                cheatPolicy,
                 seed: seatSeed),
             LocalAiProfiles.RandomCheatBasic => CharacterAiProfile.CreateRandomCheatBasic(
                 profileId,
-                new AiCheatPolicy(enabled: true, maxSpendPerRound: maxSpend, reservePoints: reservePoints),
+                cheatPolicy,
                 CharacterStyle.Neutral,
                 seed: seatSeed),
             LocalAiProfiles.Basic => CharacterAiProfile.CreateBasic(
@@ -1025,7 +1532,8 @@ internal static class Program
                                 options.SeatProfiles[seat],
                                 seatSeed,
                                 options.MaxSpendPerRound,
-                                options.ReservePoints);
+                                options.ReservePoints,
+                                options.DisableAiCheats);
                         }
 
                         aiOptions = new LocalAiOptions
@@ -1040,8 +1548,8 @@ internal static class Program
                         {
                             ProfileId = DefaultProfile,
                             Seed = roundSeed,
-                            AllowCheats = true,
-                            MaxSpendPerRound = options.MaxSpendPerRound,
+                            AllowCheats = !options.DisableAiCheats,
+                            MaxSpendPerRound = options.DisableAiCheats ? 0 : options.MaxSpendPerRound,
                             ReservePoints = options.ReservePoints,
                         };
                     }
@@ -1779,6 +2287,16 @@ internal static class Program
         public int ReservePoints { get; private set; }
         public string PreregistrationPath { get; private set; } = string.Empty;
         public string PreregistrationSha256 { get; private set; } = string.Empty;
+        public bool ExportDataset { get; private set; }
+        public bool DisableAiCheats { get; private set; }
+        public bool PairedRotations { get; private set; }
+        public string AuthorizedSeatsArg { get; private set; } = "all";
+        public int ShardMaxSamples { get; private set; } = 4096;
+        public double TrainRatio { get; private set; } = 0.8;
+        public double ValRatio { get; private set; } = 0.1;
+        public double TestRatio { get; private set; } = 0.1;
+        public string ExportContractSamplesPath { get; private set; } = string.Empty;
+        public bool ExportPpoFixture { get; private set; }
 
         public TimeSpan EffectiveRoundTimeout => RoundTimeoutMs > 0
             ? TimeSpan.FromMilliseconds(RoundTimeoutMs)
@@ -1809,6 +2327,29 @@ internal static class Program
             {
                 string name = args[i];
                 if (!seenOptions.Add(name)) return null;
+
+                switch (name)
+                {
+                    case "--export-dataset":
+                        options.ExportDataset = true;
+                        if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                        {
+                            string maybeDir = args[++i];
+                            if (string.IsNullOrWhiteSpace(maybeDir)) return null;
+                            options.OutputDirectory = Path.GetFullPath(maybeDir);
+                        }
+                        continue;
+                    case "--disable-ai-cheats":
+                        options.DisableAiCheats = true;
+                        continue;
+                    case "--paired-rotations":
+                        options.PairedRotations = true;
+                        continue;
+                    case "--export-ppo-fixture":
+                        options.ExportPpoFixture = true;
+                        continue;
+                }
+
                 if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 {
                     return null;
@@ -1873,7 +2414,7 @@ internal static class Program
                         options.HasCharacterIdsOption = true;
                         break;
                     case "--ruleset-version":
-                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ruleset) || ruleset < 1)
+                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ruleset) || ruleset != 1)
                             return null;
                         options.RulesetVersion = ruleset;
                         options.HasRulesetVersionOption = true;
@@ -1928,19 +2469,57 @@ internal static class Program
                         options.PreregistrationSha256 = value.Trim();
                         options.HasPreregOption = true;
                         break;
+                    case "--authorized-seats":
+                        if (string.IsNullOrWhiteSpace(value)) return null;
+                        options.AuthorizedSeatsArg = value.Trim();
+                        break;
+                    case "--shard-max-samples":
+                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxSamples) || maxSamples < 1)
+                            return null;
+                        options.ShardMaxSamples = maxSamples;
+                        break;
+                    case "--split-ratios":
+                        string[] ratioParts = value.Split(',', StringSplitOptions.None);
+                        if (ratioParts.Length != 3 ||
+                            !double.TryParse(ratioParts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double rTrain) ||
+                            !double.TryParse(ratioParts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double rVal) ||
+                            !double.TryParse(ratioParts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double rTest) ||
+                            !double.IsFinite(rTrain) || !double.IsFinite(rVal) || !double.IsFinite(rTest) ||
+                            rTrain < 0.0 || rVal < 0.0 || rTest < 0.0 ||
+                            Math.Abs((rTrain + rVal + rTest) - 1.0) > 1e-5)
+                        {
+                            return null;
+                        }
+                        options.TrainRatio = rTrain;
+                        options.ValRatio = rVal;
+                        options.TestRatio = rTest;
+                        break;
+                    case "--export-contract-samples":
+                        if (string.IsNullOrWhiteSpace(value)) return null;
+                        options.ExportContractSamplesPath = Path.GetFullPath(value);
+                        break;
                     default:
                         return null;
                 }
             }
 
             if (options.PlanPairs > 0 && options.RunPairs > 0) return null;
+            if ((options.ExportPpoFixture || !string.IsNullOrEmpty(options.ExportContractSamplesPath)) && !options.ExportDataset)
+            {
+                return null;
+            }
+            if (options.ExportPpoFixture && !string.IsNullOrEmpty(options.ExportContractSamplesPath))
+            {
+                return null;
+            }
 
             if (options.PlanPairs > 0 &&
                 (options.HasRoundsOption || options.HasSeatProfilesOption ||
                  options.HasOpponentProfileOption || options.HasCharacterIdsOption ||
                  options.HasRulesetVersionOption || options.HasMaxSpendOption ||
                  options.HasReservePointsOption || options.HasPreregOption ||
-                 options.HasRoundTimeoutOption || options.HasOverallTimeoutOption))
+                 options.HasRoundTimeoutOption || options.HasOverallTimeoutOption ||
+                 options.ExportDataset))
             {
                 return null;
             }
@@ -1961,7 +2540,14 @@ internal static class Program
                     return null;
             }
 
-            if (string.IsNullOrEmpty(options.OutputDirectory))
+            if (options.ExportDataset)
+            {
+                if (string.IsNullOrWhiteSpace(options.OutputDirectory))
+                {
+                    return null;
+                }
+            }
+            else if (string.IsNullOrEmpty(options.OutputDirectory))
             {
                 options.OutputDirectory = Path.Combine(
                     Directory.GetCurrentDirectory(),
