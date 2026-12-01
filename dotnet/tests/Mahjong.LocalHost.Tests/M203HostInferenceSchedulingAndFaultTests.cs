@@ -1568,6 +1568,8 @@ namespace Mahjong.LocalHost.Tests
 
                 // Cold reopen same save, register unresolved pendingCheatBinding on the new driver before Start()!
                 recHarness.Options.InitialRound = null;
+                var recDsObserver = new LocalAiDatasetObserverForM203();
+                recHarness.Options.AiDatasetObserver = recDsObserver;
                 await using (LocalTableRoom room2 = await LocalTableHost.OpenRoomAsync(recHarness.Options, ct))
                 {
                     LocalTableRuntime rt2 = room2.AuthorityForTest;
@@ -1585,6 +1587,9 @@ namespace Mahjong.LocalHost.Tests
                     Assert.Equal(110, rt2.ActorForTest.GetCheatLedgerForHost().Balances[1]);
                     Assert.Contains(recObserver.Snapshot(), r =>
                         r.Seat == 1 && r.OptionId == "reconciled" && r.Replayed);
+                    Assert.Contains(recDsObserver.Reconciles, rec =>
+                        rec.Seat == 1 && rec.Accepted && rec.RequestId == pendingCheatBinding.RequestId!.Value.Value &&
+                        (rec.ReceiptStatus == "Applied" || rec.ReceiptStatus == "Replayed"));
                 }
             }
 
@@ -4529,18 +4534,30 @@ namespace Mahjong.LocalHost.Tests
                             if (b.CheatContext[0] == 0.0f)
                             {
                                 Interlocked.Increment(ref windowModelCalls);
+                                int slot = -1;
                                 for (int i = 0; i < AiFeatureEncoder.OrdinaryMaxActions; i++)
                                 {
-                                    if (b.LegalActionMask[i] == 1.0f) { b.OrdinaryLogits[i] = 10.0f; break; }
+                                    if (b.LegalActionMask[i] == 1.0f) { slot = i; break; }
+                                }
+                                if (slot >= 0)
+                                {
+                                    b.Value[0] = 0.35f;
+                                    return Task.FromResult(ModelInferenceOutcome.FromSampledSlot(slot, -0.45f, 0.35f));
                                 }
                             }
                         }
                         else if (b.CheatContext[0] == 1.0f && b.CheatContext[1] == 1.0f)
                         {
                             Interlocked.Increment(ref windowModelCalls);
+                            int slot = -1;
                             for (int s = AiFeatureEncoder.CheatTotalSlots - 1; s >= 1; s--)
                             {
-                                if (b.CheatOptionMask[s] == 1.0f) { b.CheatLogits[s] = 10.0f; break; }
+                                if (b.CheatOptionMask[s] == 1.0f) { slot = s; break; }
+                            }
+                            if (slot >= 1)
+                            {
+                                b.Value[0] = 0.35f;
+                                return Task.FromResult(ModelInferenceOutcome.FromSampledSlot(slot, -0.45f, 0.35f));
                             }
                         }
 
@@ -4548,6 +4565,7 @@ namespace Mahjong.LocalHost.Tests
                     });
 
                     var observer = new RecordingObserver();
+                    var dsObserver = new LocalAiDatasetObserverForM203();
                     await using var h = new P41Harness();
                     h.Options.Environment = new LocalHostEnvironment { Clock = clock };
                     h.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
@@ -4556,6 +4574,7 @@ namespace Mahjong.LocalHost.Tests
                         : BuildSeat1TurnRound("r-d401-offer-" + expireAfterMailboxFull);
                     h.Options.AutoPlay = false;
                     h.Options.AiDecisionObserver = observer;
+                    h.Options.AiDatasetObserver = dsObserver;
                     h.Options.Ai = new LocalAiOptions
                     {
                         ModelSession = session,
@@ -4737,6 +4756,26 @@ namespace Mahjong.LocalHost.Tests
                             {
                                 Assert.Equal(balanceAfterActivate, actor.GetCheatLedgerForHost().Balances[1]);
                             }
+
+                            var reqTraces = dsObserver.SnapshotWindows(frozenIdentity.RequestId!.Value.Value);
+                            Assert.Equal(2, reqTraces.Count);
+                            Assert.Equal("pending", reqTraces[0].DecisionStatus);
+                            Assert.False(reqTraces[0].IsRejected);
+                            Assert.False(reqTraces[0].AuthoritativeAccepted);
+                            Assert.True(reqTraces[0].HasBehaviorLogProb);
+                            Assert.Equal(-0.45f, reqTraces[0].BehaviorLogProb);
+                            Assert.True(reqTraces[0].HasValueEstimate);
+                            Assert.Equal(0.35f, reqTraces[0].ValueEstimate);
+
+                            Assert.Equal("accepted", reqTraces[1].DecisionStatus);
+                            Assert.False(reqTraces[1].IsRejected);
+                            Assert.True(reqTraces[1].AuthoritativeAccepted);
+                            Assert.True(reqTraces[1].HasBehaviorLogProb);
+                            Assert.Equal(-0.45f, reqTraces[1].BehaviorLogProb);
+                            Assert.True(reqTraces[1].HasValueEstimate);
+                            Assert.Equal(0.35f, reqTraces[1].ValueEstimate);
+                            Assert.Equal(reqTraces[0].SelectedIndex, reqTraces[1].SelectedIndex);
+                            Assert.Equal(1, dsObserver.DeduplicatedCountForRequest(frozenIdentity.RequestId!.Value.Value));
                         }
                         else
                         {
@@ -4767,6 +4806,16 @@ namespace Mahjong.LocalHost.Tests
                             {
                                 Assert.Equal(balanceAfterActivate, actor.GetCheatLedgerForHost().Balances[1]);
                             }
+
+                            var expTraces = dsObserver.SnapshotWindows(frozenIdentity.RequestId!.Value.Value);
+                            Assert.Single(expTraces);
+                            Assert.Equal("pending", expTraces[0].DecisionStatus);
+                            Assert.False(expTraces[0].IsRejected);
+                            Assert.False(expTraces[0].AuthoritativeAccepted);
+                            Assert.True(expTraces[0].HasBehaviorLogProb);
+                            Assert.Equal(-0.45f, expTraces[0].BehaviorLogProb);
+                            Assert.True(expTraces[0].HasValueEstimate);
+                            Assert.Equal(0.35f, expTraces[0].ValueEstimate);
                         }
                     }
                     finally
@@ -4866,6 +4915,50 @@ namespace Mahjong.LocalHost.Tests
             Assert.Single(negRt.StoreForTest.LoadAiPendingBindings());
             Assert.Contains(negObserver.Snapshot(), r => r.OptionId == "reconcile-conflict" && r.Status == "rejected");
             Assert.Equal(0, Volatile.Read(ref negModelCalls));
+        }
+
+        private sealed class LocalAiDatasetObserverForM203 : ILocalAiDatasetObserver
+        {
+            private readonly object _gate = new object();
+            private readonly List<LocalAiDatasetWindowTrace> _windows = new List<LocalAiDatasetWindowTrace>();
+            private readonly HashSet<string> _dedupRequests = new HashSet<string>(StringComparer.Ordinal);
+            public List<LocalAiDatasetReconcileTrace> Reconciles { get; } = new List<LocalAiDatasetReconcileTrace>();
+
+            public void OnWindowEvaluated(LocalAiDatasetWindowTrace trace)
+            {
+                lock (_gate)
+                {
+                    _windows.Add(trace);
+                    if (!string.IsNullOrEmpty(trace.RequestId))
+                    {
+                        _dedupRequests.Add(trace.RequestId);
+                    }
+                }
+            }
+
+            public void OnRequestReconciled(LocalAiDatasetReconcileTrace trace)
+            {
+                lock (_gate)
+                {
+                    Reconciles.Add(trace);
+                }
+            }
+
+            public List<LocalAiDatasetWindowTrace> SnapshotWindows(string requestId)
+            {
+                lock (_gate)
+                {
+                    return _windows.Where(w => string.Equals(w.RequestId, requestId, StringComparison.Ordinal)).ToList();
+                }
+            }
+
+            public int DeduplicatedCountForRequest(string requestId)
+            {
+                lock (_gate)
+                {
+                    return _dedupRequests.Contains(requestId) ? 1 : 0;
+                }
+            }
         }
 
         private sealed class NoopCommitPortForTest : ITableCommitPort

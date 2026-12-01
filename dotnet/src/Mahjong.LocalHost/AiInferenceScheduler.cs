@@ -280,13 +280,21 @@ namespace Mahjong.LocalHost
             LegalActionOption? option,
             string reasonCode,
             string detail,
-            bool isFallback)
+            bool isFallback,
+            int? selectedSlot = null,
+            float? behaviorLogProb = null,
+            float? valueEstimate = null,
+            AiEncodedInputsSnapshot? capturedInputs = null)
         {
             Kind = kind;
             Option = option;
             ReasonCode = reasonCode ?? string.Empty;
             Detail = detail ?? string.Empty;
             IsFallback = isFallback;
+            SelectedSlot = selectedSlot;
+            BehaviorLogProb = behaviorLogProb;
+            ValueEstimate = valueEstimate;
+            CapturedInputs = capturedInputs;
         }
 
         public AiScheduledDecisionKind Kind { get; }
@@ -299,17 +307,66 @@ namespace Mahjong.LocalHost
 
         public bool IsFallback { get; }
 
-        public static AiScheduledOrdinaryOutcome ModelSelected(LegalActionOption option) =>
-            new AiScheduledOrdinaryOutcome(AiScheduledDecisionKind.ModelSelected, option, string.Empty, string.Empty, false);
+        public int? SelectedSlot { get; }
 
-        public static AiScheduledOrdinaryOutcome Fallback(LegalActionOption option, string reasonCode, string detail) =>
-            new AiScheduledOrdinaryOutcome(AiScheduledDecisionKind.Fallback, option, reasonCode, detail, true);
+        public float? BehaviorLogProb { get; }
 
-        public static AiScheduledOrdinaryOutcome DeadlineReached(string detail) =>
-            new AiScheduledOrdinaryOutcome(AiScheduledDecisionKind.AuthoritativeDeadlineReached, null, "DEADLINE_EXPIRED", detail, false);
+        public float? ValueEstimate { get; }
 
-        public static AiScheduledOrdinaryOutcome Invalidated(string reasonCode, string detail) =>
-            new AiScheduledOrdinaryOutcome(AiScheduledDecisionKind.Invalidated, null, reasonCode, detail, false);
+        internal AiEncodedInputsSnapshot? CapturedInputs { get; }
+
+        public static AiScheduledOrdinaryOutcome ModelSelected(
+            LegalActionOption option,
+            int? selectedSlot = null,
+            float? behaviorLogProb = null,
+            float? valueEstimate = null,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledOrdinaryOutcome(
+                AiScheduledDecisionKind.ModelSelected,
+                option,
+                string.Empty,
+                string.Empty,
+                false,
+                selectedSlot,
+                behaviorLogProb,
+                valueEstimate,
+                capturedInputs);
+
+        public static AiScheduledOrdinaryOutcome Fallback(
+            LegalActionOption option,
+            string reasonCode,
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledOrdinaryOutcome(
+                AiScheduledDecisionKind.Fallback,
+                option,
+                reasonCode,
+                detail,
+                true,
+                capturedInputs: capturedInputs);
+
+        public static AiScheduledOrdinaryOutcome DeadlineReached(
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledOrdinaryOutcome(
+                AiScheduledDecisionKind.AuthoritativeDeadlineReached,
+                null,
+                "DEADLINE_EXPIRED",
+                detail,
+                false,
+                capturedInputs: capturedInputs);
+
+        public static AiScheduledOrdinaryOutcome Invalidated(
+            string reasonCode,
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledOrdinaryOutcome(
+                AiScheduledDecisionKind.Invalidated,
+                null,
+                reasonCode,
+                detail,
+                false,
+                capturedInputs: capturedInputs);
     }
 
     public sealed class AiScheduledCheatOutcome
@@ -320,7 +377,11 @@ namespace Mahjong.LocalHost
             string reasonCode,
             string detail,
             bool isFallback,
-            bool isSafeDefault)
+            bool isSafeDefault,
+            int? selectedSlot = null,
+            float? behaviorLogProb = null,
+            float? valueEstimate = null,
+            AiEncodedInputsSnapshot? capturedInputs = null)
         {
             Kind = kind;
             Option = option;
@@ -328,6 +389,10 @@ namespace Mahjong.LocalHost
             Detail = detail ?? string.Empty;
             IsFallback = isFallback;
             IsSafeDefault = isSafeDefault;
+            SelectedSlot = selectedSlot;
+            BehaviorLogProb = behaviorLogProb;
+            ValueEstimate = valueEstimate;
+            CapturedInputs = capturedInputs;
         }
 
         public AiScheduledDecisionKind Kind { get; }
@@ -343,20 +408,83 @@ namespace Mahjong.LocalHost
 
         public bool IsSafeDefault { get; }
 
-        public static AiScheduledCheatOutcome ModelSelected(AiCheatOption? option) =>
-            new AiScheduledCheatOutcome(AiScheduledDecisionKind.ModelSelected, option, string.Empty, string.Empty, false, false);
+        public int? SelectedSlot { get; }
 
-        public static AiScheduledCheatOutcome FallbackSkip(string reasonCode, string detail) =>
-            new AiScheduledCheatOutcome(AiScheduledDecisionKind.Fallback, null, reasonCode, detail, true, false);
+        public float? BehaviorLogProb { get; }
 
-        public static AiScheduledCheatOutcome FallbackSafeDefault(AiCheatOption safeOption, string reasonCode, string detail) =>
-            new AiScheduledCheatOutcome(AiScheduledDecisionKind.Fallback, safeOption, reasonCode, detail, true, true);
+        public float? ValueEstimate { get; }
 
-        public static AiScheduledCheatOutcome DeadlineReached(string detail) =>
-            new AiScheduledCheatOutcome(AiScheduledDecisionKind.AuthoritativeDeadlineReached, null, "DEADLINE_EXPIRED", detail, false, false);
+        internal AiEncodedInputsSnapshot? CapturedInputs { get; }
 
-        public static AiScheduledCheatOutcome Invalidated(string reasonCode, string detail) =>
-            new AiScheduledCheatOutcome(AiScheduledDecisionKind.Invalidated, null, reasonCode, detail, false, false);
+        public static AiScheduledCheatOutcome ModelSelected(
+            AiCheatOption? option,
+            int? selectedSlot = null,
+            float? behaviorLogProb = null,
+            float? valueEstimate = null,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledCheatOutcome(
+                AiScheduledDecisionKind.ModelSelected,
+                option,
+                string.Empty,
+                string.Empty,
+                false,
+                false,
+                selectedSlot,
+                behaviorLogProb,
+                valueEstimate,
+                capturedInputs);
+
+        public static AiScheduledCheatOutcome FallbackSkip(
+            string reasonCode,
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledCheatOutcome(
+                AiScheduledDecisionKind.Fallback,
+                null,
+                reasonCode,
+                detail,
+                true,
+                false,
+                capturedInputs: capturedInputs);
+
+        public static AiScheduledCheatOutcome FallbackSafeDefault(
+            AiCheatOption safeOption,
+            string reasonCode,
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledCheatOutcome(
+                AiScheduledDecisionKind.Fallback,
+                safeOption,
+                reasonCode,
+                detail,
+                true,
+                true,
+                capturedInputs: capturedInputs);
+
+        public static AiScheduledCheatOutcome DeadlineReached(
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledCheatOutcome(
+                AiScheduledDecisionKind.AuthoritativeDeadlineReached,
+                null,
+                "DEADLINE_EXPIRED",
+                detail,
+                false,
+                false,
+                capturedInputs: capturedInputs);
+
+        public static AiScheduledCheatOutcome Invalidated(
+            string reasonCode,
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null) =>
+            new AiScheduledCheatOutcome(
+                AiScheduledDecisionKind.Invalidated,
+                null,
+                reasonCode,
+                detail,
+                false,
+                false,
+                capturedInputs: capturedInputs);
     }
 
     /// <summary>
@@ -909,7 +1037,8 @@ namespace Mahjong.LocalHost
             AiWindowBinding binding,
             CharacterAiProfile profile,
             Func<AiObservation, LegalActionOption> fallbackSelector,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool captureEncodedInputs = false)
         {
             if (captured == null) throw new ArgumentNullException(nameof(captured));
             if (binding == null) throw new ArgumentNullException(nameof(binding));
@@ -1024,6 +1153,10 @@ namespace Mahjong.LocalHost
                         "Encoder requested staged ordinary fallback: " + encodeResult.ReasonCode);
                 }
 
+                AiEncodedInputsSnapshot? capturedInputs = captureEncodedInputs
+                    ? AiEncodedInputsSnapshot.CloneFrom(slot.Buffers)
+                    : null;
+
                 // Run bounded inference outside actor.
                 InferenceRunResult run = await ExecuteBoundedInferenceAsync(
                     slot,
@@ -1042,7 +1175,7 @@ namespace Mahjong.LocalHost
 
                 if (run.Status == RunOutcomeStatus.Invalidated)
                 {
-                    return AiScheduledOrdinaryOutcome.Invalidated(run.ReasonCode, run.Detail);
+                    return AiScheduledOrdinaryOutcome.Invalidated(run.ReasonCode, run.Detail, capturedInputs);
                 }
 
                 if (run.Status == RunOutcomeStatus.AuthoritativeDeadline)
@@ -1054,7 +1187,7 @@ namespace Mahjong.LocalHost
                     }
 
                     ResetSoftTimeoutStreak(binding.Seat, binding.RoundId);
-                    return AiScheduledOrdinaryOutcome.DeadlineReached(run.Detail);
+                    return AiScheduledOrdinaryOutcome.DeadlineReached(run.Detail, capturedInputs);
                 }
 
                 if (run.Status == RunOutcomeStatus.SoftTimeout)
@@ -1073,11 +1206,11 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached at soft timeout.");
+                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached at soft timeout.", capturedInputs);
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
-                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", run.Detail);
+                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", run.Detail, capturedInputs);
                 }
 
                 if (run.Status == RunOutcomeStatus.Error || run.Status == RunOutcomeStatus.Cancelled)
@@ -1092,11 +1225,11 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached after backend failure.");
+                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached after backend failure.", capturedInputs);
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
-                    return AiScheduledOrdinaryOutcome.Fallback(fb, run.ReasonCode, run.Detail);
+                    return AiScheduledOrdinaryOutcome.Fallback(fb, run.ReasonCode, run.Detail, capturedInputs);
                 }
 
                 // Decode logits BEFORE releasing slot!
@@ -1119,6 +1252,19 @@ namespace Mahjong.LocalHost
                     decodeError = "ORDINARY_CANDIDATE_RESOLVE_FAILED";
                 }
 
+                float? behaviorLogProb = null;
+                float? valueEstimate = null;
+                if (decoded &&
+                    !TryValidatePpoTelemetry(
+                        run.Outcome,
+                        out behaviorLogProb,
+                        out valueEstimate,
+                        out string ppoError))
+                {
+                    decoded = false;
+                    decodeError = ppoError;
+                }
+
                 ReleaseSlotImmediate(slot, leaseId);
                 slot = null;
 
@@ -1139,14 +1285,15 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached on invalid model output.");
+                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached on invalid model output.", capturedInputs);
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
                     return AiScheduledOrdinaryOutcome.Fallback(
                         fb,
                         decodeError,
-                        "Model ordinary output failed contract validation: " + decodeError);
+                        "Model ordinary output failed contract validation: " + decodeError,
+                        capturedInputs);
                 }
 
                 if (IsPastAuthoritativeDeadline(binding))
@@ -1157,7 +1304,7 @@ namespace Mahjong.LocalHost
                         _lateResultDiscardedCount++;
                     }
 
-                    return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached before model submission.");
+                    return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached before model submission.", capturedInputs);
                 }
 
                 if (_clock.MonotonicMillis >= postSlot.SoftDeadlineMillis)
@@ -1170,7 +1317,7 @@ namespace Mahjong.LocalHost
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
-                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", "Soft budget elapsed before model result could be delivered.");
+                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", "Soft budget elapsed before model result could be delivered.", capturedInputs);
                 }
 
                 lock (_gate)
@@ -1178,7 +1325,12 @@ namespace Mahjong.LocalHost
                     _modelSucceededCount++;
                 }
 
-                return AiScheduledOrdinaryOutcome.ModelSelected(resolved);
+                return AiScheduledOrdinaryOutcome.ModelSelected(
+                    resolved,
+                    selectedIndex,
+                    behaviorLogProb,
+                    valueEstimate,
+                    capturedInputs);
             }
             finally
             {
@@ -1197,7 +1349,8 @@ namespace Mahjong.LocalHost
             AiWindowBinding binding,
             CharacterAiProfile profile,
             AiCheatPolicy effectivePolicy,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool captureEncodedInputs = false)
         {
             if (captured == null) throw new ArgumentNullException(nameof(captured));
             return EvaluateCheatAsync(
@@ -1208,7 +1361,8 @@ namespace Mahjong.LocalHost
                 binding,
                 profile,
                 effectivePolicy,
-                cancellationToken);
+                cancellationToken,
+                captureEncodedInputs);
         }
 
         public async Task<AiScheduledCheatOutcome> EvaluateCheatAsync(
@@ -1219,7 +1373,8 @@ namespace Mahjong.LocalHost
             AiWindowBinding binding,
             CharacterAiProfile profile,
             AiCheatPolicy effectivePolicy,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool captureEncodedInputs = false)
         {
             if (view == null) throw new ArgumentNullException(nameof(view));
             if (binding == null) throw new ArgumentNullException(nameof(binding));
@@ -1331,6 +1486,10 @@ namespace Mahjong.LocalHost
                         "Encoder requested staged cheat fallback: " + encodeResult.ReasonCode);
                 }
 
+                AiEncodedInputsSnapshot? capturedInputs = captureEncodedInputs
+                    ? AiEncodedInputsSnapshot.CloneFrom(slot.Buffers)
+                    : null;
+
                 InferenceRunResult run = await ExecuteBoundedInferenceAsync(
                     slot,
                     leaseId,
@@ -1346,7 +1505,7 @@ namespace Mahjong.LocalHost
 
                 if (run.Status == RunOutcomeStatus.Invalidated)
                 {
-                    return AiScheduledCheatOutcome.Invalidated(run.ReasonCode, run.Detail);
+                    return AiScheduledCheatOutcome.Invalidated(run.ReasonCode, run.Detail, capturedInputs);
                 }
 
                 if (run.Status == RunOutcomeStatus.AuthoritativeDeadline)
@@ -1358,7 +1517,7 @@ namespace Mahjong.LocalHost
                     }
 
                     ResetSoftTimeoutStreak(binding.Seat, binding.RoundId);
-                    return AiScheduledCheatOutcome.DeadlineReached(run.Detail);
+                    return AiScheduledCheatOutcome.DeadlineReached(run.Detail, capturedInputs);
                 }
 
                 if (run.Status == RunOutcomeStatus.SoftTimeout)
@@ -1377,10 +1536,10 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached at cheat soft timeout.");
+                        return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached at cheat soft timeout.", capturedInputs);
                     }
 
-                    return BuildCheatFallback(view, safeDefaultOption, "SOFT_TIMEOUT", run.Detail);
+                    return BuildCheatFallback(view, safeDefaultOption, "SOFT_TIMEOUT", run.Detail, capturedInputs);
                 }
 
                 if (run.Status == RunOutcomeStatus.Error || run.Status == RunOutcomeStatus.Cancelled)
@@ -1395,10 +1554,10 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached after cheat backend failure.");
+                        return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached after cheat backend failure.", capturedInputs);
                     }
 
-                    return BuildCheatFallback(view, safeDefaultOption, run.ReasonCode, run.Detail);
+                    return BuildCheatFallback(view, safeDefaultOption, run.ReasonCode, run.Detail, capturedInputs);
                 }
 
                 bool decoded = AiLogitDecoder.TrySelectCheatSlot(
@@ -1420,6 +1579,19 @@ namespace Mahjong.LocalHost
                     decodeError = "CHEAT_CANDIDATE_RESOLVE_FAILED";
                 }
 
+                float? behaviorLogProb = null;
+                float? valueEstimate = null;
+                if (decoded &&
+                    !TryValidatePpoTelemetry(
+                        run.Outcome,
+                        out behaviorLogProb,
+                        out valueEstimate,
+                        out string ppoError))
+                {
+                    decoded = false;
+                    decodeError = ppoError;
+                }
+
                 ReleaseSlotImmediate(slot, leaseId);
                 slot = null;
                 ResetSoftTimeoutStreak(binding.Seat, binding.RoundId);
@@ -1438,14 +1610,15 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached on invalid cheat model output.");
+                        return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached on invalid cheat model output.", capturedInputs);
                     }
 
                     return BuildCheatFallback(
                         view,
                         safeDefaultOption,
                         decodeError,
-                        "Model cheat output failed contract validation: " + decodeError);
+                        "Model cheat output failed contract validation: " + decodeError,
+                        capturedInputs);
                 }
 
                 if (IsPastAuthoritativeDeadline(binding))
@@ -1456,7 +1629,7 @@ namespace Mahjong.LocalHost
                         _lateResultDiscardedCount++;
                     }
 
-                    return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached before cheat submission.");
+                    return AiScheduledCheatOutcome.DeadlineReached("Authoritative deadline reached before cheat submission.", capturedInputs);
                 }
 
                 if (_clock.MonotonicMillis >= postSlot.SoftDeadlineMillis)
@@ -1472,7 +1645,8 @@ namespace Mahjong.LocalHost
                         view,
                         safeDefaultOption,
                         "SOFT_TIMEOUT",
-                        "Soft budget elapsed before cheat model result could be delivered.");
+                        "Soft budget elapsed before cheat model result could be delivered.",
+                        capturedInputs);
                 }
 
                 lock (_gate)
@@ -1480,7 +1654,12 @@ namespace Mahjong.LocalHost
                     _modelSucceededCount++;
                 }
 
-                return AiScheduledCheatOutcome.ModelSelected(chosenOption);
+                return AiScheduledCheatOutcome.ModelSelected(
+                    chosenOption,
+                    selectedSlot,
+                    behaviorLogProb,
+                    valueEstimate,
+                    capturedInputs);
             }
             finally
             {
@@ -3119,18 +3298,56 @@ namespace Mahjong.LocalHost
             return null;
         }
 
+        private static bool TryValidatePpoTelemetry(
+            ModelInferenceOutcome outcome,
+            out float? behaviorLogProb,
+            out float? valueEstimate,
+            out string error)
+        {
+            behaviorLogProb = null;
+            valueEstimate = null;
+            error = string.Empty;
+
+            if (outcome.BehaviorLogProb.HasValue)
+            {
+                float lp = outcome.BehaviorLogProb.Value;
+                if (float.IsNaN(lp) || float.IsInfinity(lp) || lp > 1e-5f)
+                {
+                    error = "INVALID_PPO_SAMPLING_OUTPUT";
+                    return false;
+                }
+
+                behaviorLogProb = lp > 0.0f ? 0.0f : lp;
+            }
+
+            if (outcome.ValueEstimate.HasValue)
+            {
+                float val = outcome.ValueEstimate.Value;
+                if (float.IsNaN(val) || float.IsInfinity(val))
+                {
+                    error = "INVALID_PPO_SAMPLING_OUTPUT";
+                    return false;
+                }
+
+                valueEstimate = val;
+            }
+
+            return true;
+        }
+
         private static AiScheduledCheatOutcome BuildCheatFallback(
             AiCheatOpportunity view,
             AiCheatOption? safeDefaultOption,
             string reasonCode,
-            string detail)
+            string detail,
+            AiEncodedInputsSnapshot? capturedInputs = null)
         {
             if (view.IsOfferChoice && safeDefaultOption != null)
             {
-                return AiScheduledCheatOutcome.FallbackSafeDefault(safeDefaultOption, reasonCode, detail);
+                return AiScheduledCheatOutcome.FallbackSafeDefault(safeDefaultOption, reasonCode, detail, capturedInputs);
             }
 
-            return AiScheduledCheatOutcome.FallbackSkip(reasonCode, detail);
+            return AiScheduledCheatOutcome.FallbackSkip(reasonCode, detail, capturedInputs);
         }
 
         private static string ResolveInvalidatedReason(InFlightWindow window) =>
