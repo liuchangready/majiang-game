@@ -1,0 +1,237 @@
+{
+  "schema_version": "ai-model-manifest-v1",
+  "model_id": "mahjong-preflight-small-fp32-v1",
+  "purpose": "preflight_random_weights_only",
+  "disclaimer": "Fixed random weights for M2-05 ONNX Runtime / Unity Sentis end-to-end preflight only; does not represent trained gameplay strength or G2 acceptance.",
+  "contract": {
+    "schema_version": "ai-tensor-contract-v1",
+    "layout_version": 1,
+    "feature_version": 1,
+    "capability_contract_version": 1,
+    "contract_manifest_sha256": "3b36bb2a5e12beb61893dab118855f0e7315f1d186739ef486516f4a7fdce0a1",
+    "samples_sha256": "dbbc53e78cadacf97f232b2fb69eb5bc390ac3a3f250de9fff4a72a43d4f4133"
+  },
+  "reproducibility": {
+    "seed": 20261201,
+    "deterministic_double_export_verified": true,
+    "exporter_script": "tools/ai-training/export_preflight_onnx.py",
+    "dtype": "float32",
+    "opset_version": 17,
+    "suit_isolation_non_man_stem_max_diff": 0.0
+  },
+  "toolchain_versions": {
+    "python": "3.11.18",
+    "torch": "2.15.0+cpu",
+    "onnx": "1.23.2",
+    "onnxruntime": "1.32.0",
+    "numpy": "2.4.6",
+    "onnxruntime_cpu_config": {
+      "intra_op_num_threads": 1,
+      "inter_op_num_threads": 1,
+      "provider": "CPUExecutionProvider"
+    }
+  },
+  "architecture": {
+    "parameter_count": 330819,
+    "suit_partition_type_index": {
+      "man": [
+        0,
+        9
+      ],
+      "sou": [
+        9,
+        18
+      ],
+      "pin": [
+        18,
+        27
+      ],
+      "honor": [
+        27,
+        34
+      ]
+    },
+    "stem_channels": 64,
+    "res_blocks": 2,
+    "attn_blocks": 2,
+    "attn_heads": 2,
+    "state_dim": 128,
+    "masked_logit_value": -1000.0
+  },
+  "onnx_artifact": {
+    "file": "mahjong_preflight_v1.onnx",
+    "size_bytes": 1366984,
+    "sha256": "8001bfc2e178d292d2bbe6a91793273a281d2fdf7aa8afa872af645084f24157",
+    "ir_version": 8,
+    "producer_name": "pytorch",
+    "producer_version": "2.15.0",
+    "operators": {
+      "Add": 33,
+      "Concat": 6,
+      "Constant": 126,
+      "Conv": 20,
+      "Gemm": 8,
+      "Identity": 6,
+      "LayerNormalization": 4,
+      "MatMul": 21,
+      "Mul": 13,
+      "ReduceMean": 1,
+      "Relu": 12,
+      "Reshape": 8,
+      "Slice": 24,
+      "Softmax": 2,
+      "Squeeze": 3,
+      "Sub": 2,
+      "Transpose": 10,
+      "Unsqueeze": 6
+    },
+    "operator_list": [
+      "Add",
+      "Concat",
+      "Constant",
+      "Conv",
+      "Gemm",
+      "Identity",
+      "LayerNormalization",
+      "MatMul",
+      "Mul",
+      "ReduceMean",
+      "Relu",
+      "Reshape",
+      "Slice",
+      "Softmax",
+      "Squeeze",
+      "Sub",
+      "Transpose",
+      "Unsqueeze"
+    ]
+  },
+  "inputs": [
+    {
+      "name": "board_features",
+      "batched_shape": [
+        "B",
+        76,
+        34
+      ],
+      "single_shape": [
+        76,
+        34
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "legal_action_features",
+      "batched_shape": [
+        "B",
+        48,
+        24
+      ],
+      "single_shape": [
+        48,
+        24
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "legal_action_mask",
+      "batched_shape": [
+        "B",
+        48
+      ],
+      "single_shape": [
+        48
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "cheat_context",
+      "batched_shape": [
+        "B",
+        20
+      ],
+      "single_shape": [
+        20
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "character_style",
+      "batched_shape": [
+        "B",
+        5
+      ],
+      "single_shape": [
+        5
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "cheat_option_features",
+      "batched_shape": [
+        "B",
+        65,
+        28
+      ],
+      "single_shape": [
+        65,
+        28
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "cheat_option_mask",
+      "batched_shape": [
+        "B",
+        65
+      ],
+      "single_shape": [
+        65
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "ordinary_logits",
+      "batched_shape": [
+        "B",
+        48
+      ],
+      "single_shape": [
+        48
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "cheat_logits",
+      "batched_shape": [
+        "B",
+        65
+      ],
+      "single_shape": [
+        65
+      ],
+      "dtype": "float32"
+    },
+    {
+      "name": "value",
+      "batched_shape": [
+        "B",
+        1
+      ],
+      "single_shape": [
+        1
+      ],
+      "dtype": "float32"
+    }
+  ],
+  "reference_outputs": {
+    "file": "reference_outputs.v1.json",
+    "size_bytes": 66561,
+    "sha256": "6ab14fa85ad4168b3381ae55e80fc5898b4cc96d5e4d69ad04aacfd1bc67c998",
+    "abs_tol": 0.0001,
+    "rel_tol": 0.0001,
+    "global_max_abs_diff_pytorch_vs_ort": 8.195638656616211e-08
+  }
+}

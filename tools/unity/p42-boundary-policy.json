@@ -5,6 +5,7 @@
     "Mahjong.Unity.Table",
     "Mahjong.Unity.Spectator",
     "Mahjong.Unity.Platform",
+    "Mahjong.Unity.AiPreflight",
     "Mahjong.Unity.EditMode.Tests",
     "Mahjong.Unity.PlayMode.Tests"
   ],
@@ -12,6 +13,7 @@
     "Unity.TextMeshPro",
     "UnityEngine.UI",
     "Unity.InputSystem",
+    "Unity.InferenceEngine",
     "UnityEngine.TestRunner",
     "UnityEditor.TestRunner"
   ],
@@ -156,6 +158,27 @@
         "Mahjong.Unity.Spectator"
       ]
     },
+    "Mahjong.Unity.AiPreflight": {
+      "path": "Assets/Scripts/AiPreflight/Mahjong.Unity.AiPreflight.asmdef",
+      "references": [
+        "Unity.InferenceEngine",
+        "UnityEngine.UnityWebRequestModule"
+      ],
+      "precompiledReferences": [
+        "Mahjong.Ai.dll",
+        "Mahjong.Contracts.dll",
+        "Mahjong.Domain.dll",
+        "Mahjong.LocalHost.dll",
+        "Mahjong.TableRuntime.dll"
+      ],
+      "forbiddenNamespaces": [
+        "Mahjong.Unity.App",
+        "Mahjong.Unity.UI",
+        "Mahjong.Unity.Table",
+        "Mahjong.Unity.Spectator",
+        "Mahjong.Unity.Platform"
+      ]
+    },
     "Mahjong.Unity.EditMode.Tests": {
       "path": "Assets/Tests/EditMode/Mahjong.Unity.EditMode.Tests.asmdef",
       "references": [
@@ -168,13 +191,15 @@
         "Mahjong.Unity.UI",
         "Mahjong.Unity.Platform",
         "Mahjong.Unity.Spectator",
-        "Mahjong.Unity.Table"
+        "Mahjong.Unity.Table",
+        "Mahjong.Unity.AiPreflight"
       ],
       "precompiledReferences": [
         "nunit.framework.dll",
         "Mahjong.Client.dll",
         "Mahjong.Contracts.dll",
         "Mahjong.Contracts.Wire.dll",
+        "Mahjong.LocalHost.dll",
         "Google.Protobuf.dll"
       ],
       "forbiddenNamespaces": [
@@ -195,13 +220,15 @@
         "Mahjong.Unity.UI",
         "Mahjong.Unity.Platform",
         "Mahjong.Unity.Spectator",
-        "Mahjong.Unity.Table"
+        "Mahjong.Unity.Table",
+        "Mahjong.Unity.AiPreflight"
       ],
       "precompiledReferences": [
         "nunit.framework.dll",
         "Mahjong.Client.dll",
         "Mahjong.Contracts.dll",
         "Mahjong.Contracts.Wire.dll",
+        "Mahjong.LocalHost.dll",
         "Google.Protobuf.dll"
       ],
       "forbiddenNamespaces": [

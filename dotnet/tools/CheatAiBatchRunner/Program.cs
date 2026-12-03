@@ -30,6 +30,16 @@ internal static class Program
             return ContractSamplesAndPpoFixtureExporter.RunDatasetSelfTest();
         }
 
+        if (args.Length == 1 && args[0] == "--self-test-model-reference-schema")
+        {
+            return OnnxPreflightRunner.RunReferenceSchemaSelfTest();
+        }
+
+        if (args.Length >= 1 && args[0] == "--preflight-onnx")
+        {
+            return await RunOnnxPreflightAsync(args).ConfigureAwait(false);
+        }
+
         var options = RunnerOptions.Parse(args);
         if (options == null)
         {
@@ -86,7 +96,58 @@ internal static class Program
             "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1]\n" +
             "  CheatAiBatchRunner --export-dataset --export-contract-samples FILE --output DIR\n" +
             "  CheatAiBatchRunner --export-dataset --export-ppo-fixture --output DIR [--seed N]\n" +
+            "  CheatAiBatchRunner --preflight-onnx --output DIR [--model-dir DIR] [--samples-path FILE] [--iterations N]\n" +
             "  CheatAiBatchRunner --self-test-paired-statistics");
+    }
+
+    private static async Task<int> RunOnnxPreflightAsync(string[] args)
+    {
+        string outputDir = string.Empty;
+        string? modelDir = null;
+        string? samplesPath = null;
+        int iterations = 500;
+        for (int i = 1; i < args.Length; i++)
+        {
+            string flag = args[i];
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine("ERROR: missing value for " + flag);
+                return 2;
+            }
+            string val = args[++i];
+            switch (flag)
+            {
+                case "--output":
+                    outputDir = val;
+                    break;
+                case "--model-dir":
+                    modelDir = val;
+                    break;
+                case "--samples-path":
+                    samplesPath = val;
+                    break;
+                case "--iterations":
+                    if (!int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out iterations) || iterations < 1)
+                    {
+                        Console.Error.WriteLine("ERROR: invalid --iterations value: " + val);
+                        return 2;
+                    }
+                    break;
+                default:
+                    Console.Error.WriteLine("ERROR: unknown --preflight-onnx option: " + flag);
+                    return 2;
+            }
+        }
+
+        try
+        {
+            return await OnnxPreflightRunner.RunAsync(outputDir, modelDir, samplesPath, iterations).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("ERROR: ONNX preflight failed: " + ex);
+            return 1;
+        }
     }
 
     private static async Task<int> RunPlanOnlyAsync(RunnerOptions options)

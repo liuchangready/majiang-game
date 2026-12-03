@@ -1,0 +1,23 @@
+{
+  "name": "Mahjong.Unity.AiPreflight",
+  "rootNamespace": "Mahjong.Unity.AiPreflight",
+  "references": [
+    "Unity.InferenceEngine",
+    "UnityEngine.UnityWebRequestModule"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": [
+    "Mahjong.Ai.dll",
+    "Mahjong.Contracts.dll",
+    "Mahjong.Domain.dll",
+    "Mahjong.LocalHost.dll",
+    "Mahjong.TableRuntime.dll"
+  ],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}
