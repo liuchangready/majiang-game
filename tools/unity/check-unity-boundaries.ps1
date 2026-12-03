@@ -424,7 +424,8 @@ class Program
                 {
                     "Mahjong.Unity.UI.dll",
                     "Mahjong.Unity.Platform.dll",
-                    "Mahjong.Unity.App.dll"
+                    "Mahjong.Unity.App.dll",
+                    "Mahjong.Unity.AiPreflight.dll"
                 };
                 foreach (var req in requiredCompiled)
                 {
@@ -447,13 +448,6 @@ class Program
                         "Mahjong.LocalHost", "Mahjong.Domain", "Mahjong.TableRuntime", "Mahjong.Ai", "Mahjong.Server", "Mahjong.Contracts",
                         "Mahjong.Unity.App", "Mahjong.Unity.UI", "Mahjong.Unity.Table", "Mahjong.Unity.Spectator"
                     },
-                    ["Mahjong.Unity.App.dll"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                    {
-                        // App is the composition root and is allowed exactly the
-                        // LocalHost facade. Domain/TableRuntime/Ai must still never
-                        // appear in the App assembly's direct references.
-                        "Mahjong.Domain", "Mahjong.TableRuntime", "Mahjong.Ai", "Mahjong.Server"
-                    },
                     ["Mahjong.Unity.Table.dll"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                     {
                         "Mahjong.LocalHost", "Mahjong.Domain", "Mahjong.TableRuntime", "Mahjong.Ai", "Mahjong.Server",
@@ -463,6 +457,14 @@ class Program
                     {
                         "Mahjong.LocalHost", "Mahjong.Domain", "Mahjong.TableRuntime", "Mahjong.Ai", "Mahjong.Server",
                         "Mahjong.Unity.App", "Mahjong.Unity.Table", "Mahjong.Unity.Platform"
+                    },
+                    ["Mahjong.Unity.AiPreflight.dll"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "Mahjong.Unity.App", "Mahjong.Unity.UI", "Mahjong.Unity.Table", "Mahjong.Unity.Spectator", "Mahjong.Unity.Platform"
+                    },
+                    ["Mahjong.Unity.App.dll"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "Mahjong.Domain", "Mahjong.TableRuntime", "Mahjong.Ai", "Mahjong.Server"
                     },
                     ["Mahjong.Unity.EditMode.Tests.dll"] = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                     {

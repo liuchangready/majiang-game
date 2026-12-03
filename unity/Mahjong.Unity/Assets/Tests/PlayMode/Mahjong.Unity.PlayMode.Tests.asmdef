@@ -10,7 +10,8 @@
     "Mahjong.Unity.UI",
     "Mahjong.Unity.Platform",
     "Mahjong.Unity.Spectator",
-    "Mahjong.Unity.Table"
+    "Mahjong.Unity.Table",
+    "Mahjong.Unity.AiPreflight"
   ],
   "includePlatforms": [],
   "excludePlatforms": [],
@@ -21,6 +22,7 @@
     "Mahjong.Client.dll",
     "Mahjong.Contracts.dll",
     "Mahjong.Contracts.Wire.dll",
+    "Mahjong.LocalHost.dll",
     "Google.Protobuf.dll"
   ],
   "autoReferenced": false,
