@@ -298,5 +298,126 @@ namespace Mahjong.LocalHost.Tests
             Assert.Equal(136, summary.WallAssignedCount);
             Assert.True(summary.WallConserved);
         }
+
+        private sealed class DeterministicNoCheatStubSession : IModelInferenceSession
+        {
+            private int _callCount;
+
+            public string ModelVersion => "m105-stub-v1";
+            public AiTensorContractVersion ContractVersion => AiTensorContractVersion.Current;
+            public int CallCount => Volatile.Read(ref _callCount);
+
+            public IModelInferenceCancelHandle CreateCancelHandle() => new ManagedModelInferenceCancelHandle();
+
+            public Task<ModelInferenceOutcome> RunAsync(
+                AiEncodedBuffers buffers,
+                IModelInferenceCancelHandle cancelHandle,
+                CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref _callCount);
+                for (int i = 0; i < AiFeatureEncoder.OrdinaryMaxActions; i++)
+                {
+                    if (buffers.LegalActionMask[i] == 1.0f)
+                    {
+                        buffers.OrdinaryLogits[i] = 10.0f;
+                    }
+                    else
+                    {
+                        buffers.OrdinaryLogits[i] = -1000.0f;
+                    }
+                }
+
+                for (int i = 0; i < AiFeatureEncoder.CheatTotalSlots; i++)
+                {
+                    buffers.CheatLogits[i] = buffers.CheatOptionMask[i] == 1.0f ? 1.0f : -1000.0f;
+                }
+
+                buffers.Value[0] = 0.0f;
+                return Task.FromResult(ModelInferenceOutcome.FromLogits());
+            }
+        }
+
+        [Fact]
+        public async Task RoomExposesSanitizedSeatBindingsAndPostShutdownInferenceMetricsWhileControlMakesZeroModelCalls()
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            var stubSession = new DeterministicNoCheatStubSession();
+            var noCheat = new AiCheatPolicy(enabled: false, maxSpendPerRound: 0, reservePoints: 0);
+
+            await using var modelHarness = new P41Harness();
+            modelHarness.Options.RoomId = "m105-model-diag";
+            modelHarness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
+            modelHarness.Options.Environment = new DeterministicShuffleEnv(0x5566778811223344UL).Create();
+            modelHarness.Options.Ai = new LocalAiOptions
+            {
+                ModelSession = stubSession,
+                SeatProfiles = new[]
+                {
+                    CharacterAiProfile.CreateBasic("s0-basic", cheatPolicy: noCheat, seed: 11UL),
+                    CharacterAiProfile.CreateModel("onnx-cpu", CharacterStyle.Neutral, noCheat, stubSession.ModelVersion, LocalAiProfiles.Basic, seed: 22UL),
+                    CharacterAiProfile.CreateBasic("s2-basic", cheatPolicy: noCheat, seed: 33UL),
+                    CharacterAiProfile.CreateBasic("s3-basic", cheatPolicy: noCheat, seed: 44UL),
+                }
+            };
+
+            LocalTableRoom modelRoom = await LocalTableHost.OpenRoomAsync(modelHarness.Options, ct);
+            IReadOnlyList<LocalAiSeatBindingSnapshot> liveBindings = modelRoom.GetAiSeatBindings();
+            Assert.Equal(4, liveBindings.Count);
+            Assert.False(liveBindings[0].UsesModelInference);
+            Assert.True(liveBindings[1].UsesModelInference);
+            Assert.False(liveBindings[1].IsDegradedFallback);
+            Assert.Equal(LocalAiProfiles.ModelInference, liveBindings[1].EffectiveStrategyId);
+            Assert.Equal(stubSession.ModelVersion, liveBindings[1].ModelVersion);
+            Assert.False(liveBindings[1].CheatsEnabled);
+
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                LocalRoundSummary summary;
+                do
+                {
+                    await Task.Delay(25, timeout.Token);
+                    summary = await LocalTableHost.GetRoundSummaryAsync(modelHarness.Options.SaveDirectory, timeout.Token);
+                }
+                while (!summary.Finished);
+
+                Assert.Equal(136, summary.WallAssignedCount);
+                Assert.True(summary.WallConserved);
+                Assert.Empty(summary.SeatCheatUsage);
+            }
+
+            await modelRoom.DisposeAsync();
+            AiInferenceMetricsSnapshot? postMetrics = modelRoom.GetAiInferenceMetrics();
+            Assert.NotNull(postMetrics);
+            Assert.True(postMetrics!.ModelSucceededCount > 0);
+            Assert.Equal(postMetrics.MaxConcurrentWorkers, postMetrics.AvailableSlotCount);
+            Assert.Equal(0, postMetrics.InUseSlotCount);
+            Assert.Equal(0, postMetrics.CancelledPendingExitSlotCount);
+            Assert.Equal(0, postMetrics.ShutdownTimedOutWorkersCount);
+            Assert.Equal(4, modelRoom.GetAiSeatBindings().Count);
+            int callsAfterModelLeg = stubSession.CallCount;
+            Assert.True(callsAfterModelLeg > 0);
+
+            await using var controlHarness = new P41Harness();
+            controlHarness.Options.RoomId = "m105-ctrl-diag";
+            controlHarness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
+            controlHarness.Options.Environment = new DeterministicShuffleEnv(0x5566778811223344UL).Create();
+            controlHarness.Options.Ai = new LocalAiOptions
+            {
+                ModelSession = null,
+                SeatProfiles = new[]
+                {
+                    CharacterAiProfile.CreateBasic("s0-basic", cheatPolicy: noCheat, seed: 11UL),
+                    CharacterAiProfile.CreateBasic("s1-basic", cheatPolicy: noCheat, seed: 22UL),
+                    CharacterAiProfile.CreateBasic("s2-basic", cheatPolicy: noCheat, seed: 33UL),
+                    CharacterAiProfile.CreateBasic("s3-basic", cheatPolicy: noCheat, seed: 44UL),
+                }
+            };
+
+            await using LocalTableRoom controlRoom = await LocalTableHost.OpenRoomAsync(controlHarness.Options, ct);
+            Assert.Null(controlRoom.GetAiInferenceMetrics());
+            Assert.All(controlRoom.GetAiSeatBindings(), b => Assert.False(b.UsesModelInference));
+            Assert.Equal(callsAfterModelLeg, stubSession.CallCount);
+        }
     }
 }

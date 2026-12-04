@@ -583,6 +583,10 @@ namespace Mahjong.LocalHost
 
         internal LocalTableDriver DriverForTest => _driver;
 
+        internal AiInferenceMetricsSnapshot? GetAiInferenceMetrics() => _driver.InferenceSchedulerForTest?.GetMetrics();
+
+        internal IReadOnlyList<LocalAiSeatBindingSnapshot> GetAiSeatBindings() => _driver.GetSeatBindingSnapshots();
+
         public async Task ReconnectAsync(CancellationToken cancellationToken)
         {
             TableStreamHandle? previous;
