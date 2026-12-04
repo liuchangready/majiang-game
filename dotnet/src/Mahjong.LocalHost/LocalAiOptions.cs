@@ -421,4 +421,55 @@ namespace Mahjong.LocalHost
     {
         void OnDecision(LocalAiDecisionRecord record);
     }
+
+    /// <summary>
+    /// Sanitized per-seat AI binding summary exposed by <see cref="LocalTableRoom"/> for validation
+    /// and batch telemetry. Never exposes hidden hands, wall order, or strategy seeds.
+    /// </summary>
+    public sealed class LocalAiSeatBindingSnapshot
+    {
+        public LocalAiSeatBindingSnapshot(
+            int seat,
+            string profileId,
+            string requestedStrategyId,
+            string effectiveStrategyId,
+            string modelVersion,
+            string fallbackStrategyId,
+            bool usesModelInference,
+            bool isDegradedFallback,
+            string fallbackReason,
+            bool cheatsEnabled)
+        {
+            Seat = seat;
+            ProfileId = profileId ?? string.Empty;
+            RequestedStrategyId = requestedStrategyId ?? string.Empty;
+            EffectiveStrategyId = effectiveStrategyId ?? string.Empty;
+            ModelVersion = modelVersion ?? string.Empty;
+            FallbackStrategyId = fallbackStrategyId ?? string.Empty;
+            UsesModelInference = usesModelInference;
+            IsDegradedFallback = isDegradedFallback;
+            FallbackReason = fallbackReason ?? string.Empty;
+            CheatsEnabled = cheatsEnabled;
+        }
+
+        public int Seat { get; }
+
+        public string ProfileId { get; }
+
+        public string RequestedStrategyId { get; }
+
+        public string EffectiveStrategyId { get; }
+
+        public string ModelVersion { get; }
+
+        public string FallbackStrategyId { get; }
+
+        public bool UsesModelInference { get; }
+
+        public bool IsDegradedFallback { get; }
+
+        public string FallbackReason { get; }
+
+        public bool CheatsEnabled { get; }
+    }
 }
