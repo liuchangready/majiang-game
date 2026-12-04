@@ -13,4 +13,7 @@
     <ProjectReference Include="..\..\src\Mahjong.Ai\Mahjong.Ai.csproj" />
     <ProjectReference Include="..\..\src\Mahjong.Domain\Mahjong.Domain.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.24.4" />
+  </ItemGroup>
 </Project>

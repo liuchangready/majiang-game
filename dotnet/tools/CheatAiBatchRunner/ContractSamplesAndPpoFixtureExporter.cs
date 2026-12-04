@@ -621,7 +621,7 @@ internal static class ContractSamplesAndPpoFixtureExporter
         };
     }
 
-    private static (AiObservation Observation, AiEncodingTableContext Context, CharacterStyle Style)
+    internal static (AiObservation Observation, AiEncodingTableContext Context, CharacterStyle Style)
         BuildOrdinaryInput(JsonElement sample, JsonElement vis)
     {
         JsonElement binding = sample.GetProperty("host_binding");
@@ -735,7 +735,7 @@ internal static class ContractSamplesAndPpoFixtureExporter
         return (obs, ctx, ParseStyle(vis));
     }
 
-    private static (
+    internal static (
         AiCheatOpportunity Opportunity,
         ScoredCheatVisibleContext VisibleContext,
         int SpentThisRound,
