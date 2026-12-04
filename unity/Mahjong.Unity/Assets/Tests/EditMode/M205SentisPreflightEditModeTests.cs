@@ -113,6 +113,53 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.DoesNotThrow(M205SentisPreflightRunner.RunSelfCheckNegativeValidators);
         }
 
+        [Test]
+        public void M205_ArgParser_ResourceDirectory_OptIn_And_Rejection()
+        {
+            M205PreflightLaunchConfig defaultCfg = M205PreflightArgParser.Parse(
+                new[] { "Mahjong.exe", "-m205-sentis-preflight", "C:/tmp/out", "-m205-quit" },
+                "C:/tmp");
+            Assert.That(defaultCfg.Enabled, Is.True);
+            Assert.That(defaultCfg.DiagnosticError, Is.Null);
+            Assert.That(defaultCfg.ResourceDirectory, Is.EqualTo("M205Preflight"));
+            Assert.That(defaultCfg.RunSchedulerBenchmark, Is.False);
+
+            M205PreflightLaunchConfig optInCfg = M205PreflightArgParser.Parse(
+                new[] { "Mahjong.exe", "-m205-sentis-preflight", "C:/tmp/out", "-m205-sentis-resource-dir", "M305L1Preflight", "-m205-sentis-scheduler-bench", "-m205-quit" },
+                "C:/tmp");
+            Assert.That(optInCfg.Enabled, Is.True);
+            Assert.That(optInCfg.DiagnosticError, Is.Null);
+            Assert.That(optInCfg.ResourceDirectory, Is.EqualTo("M305L1Preflight"));
+            Assert.That(optInCfg.RunSchedulerBenchmark, Is.True);
+
+            M205PreflightLaunchConfig schedOnlyNoTrigger = M205PreflightArgParser.Parse(
+                new[] { "Mahjong.exe", "-m205-sentis-scheduler-bench" },
+                "C:/tmp");
+            Assert.That(schedOnlyNoTrigger.Enabled, Is.False);
+            Assert.That(schedOnlyNoTrigger.RunSchedulerBenchmark, Is.False);
+
+            M205PreflightLaunchConfig missingResDir = M205PreflightArgParser.Parse(
+                new[] { "Mahjong.exe", "-m205-sentis-preflight", "C:/tmp/out", "-m205-sentis-resource-dir", "-m205-quit" },
+                "C:/tmp");
+            Assert.That(missingResDir.Enabled, Is.True);
+            Assert.That(missingResDir.DiagnosticError, Is.EqualTo("MISSING_RESOURCE_DIR_ARG"));
+
+            foreach (string badDir in new[] { "../escape", "C:/abs", "/rooted" })
+            {
+                M205PreflightLaunchConfig badCfg = M205PreflightArgParser.Parse(
+                    new[] { "Mahjong.exe", "-m205-sentis-preflight", "C:/tmp/out", "-m205-sentis-resource-dir", badDir },
+                    "C:/tmp");
+                Assert.That(badCfg.Enabled, Is.True);
+                Assert.That(badCfg.DiagnosticError, Does.StartWith("INVALID_RESOURCE_DIR_PATH"));
+            }
+        }
+
+        [Test]
+        public void M205_Sentis_ValidatorsReject_ManifestAndReferenceIdentityMismatches()
+        {
+            Assert.DoesNotThrow(M205SentisPreflightRunner.RunManifestAndReferenceIdentityNegativeChecks);
+        }
+
         [UnityTest]
         public IEnumerator M205_Sentis_Onnx_Import_And_EditMode_Preflight_Passes()
         {
@@ -145,6 +192,25 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.That(summary.ForwardStats.AllocCounterStatus, Is.EqualTo("MEASURED"));
             Assert.That(summary.ForwardStats.AllocPositiveControlPassed, Is.True);
             Assert.That(summary.ForwardStats.GcAllocatedBytesPerCall.HasValue, Is.True);
+            Assert.That(summary.SchedulerBenchmarkEnabled, Is.False);
+            Assert.That(summary.SchedulerStats, Is.Null);
+
+            // Explicit opt-in scheduler benchmark in EditMode (isolated directory)
+            M205SentisPreflightSummary schedOptInSummary = null;
+            yield return M205SentisPreflightRunner.RunCoroutine(
+                outDir + "-sched-optin",
+                "unity_editor_editmode",
+                benchmarkIterations: 5,
+                runAsyncSchedulerAndLiveHost: false,
+                resourceDirectory: "M205Preflight",
+                runSchedulerBenchmark: true,
+                s => schedOptInSummary = s);
+
+            Assert.That(schedOptInSummary, Is.Not.Null);
+            Assert.That(schedOptInSummary.Passed, Is.True, schedOptInSummary.FailureReason);
+            Assert.That(schedOptInSummary.SchedulerBenchmarkEnabled, Is.True);
+            Assert.That(schedOptInSummary.SchedulerStats, Is.Not.Null);
+            Assert.That(schedOptInSummary.SchedulerStats.SamplingWindowCallCount, Is.EqualTo(5));
 
             // Verify exclusive output enforcement: re-running into same outDir must FAIL without altering original SHA-256
             string origSha = ComputeSha256(summary.SummaryJsonPath);

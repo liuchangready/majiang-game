@@ -47,31 +47,69 @@ namespace Mahjong.Unity.AiPreflight
         public double? FrameRecorderBytesPerCall;
     }
 
+    public sealed class M205SentisSampleReport
+    {
+        public string SampleId;
+        public bool SkipModelInference;
+        public string Head;
+        public double MaxAbsDiffOrdinary;
+        public double MaxAbsDiffCheat;
+        public double MaxAbsDiffValue;
+        public int? SelectedSlot;
+        public string InactiveHeadReason;
+        public string RecoveredActionKind;
+        public string RecoveredOptionId;
+        public bool Passed;
+    }
+
     public sealed class M205SentisPreflightSummary
     {
         public bool Passed;
         public string FailureReason;
         public string EnvironmentMode;
+        public string ResourceDirectory;
+        public string ModelId;
+        public string ModelPurpose;
+        public string OnnxFileName;
+        public long OnnxBytes;
+        public string OnnxSha256;
+        public string ManifestSha256;
+        public string SamplesSha256;
+        public string ReferenceSha256;
         public string OutputDirectory;
         public string StatusFilePath;
         public string SummaryJsonPath;
         public string SummaryJsonSha256;
         public double GlobalMaxAbsDiff;
+        public bool Pair01BitIdentical;
+        public double ColdResourcesLoadMs;
+        public double ColdFixtureParseMs;
+        public double ColdIdentityVerifyMs;
+        public double ColdModelLoadMs;
+        public double ColdWorkerCreateMs;
         public double ColdTotalMs;
         public double Warmup5SamplesMs;
+        public bool SchedulerBenchmarkEnabled;
         public M205LatencyStats ForwardStats;
         public M205LatencyStats EndToEndStats;
+        public M205LatencyStats SchedulerStats;
         public int ValidSampleCount;
         public int BoundaryNegativeCount;
         public int LayerCount;
         public List<string> UniqueOperators;
         public bool LiveLocalHostPassed;
         public int LiveLocalHostWallAssigned;
+        public int LiveLocalHostSeat0TotalWindows;
         public int LiveLocalHostSeat0ModelAccepted;
+        public int LiveLocalHostSeat0FallbackCount;
+        public int LiveLocalHostSeat0SoftTimeoutCount;
+        public int LiveLocalHostSeat0AuthTimeoutCount;
+        public int LiveLocalHostSeat0RejectedCount;
         public double FrameTimeP50Ms;
         public double FrameTimeP95Ms;
         public double FrameTimeMaxMs;
         public int FrameSamplesCount;
+        public List<M205SentisSampleReport> Samples;
     }
 
     public static class M205SentisPreflightRunner
@@ -278,6 +316,7 @@ namespace Mahjong.Unity.AiPreflight
         }
 #endif
 
+        internal const string DefaultResourceDirectory = "M205Preflight";
         internal const string ModelResourcePath = "M205Preflight/mahjong_preflight_v1";
         internal const string ManifestResourcePath = "M205Preflight/model_manifest.v1";
         internal const string OnnxStreamingAssetPath = ModelResourcePath + ".onnx";
@@ -290,13 +329,63 @@ namespace Mahjong.Unity.AiPreflight
             bool runAsyncSchedulerAndLiveHost,
             Action<M205SentisPreflightSummary> onCompleted)
         {
+            return RunCoroutine(
+                outputDirectory,
+                environmentMode,
+                benchmarkIterations,
+                runAsyncSchedulerAndLiveHost,
+                DefaultResourceDirectory,
+                onCompleted);
+        }
+
+        public static IEnumerator RunCoroutine(
+            string outputDirectory,
+            string environmentMode,
+            int benchmarkIterations,
+            bool runAsyncSchedulerAndLiveHost,
+            string resourceDirectory,
+            Action<M205SentisPreflightSummary> onCompleted)
+        {
+            return RunCoroutine(
+                outputDirectory,
+                environmentMode,
+                benchmarkIterations,
+                runAsyncSchedulerAndLiveHost,
+                resourceDirectory,
+                runSchedulerBenchmark: false,
+                onCompleted);
+        }
+
+        public static IEnumerator RunCoroutine(
+            string outputDirectory,
+            string environmentMode,
+            int benchmarkIterations,
+            bool runAsyncSchedulerAndLiveHost,
+            string resourceDirectory,
+            bool runSchedulerBenchmark,
+            Action<M205SentisPreflightSummary> onCompleted)
+        {
+            string normalizedResourceDir = M205PreflightArgParser.ValidateRelativeResourceDirectory(
+                string.IsNullOrWhiteSpace(resourceDirectory) ? DefaultResourceDirectory : resourceDirectory,
+                out string resDirErr);
+
             var summary = new M205SentisPreflightSummary
             {
                 Passed = false,
                 EnvironmentMode = environmentMode,
+                ResourceDirectory = normalizedResourceDir ?? resourceDirectory,
+                SchedulerBenchmarkEnabled = runSchedulerBenchmark,
                 OutputDirectory = outputDirectory,
-                UniqueOperators = new List<string>()
+                UniqueOperators = new List<string>(),
+                Samples = new List<M205SentisSampleReport>()
             };
+
+            if (resDirErr != null)
+            {
+                summary.FailureReason = resDirErr;
+                onCompleted?.Invoke(summary);
+                yield break;
+            }
 
             var frameTimesMs = new List<double>(256);
 
@@ -312,6 +401,8 @@ namespace Mahjong.Unity.AiPreflight
                 environmentMode,
                 benchmarkIterations,
                 runAsyncSchedulerAndLiveHost,
+                normalizedResourceDir,
+                runSchedulerBenchmark,
                 frameTimesMs);
 
             while (!task.IsCompleted)
@@ -360,6 +451,8 @@ namespace Mahjong.Unity.AiPreflight
             string environmentMode,
             int benchmarkIterations,
             bool runAsyncSchedulerAndLiveHost,
+            string resourceDirectory,
+            bool runSchedulerBenchmark,
             List<double> frameTimesMs)
         {
             if (string.IsNullOrWhiteSpace(outputDirectory))
@@ -371,49 +464,64 @@ namespace Mahjong.Unity.AiPreflight
                 throw new InvalidOperationException("REFUSE_OVERWRITE_EXISTING_OUTPUT: " + outDir);
             }
 
-            // 1. Load Resources (ModelAsset + frozen JSON fixtures)
-            long resT0 = Stopwatch.GetTimestamp();
-            ModelAsset modelAsset = Resources.Load<ModelAsset>(ModelResourcePath);
-            TextAsset manifestText = Resources.Load<TextAsset>(ManifestResourcePath);
-            TextAsset samplesText = Resources.Load<TextAsset>("M205Preflight/samples.v1");
-            TextAsset refText = Resources.Load<TextAsset>("M205Preflight/reference_outputs.v1");
-            long resT1 = Stopwatch.GetTimestamp();
-            double resourcesLoadMs = (resT1 - resT0) * 1000.0 / Stopwatch.Frequency;
-
-            if (modelAsset == null || manifestText == null || samplesText == null || refText == null)
+            // 1. Load Resources (4 Resources.Load calls timed separately from JSON parsing & identity checks, matching M2-06 cold boundary)
+            long resJsonT0 = Stopwatch.GetTimestamp();
+            TextAsset manifestText = Resources.Load<TextAsset>(resourceDirectory + "/model_manifest.v1");
+            TextAsset samplesText = Resources.Load<TextAsset>(resourceDirectory + "/samples.v1");
+            TextAsset refText = Resources.Load<TextAsset>(resourceDirectory + "/reference_outputs.v1");
+            long resJsonT1 = Stopwatch.GetTimestamp();
+            if (manifestText == null || samplesText == null || refText == null)
             {
                 throw new FileNotFoundException(
-                    $"Missing M205Preflight Resources: model={(modelAsset != null)}, manifest={(manifestText != null)}, samples={(samplesText != null)}, ref={(refText != null)}");
+                    $"Missing preflight Resources under '{resourceDirectory}': manifest={(manifestText != null)}, samples={(samplesText != null)}, ref={(refText != null)}");
             }
 
+            long parseT0 = Stopwatch.GetTimestamp();
             JsonNode manifestRoot = M205SentisJson.Parse(manifestText.text);
             JsonNode samplesRoot = M205SentisJson.Parse(samplesText.text);
             JsonNode refRoot = M205SentisJson.Parse(refText.text);
+            string onnxFileName = ResolveOnnxArtifactFileName(manifestRoot);
+            string onnxStem = Path.GetFileNameWithoutExtension(onnxFileName);
+            long parseT1 = Stopwatch.GetTimestamp();
 
-            string expectedSamplesSha = manifestRoot.GetProperty("contract").GetProperty("samples_sha256").GetString();
-            string actualSamplesSha = Sha256Bytes(samplesText.bytes);
-            if (!string.Equals(expectedSamplesSha, actualSamplesSha, StringComparison.OrdinalIgnoreCase))
+            long resModelT0 = Stopwatch.GetTimestamp();
+            ModelAsset modelAsset = Resources.Load<ModelAsset>(resourceDirectory + "/" + onnxStem);
+            long resModelT1 = Stopwatch.GetTimestamp();
+
+            double resourcesLoadMs = ((resJsonT1 - resJsonT0) + (resModelT1 - resModelT0)) * 1000.0 / Stopwatch.Frequency;
+            double fixtureParseMs = (parseT1 - parseT0) * 1000.0 / Stopwatch.Frequency;
+
+            if (modelAsset == null)
             {
-                throw new InvalidOperationException($"samples.v1.json SHA mismatch: expected={expectedSamplesSha}, actual={actualSamplesSha}");
+                throw new FileNotFoundException(
+                    $"Missing preflight ModelAsset at Resources/{resourceDirectory}/{onnxStem}");
             }
 
-            string expectedOnnxSha = manifestRoot.GetProperty("onnx_artifact").GetProperty("sha256").GetString();
+            long idVerifyT0 = Stopwatch.GetTimestamp();
+            string actualManifestSha = Sha256Bytes(manifestText.bytes);
+            string actualSamplesSha = Sha256Bytes(samplesText.bytes);
+            string actualRefSha = Sha256Bytes(refText.bytes);
+            ValidateManifestAndReferenceIdentities(manifestRoot, samplesRoot, refRoot, actualSamplesSha, actualRefSha);
+
 #if UNITY_EDITOR
             string onnxSource = GetEditorOnnxSourcePath(modelAsset);
 #else
-            string onnxSource = Application.streamingAssetsPath.TrimEnd('/', '\\') + "/" + OnnxStreamingAssetPath;
+            string onnxSource = Application.streamingAssetsPath.TrimEnd('/', '\\') + "/" + resourceDirectory + "/" + onnxFileName;
 #endif
-            byte[] onnxBytes = await LoadPackagedOnnxBytesAsync(onnxSource);
-            VerifyOnnxSha(onnxBytes, expectedOnnxSha);
-
-            string expectedRefSha = manifestRoot.GetProperty("reference_outputs").GetProperty("sha256").GetString();
-            string actualRefSha = Sha256Bytes(refText.bytes);
-            if (!string.Equals(expectedRefSha, actualRefSha, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(Path.GetFileName(onnxSource), onnxFileName, StringComparison.Ordinal))
             {
-                throw new InvalidOperationException($"reference_outputs.v1.json SHA mismatch: expected={expectedRefSha}, actual={actualRefSha}");
+                throw new InvalidOperationException(
+                    $"Packaged ONNX filename mismatch: expected={onnxFileName}, actual={Path.GetFileName(onnxSource)}");
             }
-
+            byte[] onnxBytes = await LoadPackagedOnnxBytesAsync(onnxSource);
+            VerifyOnnxBytesAgainstManifest(onnxBytes, manifestRoot);
+            string actualOnnxSha = Sha256Bytes(onnxBytes);
+            long idVerifyT1 = Stopwatch.GetTimestamp();
+            double identityVerifyMs = (idVerifyT1 - idVerifyT0) * 1000.0 / Stopwatch.Frequency;
             string modelVersion = manifestRoot.GetProperty("model_id").GetString();
+            string modelPurpose = manifestRoot.TryGetProperty("purpose", out JsonNode purposeEl) && purposeEl.Kind == JsonKind.String
+                ? purposeEl.GetString()
+                : string.Empty;
 
             bool mahjongAiClean = !typeof(AiFeatureEncoder).Assembly.GetReferencedAssemblies()
                 .Any(a => a.Name != null &&
@@ -587,6 +695,7 @@ namespace Mahjong.Unity.AiPreflight
             double globalMaxAbsDiff = 0.0;
             byte[] s09aOut = null;
             byte[] s09bOut = null;
+            var sampleReports = new List<M205SentisSampleReport>(cases.Count);
 
             foreach (SampleCaseData c in cases)
             {
@@ -600,6 +709,14 @@ namespace Mahjong.Unity.AiPreflight
                     }
                     AssertMaskedLogitsStrict(c.SampleId, "ref_ordinary", c.RefOrdLogits, c.EncodedBuffers.LegalActionMask);
                     AssertMaskedLogitsStrict(c.SampleId, "ref_cheat", c.RefCheatLogits, c.EncodedBuffers.CheatOptionMask);
+                    sampleReports.Add(new M205SentisSampleReport
+                    {
+                        SampleId = c.SampleId,
+                        SkipModelInference = true,
+                        Head = c.IsOrdinary ? "ordinary" : "cheat",
+                        InactiveHeadReason = ordErr,
+                        Passed = true
+                    });
                     continue;
                 }
 
@@ -633,6 +750,11 @@ namespace Mahjong.Unity.AiPreflight
                 bool ordDecoded = AiLogitDecoder.TrySelectOrdinaryIndex(c.EncodedBuffers.OrdinaryLogits, c.EncodedBuffers.LegalActionMask, res.SelectedSlot, out int ordIdx, out string ordReason);
                 bool cheatDecoded = AiLogitDecoder.TrySelectCheatSlot(c.EncodedBuffers.CheatLogits, c.EncodedBuffers.CheatOptionMask, res.SelectedSlot, out int cheatIdx, out string cheatReason);
 
+                int chosenSlot;
+                string inactiveReason;
+                string recKind = null;
+                string recOptionId = null;
+
                 if (c.IsOrdinary)
                 {
                     if (!ordDecoded || cheatDecoded || cheatReason != "NO_VALID_MASK_SLOT")
@@ -660,6 +782,10 @@ namespace Mahjong.Unity.AiPreflight
                         c.Observation.LegalActions[c.FrozenSelectedIndex.Value], c.Observation.BasicContext);
                     AssertFrozenOrdinaryIdentity(c.SampleId, c.Observation.LegalActions[c.FrozenSelectedIndex.Value],
                         c.Observation.BasicContext, c.FrozenAction, completeFrozenCandidate);
+                    chosenSlot = ordIdx;
+                    inactiveReason = cheatReason;
+                    recKind = chosen.Kind.ToString();
+                    recOptionId = chosen.OptionId;
                 }
                 else
                 {
@@ -689,12 +815,30 @@ namespace Mahjong.Unity.AiPreflight
                         {
                             throw new InvalidOperationException($"Cheat option ID mismatch on {c.SampleId}: got={optId}, expected={c.ExpectedSelectedOptionId}");
                         }
+                        recOptionId = optId;
                     }
                     else if (c.ExpectedSelectedOptionId != null)
                     {
                         throw new InvalidOperationException($"Cheat slot 0 selected on {c.SampleId}, expected non-null option {c.ExpectedSelectedOptionId}");
                     }
+                    chosenSlot = cheatIdx;
+                    inactiveReason = ordReason;
                 }
+
+                sampleReports.Add(new M205SentisSampleReport
+                {
+                    SampleId = c.SampleId,
+                    SkipModelInference = false,
+                    Head = c.IsOrdinary ? "ordinary" : "cheat",
+                    MaxAbsDiffOrdinary = dOrd,
+                    MaxAbsDiffCheat = dCheat,
+                    MaxAbsDiffValue = dVal,
+                    SelectedSlot = chosenSlot,
+                    InactiveHeadReason = inactiveReason,
+                    RecoveredActionKind = recKind,
+                    RecoveredOptionId = recOptionId,
+                    Passed = true
+                });
 
                 if (c.SampleId == "S09A_hidden_state_invariance_world_a") s09aOut = CombineOutputs(c.EncodedBuffers);
                 else if (c.SampleId == "S09B_hidden_state_invariance_world_b") s09bOut = CombineOutputs(c.EncodedBuffers);
@@ -704,6 +848,7 @@ namespace Mahjong.Unity.AiPreflight
             {
                 throw new InvalidOperationException("PAIR-01 S09A vs S09B Sentis outputs are not bit-identical.");
             }
+            bool pair01BitIdentical = true;
 
             // 5. Negative Matrix
             UnityEngine.Debug.Log("[M205] Stage 5: Negative Matrix");
@@ -712,13 +857,19 @@ namespace Mahjong.Unity.AiPreflight
             // 6. M2-03 Scheduler + Live LocalTableHost Round
             UnityEngine.Debug.Log("[M205] Stage 6: M2-03 Scheduler");
             int liveWallAssigned = 0;
+            int liveSeat0TotalWindows = 0;
             int liveSeat0ModelAccepted = 0;
+            int liveSeat0FallbackCount = 0;
+            int liveSeat0SoftTimeoutCount = 0;
+            int liveSeat0AuthTimeoutCount = 0;
+            int liveSeat0RejectedCount = 0;
             bool liveHostPassed = false;
             await VerifyM203SchedulerAsync(session, validCases, runAsyncSchedulerAndLiveHost);
             if (runAsyncSchedulerAndLiveHost)
             {
                 UnityEngine.Debug.Log("[M205] Stage 6b: Live LocalTableHost");
-                (liveWallAssigned, liveSeat0ModelAccepted) = await VerifyLiveLocalHostAsync(session);
+                (liveWallAssigned, liveSeat0TotalWindows, liveSeat0ModelAccepted, liveSeat0FallbackCount, liveSeat0SoftTimeoutCount, liveSeat0AuthTimeoutCount, liveSeat0RejectedCount) =
+                    await VerifyLiveLocalHostAsync(session);
                 liveHostPassed = true;
             }
 
@@ -872,24 +1023,53 @@ namespace Mahjong.Unity.AiPreflight
                         gen2AfterE2e - gen2BeforeE2e,
                         benchmarkIterations);
 
+                    M205LatencyStats schedulerStats = null;
+                    if (runSchedulerBenchmark)
+                    {
+                        schedulerStats = await BenchmarkSchedulerEvaluateAsync(session, validCases, benchmarkIterations, allocProbe);
+                    }
+
                     return new M205SentisPreflightSummary
                     {
                         Passed = true,
                         EnvironmentMode = environmentMode,
+                        ResourceDirectory = resourceDirectory,
+                        ModelId = modelVersion,
+                        ModelPurpose = modelPurpose,
+                        OnnxFileName = onnxFileName,
+                        OnnxBytes = onnxBytes.Length,
+                        OnnxSha256 = actualOnnxSha,
+                        ManifestSha256 = actualManifestSha,
+                        SamplesSha256 = actualSamplesSha,
+                        ReferenceSha256 = actualRefSha,
                         OutputDirectory = outDir,
                         GlobalMaxAbsDiff = globalMaxAbsDiff,
+                        Pair01BitIdentical = pair01BitIdentical,
+                        ColdResourcesLoadMs = resourcesLoadMs,
+                        ColdFixtureParseMs = fixtureParseMs,
+                        ColdIdentityVerifyMs = identityVerifyMs,
+                        ColdModelLoadMs = session.Inspection.ModelLoadMs,
+                        ColdWorkerCreateMs = session.Inspection.WorkerCreateMs,
                         ColdTotalMs = coldTotalMs,
                         Warmup5SamplesMs = warmup5Ms,
+                        SchedulerBenchmarkEnabled = runSchedulerBenchmark,
                         ForwardStats = forwardStats,
                         EndToEndStats = e2eStats,
+                        SchedulerStats = schedulerStats,
                         ValidSampleCount = validCases.Length,
                         BoundaryNegativeCount = cases.Count - validCases.Length,
                         LayerCount = session.Inspection.LayerCount,
                         UniqueOperators = new List<string>(session.Inspection.UniqueOperators),
                         LiveLocalHostPassed = liveHostPassed,
                         LiveLocalHostWallAssigned = liveWallAssigned,
+                        LiveLocalHostSeat0TotalWindows = liveSeat0TotalWindows,
                         LiveLocalHostSeat0ModelAccepted = liveSeat0ModelAccepted,
-                        FrameSamplesCount = frameTimesMs != null ? frameTimesMs.Count : 0
+                        LiveLocalHostSeat0FallbackCount = liveSeat0FallbackCount,
+                        LiveLocalHostSeat0SoftTimeoutCount = liveSeat0SoftTimeoutCount,
+                        LiveLocalHostSeat0AuthTimeoutCount = liveSeat0AuthTimeoutCount,
+                        LiveLocalHostSeat0RejectedCount = liveSeat0RejectedCount,
+                        FrameSamplesCount = frameTimesMs != null ? frameTimesMs.Count : 0,
+                        Samples = sampleReports
                     };
                 }
             }
@@ -923,6 +1103,15 @@ namespace Mahjong.Unity.AiPreflight
             sb.AppendLine($"  \"schema_version\": \"m205-sentis-preflight-report-v2\",");
             sb.AppendLine($"  \"status\": \"{(summary.Passed ? "PASS" : "FAIL")}\",");
             sb.AppendLine($"  \"environment_mode\": {M205SentisJson.EscapeString(summary.EnvironmentMode)},");
+            sb.AppendLine($"  \"resource_directory\": {M205SentisJson.EscapeString(summary.ResourceDirectory)},");
+            sb.AppendLine($"  \"model_id\": {M205SentisJson.EscapeString(summary.ModelId)},");
+            sb.AppendLine($"  \"model_purpose\": {M205SentisJson.EscapeString(summary.ModelPurpose)},");
+            sb.AppendLine($"  \"onnx_file\": {M205SentisJson.EscapeString(summary.OnnxFileName)},");
+            sb.AppendLine($"  \"onnx_bytes\": {summary.OnnxBytes},");
+            sb.AppendLine($"  \"onnx_sha256\": {M205SentisJson.EscapeString(summary.OnnxSha256)},");
+            sb.AppendLine($"  \"manifest_sha256\": {M205SentisJson.EscapeString(summary.ManifestSha256)},");
+            sb.AppendLine($"  \"samples_sha256\": {M205SentisJson.EscapeString(summary.SamplesSha256)},");
+            sb.AppendLine($"  \"reference_sha256\": {M205SentisJson.EscapeString(summary.ReferenceSha256)},");
             sb.AppendLine($"  \"unity_version\": {M205SentisJson.EscapeString(Application.unityVersion)},");
             sb.AppendLine($"  \"platform\": {M205SentisJson.EscapeString(Application.platform.ToString())},");
             sb.AppendLine($"  \"device_model\": {M205SentisJson.EscapeString(SystemInfo.deviceModel)},");
@@ -931,6 +1120,7 @@ namespace Mahjong.Unity.AiPreflight
             sb.AppendLine($"  \"backend\": \"Unity.InferenceEngine (Sentis 2.4.1) BackendType.CPU\",");
             sb.AppendLine($"  \"mahjong_ai_pure_managed\": true,");
             sb.AppendLine($"  \"global_max_abs_diff\": {summary.GlobalMaxAbsDiff.ToString("G9", CultureInfo.InvariantCulture)},");
+            sb.AppendLine($"  \"pair01_bit_identical\": {(summary.Pair01BitIdentical ? "true" : "false")},");
             sb.AppendLine($"  \"valid_sample_count\": {summary.ValidSampleCount},");
             sb.AppendLine($"  \"boundary_negative_count\": {summary.BoundaryNegativeCount},");
             sb.AppendLine($"  \"layer_count\": {summary.LayerCount},");
@@ -941,17 +1131,53 @@ namespace Mahjong.Unity.AiPreflight
                 sb.Append(M205SentisJson.EscapeString(summary.UniqueOperators[i]));
             }
             sb.AppendLine("],");
+            sb.AppendLine($"  \"cold_resources_load_ms\": {summary.ColdResourcesLoadMs.ToString("F3", CultureInfo.InvariantCulture)},");
+            sb.AppendLine($"  \"cold_fixture_parse_ms\": {summary.ColdFixtureParseMs.ToString("F3", CultureInfo.InvariantCulture)},");
+            sb.AppendLine($"  \"cold_identity_verify_ms\": {summary.ColdIdentityVerifyMs.ToString("F3", CultureInfo.InvariantCulture)},");
+            sb.AppendLine($"  \"cold_model_load_ms\": {summary.ColdModelLoadMs.ToString("F3", CultureInfo.InvariantCulture)},");
+            sb.AppendLine($"  \"cold_worker_create_ms\": {summary.ColdWorkerCreateMs.ToString("F3", CultureInfo.InvariantCulture)},");
             sb.AppendLine($"  \"cold_total_ms\": {summary.ColdTotalMs.ToString("F3", CultureInfo.InvariantCulture)},");
             sb.AppendLine($"  \"warmup_5_samples_ms\": {summary.Warmup5SamplesMs.ToString("F3", CultureInfo.InvariantCulture)},");
+            sb.AppendLine($"  \"scheduler_benchmark_enabled\": {(summary.SchedulerBenchmarkEnabled ? "true" : "false")},");
             AppendStatsJson(sb, "forward_only", summary.ForwardStats, trailingComma: true);
             AppendStatsJson(sb, "end_to_end_frozen_to_candidate", summary.EndToEndStats, trailingComma: true);
+            if (summary.SchedulerStats != null)
+            {
+                AppendStatsJson(sb, "scheduler_evaluate_without_actor_persist", summary.SchedulerStats, trailingComma: true);
+            }
             sb.AppendLine($"  \"live_local_host_passed\": {(summary.LiveLocalHostPassed ? "true" : "false")},");
             sb.AppendLine($"  \"live_local_host_wall_assigned\": {summary.LiveLocalHostWallAssigned},");
+            sb.AppendLine($"  \"live_local_host_seat0_total_windows\": {summary.LiveLocalHostSeat0TotalWindows},");
             sb.AppendLine($"  \"live_local_host_seat0_model_accepted\": {summary.LiveLocalHostSeat0ModelAccepted},");
+            sb.AppendLine($"  \"live_local_host_seat0_fallback_count\": {summary.LiveLocalHostSeat0FallbackCount},");
+            sb.AppendLine($"  \"live_local_host_seat0_soft_timeout_count\": {summary.LiveLocalHostSeat0SoftTimeoutCount},");
+            sb.AppendLine($"  \"live_local_host_seat0_auth_timeout_count\": {summary.LiveLocalHostSeat0AuthTimeoutCount},");
+            sb.AppendLine($"  \"live_local_host_seat0_rejected_count\": {summary.LiveLocalHostSeat0RejectedCount},");
             sb.AppendLine($"  \"frame_samples_count\": {summary.FrameSamplesCount},");
             sb.AppendLine($"  \"frame_p50_ms\": {summary.FrameTimeP50Ms.ToString("F3", CultureInfo.InvariantCulture)},");
             sb.AppendLine($"  \"frame_p95_ms\": {summary.FrameTimeP95Ms.ToString("F3", CultureInfo.InvariantCulture)},");
-            sb.AppendLine($"  \"frame_max_ms\": {summary.FrameTimeMaxMs.ToString("F3", CultureInfo.InvariantCulture)}");
+            sb.AppendLine($"  \"frame_max_ms\": {summary.FrameTimeMaxMs.ToString("F3", CultureInfo.InvariantCulture)},");
+            sb.AppendLine("  \"samples\": [");
+            List<M205SentisSampleReport> samples = summary.Samples ?? new List<M205SentisSampleReport>();
+            for (int i = 0; i < samples.Count; i++)
+            {
+                M205SentisSampleReport sr = samples[i];
+                string slotJson = sr.SelectedSlot.HasValue ? sr.SelectedSlot.Value.ToString(CultureInfo.InvariantCulture) : "null";
+                string comma = (i + 1 < samples.Count) ? "," : string.Empty;
+                sb.AppendLine(
+                    $"    {{\"sample_id\": {M205SentisJson.EscapeString(sr.SampleId)}, " +
+                    $"\"skip_model_inference\": {(sr.SkipModelInference ? "true" : "false")}, " +
+                    $"\"head\": {M205SentisJson.EscapeString(sr.Head)}, " +
+                    $"\"max_abs_diff_ordinary\": {sr.MaxAbsDiffOrdinary.ToString("G9", CultureInfo.InvariantCulture)}, " +
+                    $"\"max_abs_diff_cheat\": {sr.MaxAbsDiffCheat.ToString("G9", CultureInfo.InvariantCulture)}, " +
+                    $"\"max_abs_diff_value\": {sr.MaxAbsDiffValue.ToString("G9", CultureInfo.InvariantCulture)}, " +
+                    $"\"selected_slot\": {slotJson}, " +
+                    $"\"inactive_head_reason\": {M205SentisJson.EscapeString(sr.InactiveHeadReason)}, " +
+                    $"\"recovered_action_kind\": {M205SentisJson.EscapeString(sr.RecoveredActionKind)}, " +
+                    $"\"recovered_option_id\": {M205SentisJson.EscapeString(sr.RecoveredOptionId)}, " +
+                    $"\"passed\": {(sr.Passed ? "true" : "false")}}}{comma}");
+            }
+            sb.AppendLine("  ]");
             sb.AppendLine("}");
 
             byte[] utf8 = new UTF8Encoding(false).GetBytes(sb.ToString());
@@ -1205,7 +1431,108 @@ namespace Mahjong.Unity.AiPreflight
                 throw new InvalidOperationException("Window invalidation discard failed");
         }
 
-        private static async Task<(int WallAssigned, int Seat0ModelAccepted)> VerifyLiveLocalHostAsync(SentisModelInferenceSession session)
+        private static async Task<M205LatencyStats> BenchmarkSchedulerEvaluateAsync(
+            SentisModelInferenceSession session,
+            SampleCaseData[] validCases,
+            int benchmarkIterations,
+            AllocCounterProbe allocProbe)
+        {
+            var clock = new ControllableMonotonicClock(1_000L);
+            using var sched = new AiInferenceScheduler(session, clock, new AiInferenceSchedulerOptions
+            {
+                MaxConcurrentWorkers = 1,
+                MaxSoftBudgetMs = 30.0,
+                MinRemainingMsForInference = 15L,
+                SubmitReserveMs = 20.0,
+                ShutdownWaitTimeoutMs = 500,
+            });
+            double[] latencies = new double[benchmarkIterations];
+            int startTid = Thread.CurrentThread.ManagedThreadId;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            int gen0Before = GC.CollectionCount(0);
+            int gen1Before = GC.CollectionCount(1);
+            int gen2Before = GC.CollectionCount(2);
+            long memBefore = GC.GetTotalMemory(false);
+            long monoBefore = Profiler.GetMonoUsedSizeLong();
+            long allocBefore = allocProbe.CanUseThreadAllocatedBytes ? GC.GetAllocatedBytesForCurrentThread() : 0L;
+
+            for (int i = 0; i < benchmarkIterations; i++)
+            {
+                SampleCaseData c = validCases[i % validCases.Length];
+                long deadline = clock.MonotonicMillis + 60_000L;
+                if (c.IsOrdinary)
+                {
+                    AiObservation obs = CloneObservationWithDeadline(c.Observation, deadline);
+                    var cap = new TableAiObservationResult(TableAiObservationStatus.Captured, "", "", true, obs, default, 0L, c.EncodingContext);
+                    AiWindowBinding binding = AiWindowBinding.FromObservation(cap);
+                    var profile = CharacterAiProfile.CreateModel("m205-sched-bench", style: c.Style, modelVersion: session.ModelVersion);
+                    long t0 = Stopwatch.GetTimestamp();
+                    AiScheduledOrdinaryOutcome outc = await sched.EvaluateOrdinaryAsync(
+                        cap, binding, profile, o => o.LegalActions[0], CancellationToken.None);
+                    long t1 = Stopwatch.GetTimestamp();
+                    if (outc.Kind != AiScheduledDecisionKind.ModelSelected)
+                        throw new InvalidOperationException($"Scheduler benchmark ordinary failed at {i}: {outc.Kind}/{outc.ReasonCode}");
+                    latencies[i] = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
+                }
+                else
+                {
+                    AiCheatOpportunity opp = CloneOpportunityWithDeadline(c.Opportunity, deadline);
+                    var binding = new AiWindowBinding(
+                        "m205-sched-bench",
+                        opp.RoundId,
+                        opp.Seat,
+                        opp.IsOfferChoice ? AiEncodingWindowKind.CheatPaidOffer : AiEncodingWindowKind.CheatOptionalActivation,
+                        RoundPhase.CheatWindow,
+                        new StateVersion(checked((ulong)opp.StateVersion)),
+                        opp.ControlEpoch,
+                        default,
+                        0L,
+                        decisionId: opp.DecisionId,
+                        offerId: opp.OfferId,
+                        decisionDeadlineMillis: opp.DeadlineMillis);
+                    var policy = c.CheatPolicy ?? new AiCheatPolicy(enabled: true);
+                    var profile = CharacterAiProfile.CreateModel("m205-sched-bench", style: c.Style, cheatPolicy: policy, modelVersion: session.ModelVersion);
+                    long t0 = Stopwatch.GetTimestamp();
+                    AiScheduledCheatOutcome outc = await sched.EvaluateCheatAsync(
+                        opp, c.CheatVisibleContext, c.SpentThisRound, c.EncodingContext,
+                        binding, profile, policy, CancellationToken.None);
+                    long t1 = Stopwatch.GetTimestamp();
+                    if (outc.Kind != AiScheduledDecisionKind.ModelSelected)
+                        throw new InvalidOperationException($"Scheduler benchmark cheat failed at {i}: {outc.Kind}/{outc.ReasonCode}");
+                    latencies[i] = (t1 - t0) * 1000.0 / Stopwatch.Frequency;
+                }
+            }
+
+            long allocAfter = allocProbe.CanUseThreadAllocatedBytes ? GC.GetAllocatedBytesForCurrentThread() : -1L;
+            long monoAfter = Profiler.GetMonoUsedSizeLong();
+            long memAfter = GC.GetTotalMemory(false);
+            int gen0After = GC.CollectionCount(0);
+            int gen1After = GC.CollectionCount(1);
+            int gen2After = GC.CollectionCount(2);
+            int endTid = Thread.CurrentThread.ManagedThreadId;
+            long rawDelta = allocProbe.CanUseThreadAllocatedBytes
+                ? ProfiledAllocationBytes(allocAfter - allocBefore, benchmarkIterations, 0, "scheduler_evaluate")
+                : -1L;
+            if (!allocProbe.UseProfilerRecorder && startTid != endTid) rawDelta = -1;
+
+            return ComputeLatencyStats(
+                latencies,
+                allocProbe,
+                startTid,
+                endTid,
+                rawDelta,
+                memAfter - memBefore,
+                monoAfter - monoBefore,
+                gen0After - gen0Before,
+                gen1After - gen1Before,
+                gen2After - gen2Before,
+                benchmarkIterations);
+        }
+
+        private static async Task<(int WallAssigned, int Seat0TotalWindows, int Seat0ModelAccepted, int Seat0Fallback, int Seat0SoftTimeout, int Seat0AuthTimeout, int Seat0Rejected)>
+            VerifyLiveLocalHostAsync(SentisModelInferenceSession session)
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "m205-sentis-host-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
@@ -1277,11 +1604,16 @@ namespace Mahjong.Unity.AiPreflight
                 if (summary == null || !summary.Finished || !summary.WallConserved || summary.WallAssignedCount != 136)
                     throw new InvalidOperationException("Live Sentis LocalTableHost round failed conservation or did not finish.");
 
+                int seat0Total = observer.Windows.Count(w => w.Seat == 0);
                 int seat0Accepted = observer.Windows.Count(w => w.Seat == 0 && w.PolicyKind == "model" && w.AuthoritativeAccepted);
+                int seat0Fallback = observer.Windows.Count(w => w.Seat == 0 && w.IsFallback);
+                int seat0SoftTimeout = observer.Windows.Count(w => w.Seat == 0 && w.IsSoftTimeout);
+                int seat0AuthTimeout = observer.Windows.Count(w => w.Seat == 0 && w.IsAuthoritativeTimeout);
+                int seat0Rejected = observer.Windows.Count(w => w.Seat == 0 && w.IsRejected);
                 if (seat0Accepted <= 0)
                     throw new InvalidOperationException("Expected positive seat 0 model accepted windows.");
 
-                return (summary.WallAssignedCount, seat0Accepted);
+                return (summary.WallAssignedCount, seat0Total, seat0Accepted, seat0Fallback, seat0SoftTimeout, seat0AuthTimeout, seat0Rejected);
             }
             finally
             {
@@ -1798,6 +2130,7 @@ namespace Mahjong.Unity.AiPreflight
                 throw new InvalidOperationException("Reference identity comparison must not require the observer Seat field.");
 
             RunReferenceSchemaNegativeChecks();
+            RunManifestAndReferenceIdentityNegativeChecks();
 
             var referenceActions = new List<LegalActionOption>
             {
@@ -2341,6 +2674,244 @@ namespace Mahjong.Unity.AiPreflight
             if (request.result != UnityWebRequest.Result.Success)
                 throw new IOException($"Could not read packaged ONNX bytes ({request.result}): {path}: {request.error}");
             return request.downloadHandler.data;
+        }
+
+        internal static string ResolveOnnxArtifactFileName(JsonNode manifestRoot)
+        {
+            JsonNode onnxArtifactEl = manifestRoot.GetProperty("onnx_artifact");
+            string fileName = onnxArtifactEl.TryGetProperty("file", out JsonNode fileEl) && !fileEl.IsNull
+                ? fileEl.GetString()
+                : "mahjong_preflight_v1.onnx";
+            if (string.IsNullOrWhiteSpace(fileName) ||
+                Path.IsPathRooted(fileName) ||
+                !string.Equals(Path.GetFileName(fileName), fileName, StringComparison.Ordinal) ||
+                !fileName.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Unsafe or invalid onnx_artifact.file in manifest: {fileName}");
+            }
+            return fileName;
+        }
+
+        internal static void ValidateManifestAndReferenceIdentities(
+            JsonNode manifestRoot,
+            JsonNode samplesRoot,
+            JsonNode refRoot,
+            string actualSamplesSha,
+            string actualRefSha)
+        {
+            JsonNode contractEl = manifestRoot.GetProperty("contract");
+            string schemaVer = contractEl.GetProperty("schema_version").GetString();
+            int layoutVer = contractEl.GetProperty("layout_version").GetInt32();
+            int featureVer = contractEl.GetProperty("feature_version").GetInt32();
+            int capVer = contractEl.GetProperty("capability_contract_version").GetInt32();
+            if (!string.Equals(schemaVer, AiFeatureEncoder.SchemaVersion, StringComparison.Ordinal) ||
+                layoutVer != AiFeatureEncoder.LayoutVersion ||
+                featureVer != AiFeatureEncoder.FeatureVersion ||
+                capVer != AiFeatureEncoder.CapabilityContractVersion)
+            {
+                throw new InvalidOperationException(
+                    $"Model manifest contract mismatch: schema={schemaVer}, layout={layoutVer}, feature={featureVer}, capability={capVer}");
+            }
+
+            string purpose = manifestRoot.TryGetProperty("purpose", out JsonNode purposeEl) && purposeEl.Kind == JsonKind.String
+                ? purposeEl.GetString()
+                : null;
+            bool hasRulesetStr = contractEl.TryGetProperty("ruleset_version", out JsonNode rulesetStrEl);
+            bool hasRulesetNum = contractEl.TryGetProperty("ruleset_version_number", out JsonNode rulesetNumEl);
+            if (hasRulesetStr != hasRulesetNum)
+            {
+                throw new InvalidOperationException(
+                    $"Model manifest contract partial ruleset version fields (ruleset_version={hasRulesetStr}, ruleset_version_number={hasRulesetNum}).");
+            }
+            if (!hasRulesetStr && !hasRulesetNum)
+            {
+                bool isLegacyM205 = string.Equals(purpose, "preflight_random_weights_only", StringComparison.Ordinal) &&
+                                    !manifestRoot.TryGetProperty("source_checkpoint", out _);
+                if (!isLegacyM205)
+                {
+                    throw new InvalidOperationException(
+                        $"Model manifest contract missing required ruleset_version and ruleset_version_number for purpose='{purpose ?? "<missing>"}'.");
+                }
+            }
+            else
+            {
+                string rulesetStr = rulesetStrEl.Kind == JsonKind.String ? rulesetStrEl.GetString() : null;
+                int rulesetNum = rulesetNumEl.Kind == JsonKind.Number ? rulesetNumEl.GetInt32() : -1;
+                if (!string.Equals(rulesetStr, "v5-riichi-standard-1", StringComparison.Ordinal) ||
+                    rulesetNum != (int)ProtocolConstants.RulesetVersion)
+                {
+                    throw new InvalidOperationException(
+                        $"Model manifest ruleset version mismatch: ruleset_version='{rulesetStr ?? "<invalid>"}', ruleset_version_number={rulesetNum}");
+                }
+            }
+
+            string modelId = manifestRoot.GetProperty("model_id").GetString();
+            if (string.IsNullOrWhiteSpace(modelId))
+            {
+                throw new InvalidOperationException("Model manifest missing non-empty model_id.");
+            }
+
+            ResolveOnnxArtifactFileName(manifestRoot);
+
+            string expectedSamplesSha = contractEl.GetProperty("samples_sha256").GetString();
+            if (!string.Equals(expectedSamplesSha, actualSamplesSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"samples.v1.json SHA mismatch: expected={expectedSamplesSha}, actual={actualSamplesSha}");
+            }
+
+            string expectedRefSha = manifestRoot.GetProperty("reference_outputs").GetProperty("sha256").GetString();
+            if (!string.Equals(expectedRefSha, actualRefSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"reference_outputs.v1.json SHA mismatch: expected={expectedRefSha}, actual={actualRefSha}");
+            }
+
+            string expectedOnnxSha = manifestRoot.GetProperty("onnx_artifact").GetProperty("sha256").GetString();
+            string refModelId = refRoot.GetProperty("model_id").GetString();
+            string refModelSha = refRoot.GetProperty("model_sha256").GetString();
+            string refSamplesSha = refRoot.GetProperty("samples_sha256").GetString();
+            if (!string.Equals(refModelId, modelId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException($"Reference model_id mismatch: manifest={modelId}, reference={refModelId}");
+            }
+            if (!string.Equals(refModelSha, expectedOnnxSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Reference model_sha256 mismatch: manifest={expectedOnnxSha}, reference={refModelSha}");
+            }
+            if (!string.Equals(refSamplesSha, actualSamplesSha, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Reference samples_sha256 mismatch: samples={actualSamplesSha}, reference={refSamplesSha}");
+            }
+
+            int sampleCount = samplesRoot.GetProperty("samples").EnumerateArray().Count;
+            int refSampleCount = refRoot.GetProperty("samples").EnumerateArray().Count;
+            if (refSampleCount != sampleCount)
+            {
+                throw new InvalidOperationException($"Reference sample count mismatch: samples={sampleCount}, reference={refSampleCount}");
+            }
+            if (refRoot.TryGetProperty("sample_count", out JsonNode declaredCountEl) && !declaredCountEl.IsNull &&
+                declaredCountEl.GetInt32() != sampleCount)
+            {
+                throw new InvalidOperationException($"Reference declared sample_count mismatch: declared={declaredCountEl.GetInt32()}, samples={sampleCount}");
+            }
+        }
+
+        internal static void VerifyOnnxBytesAgainstManifest(byte[] onnxBytes, JsonNode manifestRoot)
+        {
+            if (onnxBytes == null) throw new ArgumentNullException(nameof(onnxBytes));
+            JsonNode onnxArtifactEl = manifestRoot.GetProperty("onnx_artifact");
+            if (onnxArtifactEl.TryGetProperty("size_bytes", out JsonNode sizeEl) && !sizeEl.IsNull)
+            {
+                long expectedSize = sizeEl.GetInt64();
+                if (onnxBytes.LongLength != expectedSize)
+                {
+                    throw new InvalidOperationException(
+                        $"ONNX artifact byte length mismatch: expected={expectedSize}, actual={onnxBytes.LongLength}");
+                }
+            }
+            string expectedSha = onnxArtifactEl.GetProperty("sha256").GetString();
+            VerifyOnnxSha(onnxBytes, expectedSha);
+        }
+
+        public static void RunManifestAndReferenceIdentityNegativeChecks()
+        {
+            byte[] dummyOnnx = new byte[] { 1, 2, 3, 4 };
+            string dummyOnnxSha = Sha256Bytes(dummyOnnx);
+            const string dummySamplesSha = "1111111111111111111111111111111111111111111111111111111111111111";
+            const string dummyRefSha = "2222222222222222222222222222222222222222222222222222222222222222";
+
+            string MakeManifest(
+                string modelId = "mahjong-l1-bc-short-v1",
+                string purpose = "l1_no_cheat_bc_short_train_cpu",
+                string onnxFile = "mahjong_l1_bc_v1.onnx",
+                long onnxBytes = 4,
+                string onnxSha = null,
+                string samplesSha = dummySamplesSha,
+                string refSha = dummyRefSha,
+                int layoutVer = 1,
+                string rulesetBlock = ",\"ruleset_version\":\"v5-riichi-standard-1\",\"ruleset_version_number\":1")
+            {
+                onnxSha ??= dummyOnnxSha;
+                return "{" +
+                    $"\"model_id\":{M205SentisJson.EscapeString(modelId)}," +
+                    $"\"purpose\":{M205SentisJson.EscapeString(purpose)}," +
+                    "\"contract\":{" +
+                        "\"schema_version\":\"ai-tensor-contract-v1\"," +
+                        $"\"layout_version\":{layoutVer},\"feature_version\":1,\"capability_contract_version\":1," +
+                        $"\"samples_sha256\":{M205SentisJson.EscapeString(samplesSha)}" + rulesetBlock +
+                    "}," +
+                    "\"onnx_artifact\":{" +
+                        $"\"file\":{M205SentisJson.EscapeString(onnxFile)}," +
+                        $"\"size_bytes\":{onnxBytes}," +
+                        $"\"sha256\":{M205SentisJson.EscapeString(onnxSha)}" +
+                    "}," +
+                    "\"reference_outputs\":{" +
+                        $"\"sha256\":{M205SentisJson.EscapeString(refSha)}" +
+                    "}" +
+                "}";
+            }
+
+            string MakeRef(
+                string modelId = "mahjong-l1-bc-short-v1",
+                string modelSha = null,
+                string samplesSha = dummySamplesSha,
+                int sampleCount = 1)
+            {
+                modelSha ??= dummyOnnxSha;
+                return "{" +
+                    $"\"model_id\":{M205SentisJson.EscapeString(modelId)}," +
+                    $"\"model_sha256\":{M205SentisJson.EscapeString(modelSha)}," +
+                    $"\"samples_sha256\":{M205SentisJson.EscapeString(samplesSha)}," +
+                    $"\"sample_count\":{sampleCount}," +
+                    "\"samples\":[{}]" +
+                "}";
+            }
+
+            JsonNode samples = M205SentisJson.Parse("{\"samples\":[{}]}");
+            JsonNode validManifest = M205SentisJson.Parse(MakeManifest());
+            JsonNode validRef = M205SentisJson.Parse(MakeRef());
+            ValidateManifestAndReferenceIdentities(validManifest, samples, validRef, dummySamplesSha, dummyRefSha);
+            VerifyOnnxBytesAgainstManifest(dummyOnnx, validManifest);
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                validManifest, samples, M205SentisJson.Parse(MakeRef(modelId: "mahjong-preflight-small-fp32-v1")), dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject reference model_id mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                validManifest, samples, M205SentisJson.Parse(MakeRef(modelSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject reference model_sha256 mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                validManifest, samples, M205SentisJson.Parse(MakeRef(samplesSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")), dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject reference samples_sha256 mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                validManifest, samples, validRef, dummySamplesSha, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")))
+                throw new InvalidOperationException("Failed to reject reference_outputs.v1.json SHA mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                M205SentisJson.Parse(MakeManifest(layoutVer: 2)), samples, validRef, dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject contract layout_version mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                M205SentisJson.Parse(MakeManifest(rulesetBlock: ",\"ruleset_version\":\"v5-riichi-standard-2\",\"ruleset_version_number\":2")),
+                samples, validRef, dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject ruleset version mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                M205SentisJson.Parse(MakeManifest(rulesetBlock: string.Empty)),
+                samples, validRef, dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject missing ruleset on non-legacy trained manifest.");
+
+            if (!AssertThrowsInvalidOp(() => ValidateManifestAndReferenceIdentities(
+                M205SentisJson.Parse(MakeManifest(onnxFile: "../evil.onnx")),
+                samples, validRef, dummySamplesSha, dummyRefSha)))
+                throw new InvalidOperationException("Failed to reject unsafe onnx_artifact.file path.");
+
+            if (!AssertThrowsInvalidOp(() => VerifyOnnxBytesAgainstManifest(new byte[] { 1, 2, 3 }, validManifest)))
+                throw new InvalidOperationException("Failed to reject ONNX byte size mismatch.");
+
+            if (!AssertThrowsInvalidOp(() => VerifyOnnxBytesAgainstManifest(new byte[] { 1, 2, 3, 9 }, validManifest)))
+                throw new InvalidOperationException("Failed to reject ONNX byte SHA mismatch.");
         }
 
         internal static void VerifyOnnxSha(byte[] bytes, string expectedSha)
