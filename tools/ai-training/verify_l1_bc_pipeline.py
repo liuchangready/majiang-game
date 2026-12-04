@@ -155,6 +155,8 @@ def run_negative_suite(
             m["shards"].append(sm_dup)
             m["counts"]["total_samples"] += int(sm_dup["sample_count"])
             m["counts"]["bc_eligible_samples"] += int(sm_dup["bc_eligible_count"])
+            m["split_spec"]["split_counts"][other]["samples"] += int(sm_dup["sample_count"])
+            m["split_spec"]["split_counts"][other]["bc_eligible"] += int(sm_dup["bc_eligible_count"])
         _rewrite_manifest_no_sha_txt(d3, _cross_leak)
         p3 = _run_cmd([str(python_exe), str(train_script), "--dataset-dir", str(d3), "--output-dir", str(tmp / "out3"), "--max-steps", "1"], repo_root)
         results.append(_assert_rejected("dataset_cross_split_group_leakage", p3, ("CROSS_SPLIT_GROUP_LEAKAGE", "SPLIT_ASSIGNMENT_MISMATCH")))
@@ -252,22 +254,30 @@ def run_negative_suite(
             "import export_l1_bc_onnx as export\n"
             "torch.set_num_threads(1)\n"
             "ckpt = torch.load(sys.argv[2], map_location='cpu', weights_only=False)\n"
-            "for k in ('ord_scorer.weight', 'ord_scorer.bias'):\n"
-            "    ckpt['model_state_dict'][k] *= 1e-4\n"
-            "ckpt_path = Path(sys.argv[3])\n"
-            "torch.save(ckpt, ckpt_path)\n"
             "samples_path = Path(sys.argv[4])\n"
             "sample = json.loads(samples_path.read_text(encoding='utf-8'))['samples'][0]\n"
             "inputs = tuple(torch.from_numpy(export.decode_sample_tensor(sample['expected_tensors'][n])[None, ...].copy()) for n, _ in export.INPUT_SPECS)\n"
+            "net_pre = export.MahjongPreflightSmallNet()\n"
+            "net_pre.load_state_dict(ckpt['model_state_dict'])\n"
+            "net_pre.eval()\n"
+            "with torch.no_grad():\n"
+            "    pre_logits = net_pre(*inputs)[0][0].numpy()\n"
+            "active = np.flatnonzero(inputs[2][0].numpy())\n"
+            "pre_scores = sorted(active, key=lambda idx: pre_logits[idx], reverse=True)\n"
+            "pre_gap = float(pre_logits[int(pre_scores[0])] - pre_logits[int(pre_scores[1])])\n"
+            "scale = min(1e-4, 2.5e-5 / max(pre_gap, 1e-6))\n"
+            "for k in ('ord_scorer.weight', 'ord_scorer.bias'):\n"
+            "    ckpt['model_state_dict'][k] *= scale\n"
+            "ckpt_path = Path(sys.argv[3])\n"
+            "torch.save(ckpt, ckpt_path)\n"
             "net = export.MahjongPreflightSmallNet()\n"
             "net.load_state_dict(ckpt['model_state_dict'])\n"
             "net.eval()\n"
             "with torch.no_grad():\n"
             "    logits = net(*inputs)[0][0].numpy()\n"
-            "active = np.flatnonzero(inputs[2][0].numpy())\n"
             "scores = sorted(active, key=lambda idx: logits[idx], reverse=True)\n"
             "first, second = int(scores[0]), int(scores[1])\n"
-            "assert 0 < logits[first] - logits[second] < 5e-5\n"
+            "assert 0 < logits[first] - logits[second] < 5e-5, f'gap={logits[first] - logits[second]}'\n"
             "real_export = export.export_onnx_bytes\n"
             "slot_offset = (torch.arange(48) == second).to(torch.float32) * 5e-5\n"
             "def drifted_export(model, opset):\n"
