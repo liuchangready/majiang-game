@@ -41,6 +41,11 @@ internal static class Program
             return await OnnxPairedSelfTest.RunAsync().ConfigureAwait(false);
         }
 
+        if (args.Length == 1 && args[0] == "--self-test-export-coordinator")
+        {
+            return await ExportOrderCoordinator.RunSelfTestAsync().ConfigureAwait(false);
+        }
+
         if (args.Length >= 1 && args[0] == "--preflight-onnx")
         {
             return await RunOnnxPreflightAsync(args).ConfigureAwait(false);
@@ -107,12 +112,13 @@ internal static class Program
             "  CheatAiBatchRunner --rounds N [--seed N] [--output DIR] [--round-timeout-seconds N] [--overall-timeout-minutes N] [--seat-profiles P0,P1,P2,P3] [--disable-ai-cheats]\n" +
             "  CheatAiBatchRunner --plan-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--output DIR]\n" +
             "  CheatAiBatchRunner --run-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--opponent-profile ID] [--character-ids C0,C1,C2,C3] [--ruleset-version V] [--max-spend-per-round M] [--reserve-points R] [--disable-ai-cheats] [--model-dir DIR | --model-manifest FILE] [--onnx-model FILE] [--contract-manifest FILE] [--onnx-intra-op-threads N] [--onnx-inter-op-threads N] [--round-timeout-seconds N | --round-timeout-ms MS] [--overall-timeout-minutes N | --overall-timeout-ms MS] [--preregistration-path FILE] [--preregistration-sha256 HEX] [--output DIR]\n" +
-            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1]\n" +
+            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1] [--export-workers N]\n" +
             "  CheatAiBatchRunner --export-dataset --export-contract-samples FILE --output DIR\n" +
             "  CheatAiBatchRunner --export-dataset --export-ppo-fixture --output DIR [--seed N]\n" +
             "  CheatAiBatchRunner --preflight-onnx --output DIR [--model-dir DIR] [--samples-path FILE] [--iterations N]\n" +
             "  CheatAiBatchRunner --self-test-paired-statistics\n" +
-            "  CheatAiBatchRunner --self-test-onnx-paired");
+            "  CheatAiBatchRunner --self-test-onnx-paired\n" +
+            "  CheatAiBatchRunner --self-test-export-coordinator");
     }
 
     private static async Task<int> RunOnnxPreflightAsync(string[] args)
@@ -332,11 +338,24 @@ internal static class Program
         string tempRoundsRoot = Path.Combine(Path.GetTempPath(), "mahjong-ds-paired-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture));
         Directory.CreateDirectory(tempRoundsRoot);
         using var cancellation = new CancellationTokenSource(options.EffectiveOverallTimeout);
+        var stopwatch = Stopwatch.StartNew();
+        int totalLegs = options.RunPairs * 8;
+        int completedLegs = 0;
 
         try
         {
             using (exporter)
             {
+                using var heartbeat = new Timer(
+                    _ =>
+                    {
+                        Console.WriteLine(
+                            "heartbeat stage=export-paired elapsed=" + stopwatch.Elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) +
+                            " completed=" + Volatile.Read(ref completedLegs) + "/" + totalLegs);
+                    },
+                    null,
+                    TimeSpan.FromSeconds(30),
+                    TimeSpan.FromSeconds(30));
                 for (int pairIndex = 1; pairIndex <= options.RunPairs; pairIndex++)
                 {
                     ulong pairSeed = PairedRunPlan.DerivePairSeed(options.Seed, pairIndex);
@@ -431,11 +450,14 @@ internal static class Program
                                 conserved: true,
                                 collector: collector,
                                 authorizedSeats: authSeats);
+                            Interlocked.Increment(ref completedLegs);
                         }
                     }
                 }
 
-                DatasetPublishResult published = exporter.CommitAndPublish();
+                heartbeat.Change(Timeout.Infinite, Timeout.Infinite);
+                cancellation.Token.ThrowIfCancellationRequested();
+                DatasetPublishResult published = exporter.CommitAndPublish(cancellation.Token);
                 PrintDatasetPublishSummary("paired-localhost", published);
                 return 0;
             }
@@ -505,75 +527,99 @@ internal static class Program
         string tempRoundsRoot = Path.Combine(Path.GetTempPath(), "mahjong-ds-rounds-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture));
         Directory.CreateDirectory(tempRoundsRoot);
         using var cancellation = new CancellationTokenSource(options.EffectiveOverallTimeout);
+        var stopwatch = Stopwatch.StartNew();
+        int rotationCount = options.PairedRotations ? 4 : 1;
+        long totalEpisodesLong = (long)options.Rounds * rotationCount;
+        if (totalEpisodesLong <= 0 || totalEpisodesLong > int.MaxValue)
+        {
+            Console.Error.WriteLine($"ERROR: rounds * rotations ({options.Rounds} * {rotationCount} = {totalEpisodesLong}) exceeds supported range.");
+            return 2;
+        }
+        int totalEpisodes = checked((int)totalEpisodesLong);
+        int workers = Math.Min(options.ExportWorkers, Math.Max(1, totalEpisodes));
+        int completedEpisodes = 0;
 
         try
         {
             using (exporter)
             {
-                int rotationCount = options.PairedRotations ? 4 : 1;
-                for (int index = 1; index <= options.Rounds; index++)
+                using var heartbeat = new Timer(
+                    _ =>
+                    {
+                        Console.WriteLine(
+                            "heartbeat stage=export-rounds elapsed=" + stopwatch.Elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture) +
+                            " completed=" + Volatile.Read(ref completedEpisodes) + "/" + totalEpisodes +
+                            " workers=" + workers);
+                    },
+                    null,
+                    TimeSpan.FromSeconds(30),
+                    TimeSpan.FromSeconds(30));
+
+                async Task<(string EpisodeId, string GroupId, string PairId, int RotationIndex, string BaseSeedHex, string[] SeatSeedHexes, LocalRoundSummary Summary, DatasetEpisodeCollector Collector, bool[] AuthSeats)> RunOneRoundAsync(int jobIdx, CancellationToken ct)
                 {
+                    int index = (jobIdx / rotationCount) + 1;
+                    int rotation = jobIdx % rotationCount;
                     ulong roundBaseSeed = options.Seed + (ulong)index * 0x9E3779B97F4A7C15UL;
                     string groupId = "base-0x" + roundBaseSeed.ToString("X16", CultureInfo.InvariantCulture);
 
-                    for (int rotation = 0; rotation < rotationCount; rotation++)
+                    ct.ThrowIfCancellationRequested();
+                    ulong effectiveSeed = options.PairedRotations
+                        ? PairedRunPlan.DeriveRotationSeed(roundBaseSeed, rotation)
+                        : roundBaseSeed;
+                    ulong shuffleSeed = PairedRunPlan.DeriveShuffleSeed(effectiveSeed);
+                    ulong strategyBase = PairedRunPlan.DeriveStrategyBaseSeed(effectiveSeed);
+                    bool[] authSeats = targetSeatOnly
+                        ? Enumerable.Range(0, 4).Select(s => s == rotation).ToArray()
+                        : (fixedAuthorized ?? new[] { true, true, true, true });
+
+                    var seatSeeds = new ulong[4];
+                    var seatProfiles = new CharacterAiProfile[4];
+                    var charIds = new string[4];
+                    for (int seat = 0; seat < 4; seat++)
                     {
-                        cancellation.Token.ThrowIfCancellationRequested();
-                        ulong effectiveSeed = options.PairedRotations
-                            ? PairedRunPlan.DeriveRotationSeed(roundBaseSeed, rotation)
-                            : roundBaseSeed;
-                        ulong shuffleSeed = PairedRunPlan.DeriveShuffleSeed(effectiveSeed);
-                        ulong strategyBase = PairedRunPlan.DeriveStrategyBaseSeed(effectiveSeed);
-                        bool[] authSeats = targetSeatOnly
-                            ? Enumerable.Range(0, 4).Select(s => s == rotation).ToArray()
-                            : (fixedAuthorized ?? new[] { true, true, true, true });
+                        int srcIdx = (seat - rotation + 4) % 4;
+                        seatSeeds[seat] = PairedRunPlan.DeriveSeatStrategySeed(effectiveSeed, seat);
+                        seatProfiles[seat] = BuildSeatProfile(
+                            baseProfiles[srcIdx],
+                            seatSeeds[seat],
+                            options.MaxSpendPerRound,
+                            options.ReservePoints,
+                            options.DisableAiCheats);
+                        charIds[seat] = options.CharacterIds[srcIdx];
+                    }
 
-                        var seatSeeds = new ulong[4];
-                        var seatProfiles = new CharacterAiProfile[4];
-                        var charIds = new string[4];
-                        for (int seat = 0; seat < 4; seat++)
+                    string roomId = "ds-" + index.ToString("D4", CultureInfo.InvariantCulture) + "-r" + rotation.ToString(CultureInfo.InvariantCulture);
+                    string saveDir = Path.Combine(tempRoundsRoot, roomId);
+                    Directory.CreateDirectory(saveDir);
+
+                    var collector = new DatasetEpisodeCollector();
+                    var environment = new DeterministicEnvironment(shuffleSeed);
+                    var hostOptions = new LocalTableHostOptions
+                    {
+                        SaveDirectory = saveDir,
+                        RoomId = roomId,
+                        RulesetVersion = options.RulesetVersion,
+                        OwnerInstanceId = "cheat-ai-dataset-exporter",
+                        LeaseDuration = TimeSpan.FromMinutes(10),
+                        AutoFlushInterval = TimeSpan.FromMilliseconds(250),
+                        Environment = environment.Create(),
+                        SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>()),
+                        CharacterIds = charIds,
+                        Ai = new LocalAiOptions
                         {
-                            int srcIdx = (seat - rotation + 4) % 4;
-                            seatSeeds[seat] = PairedRunPlan.DeriveSeatStrategySeed(effectiveSeed, seat);
-                            seatProfiles[seat] = BuildSeatProfile(
-                                baseProfiles[srcIdx],
-                                seatSeeds[seat],
-                                options.MaxSpendPerRound,
-                                options.ReservePoints,
-                                options.DisableAiCheats);
-                            charIds[seat] = options.CharacterIds[srcIdx];
-                        }
+                            Seed = strategyBase,
+                            SeatProfiles = seatProfiles,
+                        },
+                        AiDatasetObserver = collector,
+                        AiDatasetAuthorizedSeats = authSeats,
+                    };
 
-                        string roomId = "ds-" + index.ToString("D4", CultureInfo.InvariantCulture) + "-r" + rotation.ToString(CultureInfo.InvariantCulture);
-                        string saveDir = Path.Combine(tempRoundsRoot, roomId);
-                        Directory.CreateDirectory(saveDir);
-
-                        var collector = new DatasetEpisodeCollector();
-                        var environment = new DeterministicEnvironment(shuffleSeed);
-                        var hostOptions = new LocalTableHostOptions
-                        {
-                            SaveDirectory = saveDir,
-                            RoomId = roomId,
-                            RulesetVersion = options.RulesetVersion,
-                            OwnerInstanceId = "cheat-ai-dataset-exporter",
-                            LeaseDuration = TimeSpan.FromMinutes(10),
-                            AutoFlushInterval = TimeSpan.FromMilliseconds(250),
-                            Environment = environment.Create(),
-                            SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>()),
-                            CharacterIds = charIds,
-                            Ai = new LocalAiOptions
-                            {
-                                Seed = strategyBase,
-                                SeatProfiles = seatProfiles,
-                            },
-                            AiDatasetObserver = collector,
-                            AiDatasetAuthorizedSeats = authSeats,
-                        };
-
+                    try
+                    {
                         LocalRoundSummary? summary = null;
-                        await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(hostOptions, cancellation.Token).ConfigureAwait(false))
+                        await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(hostOptions, ct).ConfigureAwait(false))
                         {
-                            using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                            using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                             roundTimeout.CancelAfter(options.EffectiveRoundTimeout);
                             summary = await WaitForTerminalAsync(saveDir, roundTimeout.Token).ConfigureAwait(false);
                         }
@@ -588,28 +634,55 @@ internal static class Program
                                          summary.FinalScores.Sum(score => (decimal)score) + (decimal)summary.RemainingRiichiSticks * 1000m == 100_000m;
                         if (!conserved)
                         {
-                            Console.Error.WriteLine($"ERROR: round invariant failed on {roomId}; dataset was not published.");
-                            return 1;
+                            throw new InvalidOperationException($"round invariant failed on {roomId}; dataset was not published.");
                         }
 
                         string episodeId = !string.IsNullOrWhiteSpace(summary!.RoundId) ? summary.RoundId : roomId;
-                        exporter.AddEpisode(
-                            episodeId: episodeId,
-                            groupId: groupId,
-                            provenance: "real-localhost-rounds",
-                            pairId: "round-" + index.ToString("D4", CultureInfo.InvariantCulture),
-                            rotationIndex: rotation,
-                            leg: "rounds",
-                            baseSeedHex: "0x" + roundBaseSeed.ToString("X16", CultureInfo.InvariantCulture),
-                            seatSeedHexes: seatSeeds.Select(s => "0x" + s.ToString("X16", CultureInfo.InvariantCulture)).ToArray(),
-                            summary: summary,
-                            conserved: true,
-                            collector: collector,
-                            authorizedSeats: authSeats);
+                        Interlocked.Increment(ref completedEpisodes);
+                        return (
+                            episodeId,
+                            groupId,
+                            "round-" + index.ToString("D4", CultureInfo.InvariantCulture),
+                            rotation,
+                            "0x" + roundBaseSeed.ToString("X16", CultureInfo.InvariantCulture),
+                            seatSeeds.Select(s => "0x" + s.ToString("X16", CultureInfo.InvariantCulture)).ToArray(),
+                            summary,
+                            collector,
+                            authSeats);
+                    }
+                    finally
+                    {
+                        try { Directory.Delete(saveDir, recursive: true); }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
                     }
                 }
 
-                DatasetPublishResult published = exporter.CommitAndPublish();
+                await ExportOrderCoordinator.RunOrderedAsync(
+                    totalItems: totalEpisodes,
+                    maxWorkers: workers,
+                    runItemAsync: RunOneRoundAsync,
+                    consumeOrdered: (_, res) =>
+                    {
+                        exporter.AddEpisode(
+                            episodeId: res.EpisodeId,
+                            groupId: res.GroupId,
+                            provenance: "real-localhost-rounds",
+                            pairId: res.PairId,
+                            rotationIndex: res.RotationIndex,
+                            leg: "rounds",
+                            baseSeedHex: res.BaseSeedHex,
+                            seatSeedHexes: res.SeatSeedHexes,
+                            summary: res.Summary,
+                            conserved: true,
+                            collector: res.Collector,
+                            authorizedSeats: res.AuthSeats);
+                    },
+                    cancellationToken: cancellation.Token).ConfigureAwait(false);
+
+                heartbeat.Change(Timeout.Infinite, Timeout.Infinite);
+                cancellation.Token.ThrowIfCancellationRequested();
+                DatasetPublishResult published = exporter.CommitAndPublish(cancellation.Token);
                 PrintDatasetPublishSummary(options.PairedRotations ? "rounds-rotated-localhost" : "rounds-localhost", published);
                 return 0;
             }
@@ -617,6 +690,11 @@ internal static class Program
         catch (OperationCanceledException)
         {
             Console.Error.WriteLine("ERROR: dataset rounds export timed out or was cancelled; output was not published.");
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("ERROR: " + ex.Message);
             return 1;
         }
         finally
@@ -2781,6 +2859,7 @@ internal static class Program
         public bool PairedRotations { get; private set; }
         public string AuthorizedSeatsArg { get; private set; } = "all";
         public int ShardMaxSamples { get; private set; } = 4096;
+        public int ExportWorkers { get; private set; } = 1;
         public double TrainRatio { get; private set; } = 0.8;
         public double ValRatio { get; private set; } = 0.1;
         public double TestRatio { get; private set; } = 0.1;
@@ -2980,6 +3059,11 @@ internal static class Program
                             return null;
                         options.ShardMaxSamples = maxSamples;
                         break;
+                    case "--export-workers":
+                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int exportWorkers) || exportWorkers < 1 || exportWorkers > 64)
+                            return null;
+                        options.ExportWorkers = exportWorkers;
+                        break;
                     case "--split-ratios":
                         string[] ratioParts = value.Split(',', StringSplitOptions.None);
                         if (ratioParts.Length != 3 ||
@@ -3061,6 +3145,8 @@ internal static class Program
 
             if (options.RunPairs > 0)
             {
+                if ((long)options.RunPairs * 8L > int.MaxValue)
+                    return null;
                 if (options.HasRoundsOption || options.HasSeatProfilesOption)
                     return null;
                 if (!options.HasCandidateProfileOption)
@@ -3068,7 +3154,12 @@ internal static class Program
                 if (!options.HasControlProfileOption)
                     options.ControlProfile = LocalAiProfiles.RandomCheatBasic;
             }
-            else if (options.PlanPairs == 0)
+            else if (options.PlanPairs > 0)
+            {
+                if ((long)options.PlanPairs * 8L > int.MaxValue)
+                    return null;
+            }
+            else
             {
                 if (options.HasCandidateProfileOption || options.HasControlProfileOption ||
                     options.HasOpponentProfileOption || options.HasPreregOption)
@@ -3080,6 +3171,14 @@ internal static class Program
                 if (string.IsNullOrWhiteSpace(options.OutputDirectory))
                 {
                     return null;
+                }
+                if (options.RunPairs == 0 && string.IsNullOrEmpty(options.ExportContractSamplesPath) && !options.ExportPpoFixture)
+                {
+                    long totalEpisodes = (long)options.Rounds * (options.PairedRotations ? 4L : 1L);
+                    if (totalEpisodes <= 0 || totalEpisodes > int.MaxValue)
+                    {
+                        return null;
+                    }
                 }
             }
             else if (string.IsNullOrEmpty(options.OutputDirectory))
@@ -3426,5 +3525,316 @@ internal static class Program
         public string ReceiptStatus { get; set; } = string.Empty;
         public bool Replayed { get; set; }
         public bool IsDefaultResolution { get; set; }
+    }
+
+    internal static class ExportOrderCoordinator
+    {
+        public sealed record ExecutionStats(int LaunchedCount, int WhenAnyWaitCount);
+
+        public static async Task<ExecutionStats> RunOrderedAsync<T>(
+            int totalItems,
+            int maxWorkers,
+            Func<int, CancellationToken, Task<T>> runItemAsync,
+            Action<int, T> consumeOrdered,
+            CancellationToken cancellationToken)
+        {
+            if (totalItems < 0) throw new ArgumentOutOfRangeException(nameof(totalItems));
+            if (maxWorkers < 1) throw new ArgumentOutOfRangeException(nameof(maxWorkers));
+            if (totalItems == 0) return new ExecutionStats(0, 0);
+
+            int workers = Math.Min(maxWorkers, totalItems);
+            var activeTasks = new Dictionary<int, Task<T>>(workers);
+            var completedResults = new Dictionary<int, T>();
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+            int nextLaunch = 0;
+            int nextFlush = 0;
+            int whenAnyWaits = 0;
+
+            try
+            {
+                while (nextFlush < totalItems)
+                {
+                    linkedCts.Token.ThrowIfCancellationRequested();
+
+                    while (completedResults.Remove(nextFlush, out T? readyItem))
+                    {
+                        linkedCts.Token.ThrowIfCancellationRequested();
+                        consumeOrdered(nextFlush, readyItem);
+                        nextFlush++;
+                    }
+
+                    if (nextFlush >= totalItems)
+                    {
+                        break;
+                    }
+
+                    while (nextLaunch < totalItems &&
+                           activeTasks.Count < workers &&
+                           (nextLaunch - nextFlush) < (workers * 2))
+                    {
+                        linkedCts.Token.ThrowIfCancellationRequested();
+                        int jobIdx = nextLaunch++;
+                        activeTasks[jobIdx] = Task.Run(() => runItemAsync(jobIdx, linkedCts.Token), linkedCts.Token);
+                    }
+
+                    if (activeTasks.Count == 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"ExportOrderCoordinator stalled with no active tasks at index {nextFlush}/{totalItems}.");
+                    }
+
+                    whenAnyWaits++;
+                    Task<T> finished = await Task.WhenAny(activeTasks.Values).ConfigureAwait(false);
+                    int finishedIdx = -1;
+                    foreach (KeyValuePair<int, Task<T>> kvp in activeTasks)
+                    {
+                        if (ReferenceEquals(kvp.Value, finished))
+                        {
+                            finishedIdx = kvp.Key;
+                            break;
+                        }
+                    }
+
+                    if (finishedIdx < 0)
+                    {
+                        throw new InvalidOperationException("Completed task missing from activeTasks.");
+                    }
+
+                    activeTasks.Remove(finishedIdx);
+                    T result = await finished.ConfigureAwait(false);
+                    completedResults[finishedIdx] = result;
+                }
+
+                linkedCts.Token.ThrowIfCancellationRequested();
+                return new ExecutionStats(nextLaunch, whenAnyWaits);
+            }
+            catch
+            {
+                try { linkedCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+
+                if (activeTasks.Count > 0)
+                {
+                    await Task.WhenAll(activeTasks.Values.Select(ObserveAndIgnoreAsync)).ConfigureAwait(false);
+                }
+
+                throw;
+            }
+        }
+
+        private static async Task ObserveAndIgnoreAsync<T>(Task<T> task)
+        {
+            try
+            {
+                await task.ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
+        public static async Task<int> RunSelfTestAsync()
+        {
+            // 1. Slow-head / full-window / remaining-items (> 2*workers) non-spin verification (D-2-01)
+            var headGate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var index3Done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var consumed = new List<int>();
+            int activeCount = 0;
+            int maxActiveObserved = 0;
+            int maxLaunchedMinusConsumed = 0;
+            var runTask = RunOrderedAsync<int>(
+                totalItems: 7,
+                maxWorkers: 2,
+                runItemAsync: async (idx, ct) =>
+                {
+                    int curActive = Interlocked.Increment(ref activeCount);
+                    while (true)
+                    {
+                        int prev = Volatile.Read(ref maxActiveObserved);
+                        if (curActive <= prev || Interlocked.CompareExchange(ref maxActiveObserved, curActive, prev) == prev)
+                            break;
+                    }
+                    int winSpan = (idx + 1) - consumed.Count;
+                    if (winSpan > Volatile.Read(ref maxLaunchedMinusConsumed))
+                    {
+                        Volatile.Write(ref maxLaunchedMinusConsumed, winSpan);
+                    }
+                    try
+                    {
+                        if (idx == 0)
+                        {
+                            return await headGate.Task.WaitAsync(ct).ConfigureAwait(false);
+                        }
+                        if (idx == 3)
+                        {
+                            index3Done.TrySetResult(true);
+                        }
+                        return idx;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref activeCount);
+                    }
+                },
+                consumeOrdered: (_, val) => consumed.Add(val),
+                cancellationToken: CancellationToken.None);
+
+            await index3Done.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await Task.Delay(150).ConfigureAwait(false);
+            if (runTask.IsCompleted)
+            {
+                Console.Error.WriteLine("FAIL: RunOrderedAsync finished before slow head completed.");
+                return 1;
+            }
+            if (consumed.Count != 0)
+            {
+                Console.Error.WriteLine("FAIL: out-of-order flush while head 0 was blocked: " + string.Join(",", consumed));
+                return 1;
+            }
+
+            headGate.TrySetResult(0);
+            ExecutionStats stats1 = await runTask.ConfigureAwait(false);
+            if (!consumed.SequenceEqual(new[] { 0, 1, 2, 3, 4, 5, 6 }))
+            {
+                Console.Error.WriteLine("FAIL: out-of-order or incomplete consumption: " + string.Join(",", consumed));
+                return 1;
+            }
+            if (stats1.WhenAnyWaitCount > 7)
+            {
+                Console.Error.WriteLine($"FAIL: busy-spin detected in ExportOrderCoordinator: waits={stats1.WhenAnyWaitCount}");
+                return 1;
+            }
+            if (maxActiveObserved > 2)
+            {
+                Console.Error.WriteLine($"FAIL: bounded worker limit exceeded: maxActive={maxActiveObserved} > 2");
+                return 1;
+            }
+
+            // 2. Worker exception triggers cancel + full worker drain before return
+            int launched2 = 0;
+            int drained2 = 0;
+            try
+            {
+                await RunOrderedAsync<int>(
+                    totalItems: 6,
+                    maxWorkers: 3,
+                    runItemAsync: async (idx, ct) =>
+                    {
+                        Interlocked.Increment(ref launched2);
+                        try
+                        {
+                            if (idx == 1)
+                            {
+                                throw new InvalidOperationException("worker-boom");
+                            }
+                            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                            return idx;
+                        }
+                        finally
+                        {
+                            await Task.Delay(30, CancellationToken.None).ConfigureAwait(false);
+                            Interlocked.Increment(ref drained2);
+                        }
+                    },
+                    consumeOrdered: (_, _) => { },
+                    cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                Console.Error.WriteLine("FAIL: expected worker-boom exception.");
+                return 1;
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "worker-boom")
+            {
+                if (Volatile.Read(ref drained2) != Volatile.Read(ref launched2))
+                {
+                    Console.Error.WriteLine($"FAIL: worker-boom returned before full drain: drained={drained2} launched={launched2}");
+                    return 1;
+                }
+            }
+
+            // 3. Consumer (AddEpisode) exception triggers cancel + full worker drain before return
+            int launched3 = 0;
+            int drained3 = 0;
+            try
+            {
+                await RunOrderedAsync<int>(
+                    totalItems: 6,
+                    maxWorkers: 3,
+                    runItemAsync: async (idx, ct) =>
+                    {
+                        Interlocked.Increment(ref launched3);
+                        try
+                        {
+                            if (idx == 0)
+                            {
+                                return 0;
+                            }
+                            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                            return idx;
+                        }
+                        finally
+                        {
+                            await Task.Delay(30, CancellationToken.None).ConfigureAwait(false);
+                            Interlocked.Increment(ref drained3);
+                        }
+                    },
+                    consumeOrdered: (idx, _) =>
+                    {
+                        if (idx == 0) throw new IOException("consumer-boom");
+                    },
+                    cancellationToken: CancellationToken.None).ConfigureAwait(false);
+                Console.Error.WriteLine("FAIL: expected consumer-boom exception.");
+                return 1;
+            }
+            catch (IOException ex) when (ex.Message == "consumer-boom")
+            {
+                if (Volatile.Read(ref drained3) != Volatile.Read(ref launched3))
+                {
+                    Console.Error.WriteLine($"FAIL: consumer-boom returned before full drain: drained={drained3} launched={launched3}");
+                    return 1;
+                }
+            }
+
+            // 4. Timeout cancellation drains all active workers before returning
+            int launched4 = 0;
+            int drained4 = 0;
+            using var cts4 = new CancellationTokenSource(50);
+            try
+            {
+                await RunOrderedAsync<int>(
+                    totalItems: 4,
+                    maxWorkers: 2,
+                    runItemAsync: async (idx, ct) =>
+                    {
+                        Interlocked.Increment(ref launched4);
+                        try
+                        {
+                            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+                            return idx;
+                        }
+                        finally
+                        {
+                            await Task.Delay(30, CancellationToken.None).ConfigureAwait(false);
+                            Interlocked.Increment(ref drained4);
+                        }
+                    },
+                    consumeOrdered: (_, _) => { },
+                    cancellationToken: cts4.Token).ConfigureAwait(false);
+                Console.Error.WriteLine("FAIL: expected OperationCanceledException.");
+                return 1;
+            }
+            catch (OperationCanceledException)
+            {
+                if (Volatile.Read(ref drained4) != Volatile.Read(ref launched4))
+                {
+                    Console.Error.WriteLine($"FAIL: cancel returned before full drain: drained={drained4} launched={launched4}");
+                    return 1;
+                }
+            }
+
+            Console.WriteLine(
+                $"PASS export coordinator self-test: slowHeadWaits={stats1.WhenAnyWaitCount} " +
+                $"workerDrain={drained2}/{launched2} consumerDrain={drained3}/{launched3} cancelDrain={drained4}/{launched4}");
+            return 0;
+        }
     }
 }

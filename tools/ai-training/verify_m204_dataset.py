@@ -9,9 +9,10 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -20,14 +21,53 @@ if str(SCRIPT_DIR) not in sys.path:
 from dataset_reader import (
     DatasetValidationError,
     EXPECTED_INPUT_TENSOR_SHAPES,
+    _validate_ppo_trajectories_for_shard,
     build_ppo_trajectories,
-    iter_bc_samples,
     load_and_verify_dataset,
 )
 from npy_io import encode_npy_bytes
 
 
-def verify_contract_samples(contract_dir: Path, samples_json_path: Path) -> Dict[str, Any]:
+def _check_deadline_and_heartbeat(
+    stage: str,
+    *,
+    deadline: Optional[float] = None,
+    timeout_seconds: float = 0.0,
+    heartbeat_seconds: float = 30.0,
+    hb_state: Optional[Dict[str, float]] = None,
+    force_heartbeat: bool = False,
+) -> None:
+    now = time.perf_counter()
+    if deadline is not None and now > deadline:
+        raise TimeoutError(
+            f"verify_m204 exceeded --timeout-seconds={timeout_seconds}s at {stage}."
+        )
+    if hb_state is not None and heartbeat_seconds > 0.0:
+        if force_heartbeat or (now - hb_state["last_hb"] >= heartbeat_seconds):
+            hb_state["last_hb"] = now
+            print(
+                f"heartbeat stage={stage} elapsed_s={now - hb_state['t0']:.1f}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+
+def verify_contract_samples(
+    contract_dir: Path,
+    samples_json_path: Path,
+    *,
+    deadline: Optional[float] = None,
+    timeout_seconds: float = 0.0,
+    heartbeat_seconds: float = 30.0,
+    hb_state: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    _check_deadline_and_heartbeat(
+        "contract_start",
+        deadline=deadline,
+        timeout_seconds=timeout_seconds,
+        heartbeat_seconds=heartbeat_seconds,
+        hb_state=hb_state,
+    )
     ds = load_and_verify_dataset(contract_dir)
     samples_doc = json.loads(samples_json_path.read_text(encoding="utf-8"))
     expected_by_id = {s["sample_id"]: s for s in samples_doc["samples"]}
@@ -43,6 +83,13 @@ def verify_contract_samples(contract_dir: Path, samples_json_path: Path) -> Dict
     verified_rejected_samples = 0
 
     for row_idx, rec in enumerate(shard.records):
+        _check_deadline_and_heartbeat(
+            f"contract_row:{row_idx}",
+            deadline=deadline,
+            timeout_seconds=timeout_seconds,
+            heartbeat_seconds=heartbeat_seconds,
+            hb_state=hb_state,
+        )
         sid = rec["episode_id"]
         exp_sample = expected_by_id[sid]
         exp_dec = exp_sample["expected_decode_and_fallback"]
@@ -89,34 +136,79 @@ def verify_contract_samples(contract_dir: Path, samples_json_path: Path) -> Dict
     }
 
 
-def verify_bc_dataset(bc_dir: Path) -> Dict[str, Any]:
-    ds = load_and_verify_dataset(bc_dir)
+def verify_bc_dataset(
+    bc_dir: Path,
+    *,
+    timeout_seconds: float = 0.0,
+    heartbeat_seconds: float = 30.0,
+    deadline: Optional[float] = None,
+    hb_state: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    """Streaming BC dataset verification: retains at most one shard in memory."""
+    split_groups: Dict[str, set] = {"train": set(), "val": set(), "test": set()}
+    split_episodes: Dict[str, set] = {"train": set(), "val": set(), "test": set()}
+    group_rotations: Dict[str, set] = {}
+    bc_yielded = 0
+    shards_seen = 0
+    t0 = time.perf_counter()
+    if hb_state is None:
+        hb_state = {"t0": t0, "last_hb": t0}
+    if deadline is None and float(timeout_seconds) > 0.0:
+        deadline = t0 + float(timeout_seconds)
+
+    def _on_shard(shard: Any) -> None:
+        nonlocal bc_yielded, shards_seen
+        _check_deadline_and_heartbeat(
+            f"verify_bc:shard:{shard.shard_id}",
+            deadline=deadline,
+            timeout_seconds=timeout_seconds,
+            heartbeat_seconds=heartbeat_seconds,
+            hb_state=hb_state,
+        )
+        shards_seen += 1
+        split = shard.split
+        bc_flags = shard.arrays["bc_eligible"].data
+        for row_idx, rec in enumerate(shard.records):
+            split_groups[split].add(rec["group_id"])
+            split_episodes[split].add(rec["episode_id"])
+            group_rotations.setdefault(rec["group_id"], set()).add((rec["split"], rec["rotation_index"]))
+            if bc_flags[row_idx] == 1:
+                bc_yielded += 1
+                if not rec["bc_eligible"]:
+                    raise AssertionError("bc_eligible array=1 conflicts with record bc_eligible=false")
+                if not rec["authoritative_accepted"] or rec.get("receipt_status") not in ("Applied", "Recorded", "Accepted", "Replayed"):
+                    raise AssertionError("BC sample lacks authoritative_accepted=True / valid receipt_status")
+
+        if shard.ppo_valid_count != 0:
+            raise AssertionError(f"Teacher BC shard {shard.shard_id} has non-zero ppo_valid_count={shard.ppo_valid_count}")
+        ppo_transitions = _validate_ppo_trajectories_for_shard(shard.shard_id, shard.sample_count, shard.arrays, shard.records)
+        if len(ppo_transitions) != 0:
+            raise AssertionError("Teacher BC dataset must produce 0 PPO transitions")
+
+        shard.arrays.clear()
+        shard.records.clear()
+        _check_deadline_and_heartbeat(
+            f"verify_bc shards={shards_seen}",
+            deadline=deadline,
+            timeout_seconds=timeout_seconds,
+            heartbeat_seconds=heartbeat_seconds,
+            hb_state=hb_state,
+        )
+
+    ds = load_and_verify_dataset(bc_dir, retain_arrays=False, on_shard_verified=_on_shard)
+    _check_deadline_and_heartbeat(
+        "verify_bc:post_manifest_verify",
+        deadline=deadline,
+        timeout_seconds=timeout_seconds,
+        heartbeat_seconds=heartbeat_seconds,
+        hb_state=hb_state,
+    )
     manifest = ds.manifest
     counts = manifest["counts"]
     if counts["total_episodes"] <= 0 or counts["total_samples"] <= 0 or counts["bc_eligible_samples"] <= 0:
         raise AssertionError(f"Unexpected empty BC dataset counts: {counts}")
     if counts["ppo_valid_steps"] != 0:
         raise AssertionError(f"Teacher BC dataset must not synthesize PPO valid steps: {counts['ppo_valid_steps']}")
-
-    # Confirm no cross-split group or episode overlap and paired rotations stay grouped.
-    split_groups: Dict[str, set] = {"train": set(), "val": set(), "test": set()}
-    split_episodes: Dict[str, set] = {"train": set(), "val": set(), "test": set()}
-    group_rotations: Dict[str, set] = {}
-    bc_yielded = 0
-    for split in ("train", "val", "test"):
-        for sample in iter_bc_samples(ds, split=split):
-            bc_yielded += 1
-            rec = sample["record"]
-            if not rec["bc_eligible"]:
-                raise AssertionError("iter_bc_samples yielded non-eligible record")
-            if not rec["authoritative_accepted"] or rec.get("receipt_status") not in ("Applied", "Recorded", "Accepted", "Replayed"):
-                raise AssertionError("BC sample lacks authoritative_accepted=True / valid receipt_status")
-
-        for shard in ds.shards_for_split(split):
-            for rec in shard.records:
-                split_groups[split].add(rec["group_id"])
-                split_episodes[split].add(rec["episode_id"])
-                group_rotations.setdefault(rec["group_id"], set()).add((rec["split"], rec["rotation_index"]))
 
     for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
         if split_groups[a] & split_groups[b]:
@@ -125,12 +217,7 @@ def verify_bc_dataset(bc_dir: Path) -> Dict[str, Any]:
             raise AssertionError(f"Episode leakage between {a} and {b}")
 
     if bc_yielded != counts["bc_eligible_samples"]:
-        raise AssertionError(f"iter_bc_samples yielded {bc_yielded} != manifest {counts['bc_eligible_samples']}")
-
-    # Verify PPO builder finds 0 valid trajectories on pure teacher data.
-    ppo_report = build_ppo_trajectories(ds)
-    if len(ppo_report.transitions) != 0:
-        raise AssertionError("Teacher BC dataset must produce 0 PPO transitions")
+        raise AssertionError(f"bc_eligible rows={bc_yielded} != manifest {counts['bc_eligible_samples']}")
 
     return {
         "episodes": counts["total_episodes"],
@@ -141,8 +228,29 @@ def verify_bc_dataset(bc_dir: Path) -> Dict[str, Any]:
     }
 
 
-def verify_ppo_fixture(ppo_dir: Path) -> Dict[str, Any]:
+def verify_ppo_fixture(
+    ppo_dir: Path,
+    *,
+    deadline: Optional[float] = None,
+    timeout_seconds: float = 0.0,
+    heartbeat_seconds: float = 30.0,
+    hb_state: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
+    _check_deadline_and_heartbeat(
+        "verify_ppo:start",
+        deadline=deadline,
+        timeout_seconds=timeout_seconds,
+        heartbeat_seconds=heartbeat_seconds,
+        hb_state=hb_state,
+    )
     ds = load_and_verify_dataset(ppo_dir)
+    _check_deadline_and_heartbeat(
+        "verify_ppo:post_load",
+        deadline=deadline,
+        timeout_seconds=timeout_seconds,
+        heartbeat_seconds=heartbeat_seconds,
+        hb_state=hb_state,
+    )
     if ds.manifest.get("export_mode") != "synthetic-ppo-fixture":
         raise AssertionError(f"Expected export_mode='synthetic-ppo-fixture', got {ds.manifest.get('export_mode')!r}")
 
@@ -171,7 +279,14 @@ def verify_ppo_fixture(ppo_dir: Path) -> Dict[str, Any]:
     }
 
 
-def _expect_rejected(case_name: str, target_dir: Path, expected_codes: tuple[str, ...]) -> str:
+def _expect_rejected_case(
+    case_name: str,
+    target_dir: Path,
+    expected_codes: tuple[str, ...],
+    on_tick: Optional[Callable[[str], None]] = None,
+) -> str:
+    if on_tick is not None:
+        on_tick(f"neg:{case_name}:start")
     try:
         load_and_verify_dataset(target_dir)
     except DatasetValidationError as exc:
@@ -179,8 +294,19 @@ def _expect_rejected(case_name: str, target_dir: Path, expected_codes: tuple[str
             raise AssertionError(
                 f"Negative test {case_name} rejected with unexpected code {exc.code} (expected one of {expected_codes}): {exc}"
             ) from exc
+        if on_tick is not None:
+            on_tick(f"neg:{case_name}:done")
         return exc.code
     raise AssertionError(f"Negative test {case_name} was NOT rejected!")
+
+
+def _expect_rejected(
+    case_name: str,
+    target_dir: Path,
+    expected_codes: tuple[str, ...],
+    on_tick: Optional[Callable[[str], None]] = None,
+) -> str:
+    return _expect_rejected_case(case_name, target_dir, expected_codes, on_tick=on_tick)
 
 
 def _rewrite_manifest_with_shard_rehash(case_dir: Path, mutator) -> None:
@@ -208,8 +334,17 @@ def _repack_npz_with_override(npz_path: Path, entry_name: str, new_bytes: bytes)
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
-def run_negative_tests(source_dataset_dir: Path) -> List[Dict[str, str]]:
+def run_negative_tests(
+    source_dataset_dir: Path,
+    *,
+    on_tick: Optional[Callable[[str], None]] = None,
+) -> List[Dict[str, str]]:
     results: List[Dict[str, str]] = []
+    if on_tick is not None:
+        on_tick("neg_bc:start")
+
+    def _expect_rejected(case_name: str, target_dir: Path, expected_codes: tuple[str, ...]) -> str:
+        return _expect_rejected_case(case_name, target_dir, expected_codes, on_tick=on_tick)
     with tempfile.TemporaryDirectory(prefix="m204-neg-") as tmp_root:
         tmp = Path(tmp_root)
 
@@ -455,10 +590,19 @@ def run_negative_tests(source_dataset_dir: Path) -> List[Dict[str, str]]:
     return results
 
 
-def run_ppo_negative_tests(ppo_dir: Path) -> List[Dict[str, str]]:
+def run_ppo_negative_tests(
+    ppo_dir: Path,
+    *,
+    on_tick: Optional[Callable[[str], None]] = None,
+) -> List[Dict[str, str]]:
     from npy_io import parse_npy_bytes
 
     results: List[Dict[str, str]] = []
+    if on_tick is not None:
+        on_tick("neg_ppo:start")
+
+    def _expect_rejected(case_name: str, target_dir: Path, expected_codes: tuple[str, ...]) -> str:
+        return _expect_rejected_case(case_name, target_dir, expected_codes, on_tick=on_tick)
     with tempfile.TemporaryDirectory(prefix="m204-pponeg-") as tmp_root:
         tmp = Path(tmp_root)
 
@@ -780,27 +924,73 @@ def main() -> int:
     parser.add_argument("--ppo-fixture-dataset", type=Path, default=None)
     parser.add_argument("--run-negative-tests", action="store_true")
     parser.add_argument("--negative-source-dataset", type=Path, default=None)
+    parser.add_argument("--timeout-seconds", type=float, default=0.0)
+    parser.add_argument("--heartbeat-seconds", type=float, default=30.0)
     args = parser.parse_args()
 
+    if args.timeout_seconds < 0.0:
+        print("ERROR: --timeout-seconds must be >= 0.", file=sys.stderr)
+        return 1
+    if args.heartbeat_seconds <= 0.0:
+        print("ERROR: --heartbeat-seconds must be > 0.", file=sys.stderr)
+        return 1
+
+    t0 = time.perf_counter()
+    deadline = (t0 + float(args.timeout_seconds)) if float(args.timeout_seconds) > 0.0 else None
+    hb_state: Dict[str, float] = {"t0": t0, "last_hb": t0}
     summary: Dict[str, Any] = {"status": "PASS"}
 
-    if args.contract_dataset is not None:
-        summary["contract_verification"] = verify_contract_samples(args.contract_dataset, args.samples_json)
+    def _tick(stage: str) -> None:
+        _check_deadline_and_heartbeat(
+            stage,
+            deadline=deadline,
+            timeout_seconds=args.timeout_seconds,
+            heartbeat_seconds=args.heartbeat_seconds,
+            hb_state=hb_state,
+        )
 
-    if args.bc_dataset is not None:
-        summary["bc_verification"] = verify_bc_dataset(args.bc_dataset)
+    try:
+        if args.contract_dataset is not None:
+            summary["contract_verification"] = verify_contract_samples(
+                args.contract_dataset,
+                args.samples_json,
+                deadline=deadline,
+                timeout_seconds=args.timeout_seconds,
+                heartbeat_seconds=args.heartbeat_seconds,
+                hb_state=hb_state,
+            )
 
-    if args.ppo_fixture_dataset is not None:
-        summary["ppo_fixture_verification"] = verify_ppo_fixture(args.ppo_fixture_dataset)
+        if args.bc_dataset is not None:
+            summary["bc_verification"] = verify_bc_dataset(
+                args.bc_dataset,
+                timeout_seconds=args.timeout_seconds,
+                heartbeat_seconds=args.heartbeat_seconds,
+                deadline=deadline,
+                hb_state=hb_state,
+            )
 
-    if args.run_negative_tests:
-        neg_src = args.negative_source_dataset or args.bc_dataset or args.contract_dataset
-        if neg_src is None:
-            raise SystemExit("--run-negative-tests requires --negative-source-dataset or --bc-dataset/--contract-dataset")
-        neg_results = run_negative_tests(neg_src)
         if args.ppo_fixture_dataset is not None:
-            neg_results.extend(run_ppo_negative_tests(args.ppo_fixture_dataset))
-        summary["negative_rejections"] = neg_results
+            summary["ppo_fixture_verification"] = verify_ppo_fixture(
+                args.ppo_fixture_dataset,
+                deadline=deadline,
+                timeout_seconds=args.timeout_seconds,
+                heartbeat_seconds=args.heartbeat_seconds,
+                hb_state=hb_state,
+            )
+
+        if args.run_negative_tests:
+            neg_src = args.negative_source_dataset or args.bc_dataset or args.contract_dataset
+            if neg_src is None:
+                raise SystemExit("--run-negative-tests requires --negative-source-dataset or --bc-dataset/--contract-dataset")
+            neg_results = run_negative_tests(neg_src, on_tick=_tick)
+            if args.ppo_fixture_dataset is not None:
+                neg_results.extend(run_ppo_negative_tests(args.ppo_fixture_dataset, on_tick=_tick))
+            summary["negative_rejections"] = neg_results
+
+        _tick("pre_stdout_emit")
+    except TimeoutError as exc:
+        print(f"ERROR: TIMEOUT: {exc}", file=sys.stderr)
+        return 1
 
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

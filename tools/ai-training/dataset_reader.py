@@ -12,9 +12,14 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from npy_io import NpyArray, NpyFormatError, parse_npy_bytes, read_npz_with_hashes
+
+try:
+    import numpy as _np  # type: ignore
+except ImportError:  # pragma: no cover - pure-Python fallback
+    _np = None
 
 
 EXPECTED_SCHEMA_VERSION = "ai-tensor-contract-v1"
@@ -381,6 +386,17 @@ def _sha256_bucket_split(group_id: str, train_ratio: float, val_ratio: float) ->
 
 
 def _check_finite_floats(arr: NpyArray, array_name: str, shard_id: str) -> None:
+    if _np is not None:
+        if arr.size == 0:
+            return
+        view = _np.frombuffer(arr.raw_bytes, dtype=_np.dtype("<f4"))
+        if not bool(_np.all(_np.isfinite(view))):
+            bad_idx = int(_np.flatnonzero(~_np.isfinite(view))[0])
+            raise DatasetValidationError(
+                "NON_FINITE_FLOAT",
+                f"{shard_id}/{array_name}[{bad_idx}]={float(view[bad_idx])!r} is not finite.",
+            )
+        return
     for idx, val in enumerate(arr.data):
         if not math.isfinite(val):  # type: ignore[arg-type]
             raise DatasetValidationError(
@@ -399,6 +415,37 @@ def _validate_mask_and_padding(
     shard_id: str,
 ) -> None:
     n = mask_arr.shape[0]
+    if _np is not None:
+        if n == 0:
+            return
+        m = _np.frombuffer(mask_arr.raw_bytes, dtype=_np.dtype("<f4")).reshape(n, num_slots)
+        f = _np.frombuffer(feat_arr.raw_bytes, dtype=_np.dtype("<f4")).reshape(n, num_slots, feat_dim)
+        bad_bin = (m != 0.0) & (m != 1.0)
+        bad_pad = (m[:, :, None] == 0.0) & (f != 0.0)
+        has_bin = bool(_np.any(bad_bin))
+        has_pad = bool(_np.any(bad_pad))
+        if not has_bin and not has_pad:
+            return
+        bin_pos: Optional[Tuple[int, int]] = None
+        pad_pos: Optional[Tuple[int, int, int]] = None
+        if has_bin:
+            b_r, b_s = (int(x[0]) for x in _np.nonzero(bad_bin))
+            bin_pos = (b_r, b_s)
+        if has_pad:
+            p_r, p_s, p_k = (int(x[0]) for x in _np.nonzero(bad_pad))
+            pad_pos = (p_r, p_s, p_k)
+        # Preserve exact row-major (row, slot) first-error precedence matching the pure-Python loop.
+        if bin_pos is not None and (pad_pos is None or bin_pos < (pad_pos[0], pad_pos[1])):
+            mv = float(m[bin_pos[0], bin_pos[1]])
+            raise DatasetValidationError(
+                "NON_BINARY_MASK",
+                f"{shard_id}/{mask_name}[{bin_pos[0]},{bin_pos[1]}]={mv!r} is not strictly 0.0 or 1.0.",
+            )
+        assert pad_pos is not None
+        raise DatasetValidationError(
+            "NON_ZERO_MASKED_PADDING",
+            f"{shard_id}/{feat_name}[{pad_pos[0]},{pad_pos[1]},{pad_pos[2]}] is non-zero while masked.",
+        )
     for row in range(n):
         m_vals = mask_arr.data[row * num_slots : (row + 1) * num_slots]
         f_start = row * num_slots * feat_dim
@@ -616,6 +663,9 @@ def load_and_verify_dataset(
     expected_feature_version: int = EXPECTED_FEATURE_VERSION,
     expected_capability_version: int = EXPECTED_CAPABILITY_VERSION,
     expected_ruleset_version: Optional[str] = EXPECTED_RULESET_VERSION,
+    retain_arrays: bool = True,
+    on_manifest_ready: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_shard_verified: Optional[Callable[[LoadedShard], None]] = None,
 ) -> LoadedDataset:
     raw_input = Path(dataset_dir)
     root = raw_input.resolve()
@@ -737,6 +787,9 @@ def load_and_verify_dataset(
     if not isinstance(shards_meta, list):
         raise DatasetValidationError("SHARDS_LIST_MISSING", "Manifest missing shards list.")
 
+    if on_manifest_ready is not None:
+        on_manifest_ready(manifest)
+
     loaded_shards: List[LoadedShard] = []
     group_to_split: Dict[str, str] = {}
     episode_to_split_group: Dict[str, Tuple[str, str]] = {}
@@ -845,13 +898,24 @@ def load_and_verify_dataset(
             arrays[arr_name] = parsed
 
         for arr_name in BINARY_U1_ARRAYS:
-            arr_vals = arrays[arr_name].data
-            for idx, bval in enumerate(arr_vals):
-                if bval not in (0, 1):
+            arr_obj = arrays[arr_name]
+            if _np is not None:
+                bview = _np.frombuffer(arr_obj.raw_bytes, dtype=_np.uint8)
+                bad = (bview != 0) & (bview != 1)
+                if bool(_np.any(bad)):
+                    idx = int(_np.flatnonzero(bad)[0])
                     raise DatasetValidationError(
                         "NON_BINARY_FLAG_ARRAY",
-                        f"{shard_id}/{arr_name}[{idx}]={bval!r} is not 0 or 1.",
+                        f"{shard_id}/{arr_name}[{idx}]={int(bview[idx])!r} is not 0 or 1.",
                     )
+            else:
+                arr_vals = arr_obj.data
+                for idx, bval in enumerate(arr_vals):
+                    if bval not in (0, 1):
+                        raise DatasetValidationError(
+                            "NON_BINARY_FLAG_ARRAY",
+                            f"{shard_id}/{arr_name}[{idx}]={bval!r} is not 0 or 1.",
+                        )
 
         _validate_mask_and_padding(
             arrays["legal_action_mask"],
@@ -1081,6 +1145,12 @@ def load_and_verify_dataset(
         # Validate per-row mask, slot-0 rule, NPZ-vs-record cross checks, authoritative receipts, BC labels, and PPO step invariants.
         actual_bc = 0
         actual_ppo = 0
+        if _np is not None:
+            ord_mask_view = _np.frombuffer(arrays["legal_action_mask"].raw_bytes, dtype=_np.dtype("<f4")).reshape(n, 48)
+            cheat_mask_view = _np.frombuffer(arrays["cheat_option_mask"].raw_bytes, dtype=_np.dtype("<f4")).reshape(n, 65)
+        else:
+            ord_mask_view = None
+            cheat_mask_view = None
         for row_idx in range(n):
             enc_valid = int(arrays["encoded_inputs_valid"].data[row_idx])
             w_kind = int(arrays["window_kind"].data[row_idx])
@@ -1313,7 +1383,7 @@ def load_and_verify_dataset(
                         f"{shard_id}[{row_idx}] non-terminal row has non-zero settlement/done.",
                     )
 
-            cheat_mask0 = arrays["cheat_option_mask"].data[row_idx * 65]
+            cheat_mask0 = float(cheat_mask_view[row_idx, 0]) if cheat_mask_view is not None else arrays["cheat_option_mask"].data[row_idx * 65]
             if (w_kind != 1 or enc_valid == 0) and cheat_mask0 != 0.0:
                 raise DatasetValidationError(
                     "SLOT0_MUST_BE_MASKED",
@@ -1344,13 +1414,15 @@ def load_and_verify_dataset(
                         f"{shard_id}[{row_idx}] bc_label={bc_label} selected_index={sel_idx}",
                     )
                 if head == 0:
-                    if bc_label >= 48 or arrays["legal_action_mask"].data[row_idx * 48 + bc_label] != 1.0:
+                    ord_val = float(ord_mask_view[row_idx, bc_label]) if (ord_mask_view is not None and bc_label < 48) else (arrays["legal_action_mask"].data[row_idx * 48 + bc_label] if bc_label < 48 else 0.0)
+                    if bc_label >= 48 or ord_val != 1.0:
                         raise DatasetValidationError(
                             "BC_LABEL_MASKED_SLOT",
                             f"{shard_id}[{row_idx}] ordinary bc_label={bc_label} is masked.",
                         )
                 else:
-                    if bc_label >= 65 or arrays["cheat_option_mask"].data[row_idx * 65 + bc_label] != 1.0:
+                    cheat_val = float(cheat_mask_view[row_idx, bc_label]) if (cheat_mask_view is not None and bc_label < 65) else (arrays["cheat_option_mask"].data[row_idx * 65 + bc_label] if bc_label < 65 else 0.0)
+                    if bc_label >= 65 or cheat_val != 1.0:
                         raise DatasetValidationError(
                             "BC_LABEL_MASKED_SLOT",
                             f"{shard_id}[{row_idx}] cheat bc_label={bc_label} is masked.",
@@ -1379,10 +1451,12 @@ def load_and_verify_dataset(
                         "INVALID_PPO_LOG_PROB",
                         f"{shard_id}[{row_idx}] ppo_behavior_log_prob > 0.",
                     )
+                ord_sel_val = float(ord_mask_view[row_idx, sel_idx]) if (ord_mask_view is not None and 0 <= sel_idx < 48) else (arrays["legal_action_mask"].data[row_idx * 48 + sel_idx] if 0 <= sel_idx < 48 else 0.0)
+                cheat_sel_val = float(cheat_mask_view[row_idx, sel_idx]) if (cheat_mask_view is not None and 0 <= sel_idx < 65) else (arrays["cheat_option_mask"].data[row_idx * 65 + sel_idx] if 0 <= sel_idx < 65 else 0.0)
                 if sel_idx < 0 or (
-                    head == 0 and (sel_idx >= 48 or arrays["legal_action_mask"].data[row_idx * 48 + sel_idx] != 1.0)
+                    head == 0 and (sel_idx >= 48 or ord_sel_val != 1.0)
                 ) or (
-                    head == 1 and (sel_idx >= 65 or arrays["cheat_option_mask"].data[row_idx * 65 + sel_idx] != 1.0)
+                    head == 1 and (sel_idx >= 65 or cheat_sel_val != 1.0)
                 ):
                     raise DatasetValidationError(
                         "PPO_ACTION_MASKED_SLOT",
@@ -1402,20 +1476,22 @@ def load_and_verify_dataset(
         prev_s, prev_bc, prev_p = observed_counts_by_split[split]
         observed_counts_by_split[split] = (prev_s + n, prev_bc + actual_bc, prev_p + actual_ppo)
 
-        loaded_shards.append(
-            LoadedShard(
-                shard_id=shard_id,
-                split=split,
-                npz_path=npz_path,
-                records_path=rec_path,
-                sample_count=n,
-                bc_eligible_count=actual_bc,
-                ppo_valid_count=actual_ppo,
-                arrays=arrays,
-                records=records,
-                commit_info=commit_info,
-            )
+        shard_obj = LoadedShard(
+            shard_id=shard_id,
+            split=split,
+            npz_path=npz_path,
+            records_path=rec_path,
+            sample_count=n,
+            bc_eligible_count=actual_bc,
+            ppo_valid_count=actual_ppo,
+            arrays=arrays,
+            records=records,
+            commit_info=commit_info,
         )
+        if on_shard_verified is not None:
+            on_shard_verified(shard_obj)
+        if retain_arrays:
+            loaded_shards.append(shard_obj)
 
     zero_sample_eps = split_spec.get("zero_sample_episodes", [])
     if not isinstance(zero_sample_eps, list):

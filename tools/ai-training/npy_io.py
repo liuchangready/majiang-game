@@ -10,7 +10,7 @@ import struct
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 
 NPY_MAGIC = b"\x93NUMPY"
@@ -29,14 +29,40 @@ class NpyFormatError(ValueError):
     """Raised when an .npy or .npz file is malformed, truncated, or unsupported."""
 
 
-@dataclass(frozen=True)
+@dataclass
 class NpyArray:
     """In-memory C-contiguous array parsed from .npy without requiring NumPy."""
 
     descr: str
     shape: Tuple[int, ...]
-    data: Union[List[float], List[int]]
     raw_bytes: bytes
+    _data_cache: Optional[Union[List[float], List[int]]] = None
+
+    def __init__(
+        self,
+        descr: str,
+        shape: Tuple[int, ...],
+        data: Optional[Union[List[float], List[int]]] = None,
+        raw_bytes: bytes = b"",
+    ) -> None:
+        self.descr = descr
+        self.shape = shape
+        self.raw_bytes = raw_bytes
+        self._data_cache = data
+
+    @property
+    def data(self) -> Union[List[float], List[int]]:
+        """Lazily unpacks Python scalar list only when explicitly accessed."""
+        if self._data_cache is None:
+            fmt_char, _ = _DTYPE_SPECS[self.descr]
+            total_elems = self.size
+            if total_elems == 0:
+                self._data_cache = []
+            elif self.descr in ("|u1", "u1", "<u1"):
+                self._data_cache = list(self.raw_bytes)
+            else:
+                self._data_cache = list(struct.unpack(f"<{total_elems}{fmt_char}", self.raw_bytes))
+        return self._data_cache
 
     @property
     def ndim(self) -> int:
@@ -63,13 +89,22 @@ class NpyArray:
     def row_values(self, row_index: int) -> List[Union[float, int]]:
         if self.ndim < 1 or row_index < 0 or row_index >= self.shape[0]:
             raise IndexError(f"Row index {row_index} out of range for shape {self.shape}")
-        if self.ndim == 1:
-            return [self.data[row_index]]
         row_elems = 1
         for d in self.shape[1:]:
             row_elems *= d
-        start = row_index * row_elems
-        return self.data[start : start + row_elems]
+        if self._data_cache is not None:
+            if self.ndim == 1:
+                return [self._data_cache[row_index]]
+            start = row_index * row_elems
+            return self._data_cache[start : start + row_elems]
+        fmt_char, elem_size = _DTYPE_SPECS[self.descr]
+        start_b = row_index * row_elems * elem_size
+        end_b = start_b + row_elems * elem_size
+        if row_elems == 0:
+            return []
+        if self.descr in ("|u1", "u1", "<u1"):
+            return list(self.raw_bytes[start_b:end_b])
+        return list(struct.unpack(f"<{row_elems}{fmt_char}", self.raw_bytes[start_b:end_b]))
 
     def to_numpy(self) -> Any:
         import numpy as np  # type: ignore
@@ -132,14 +167,7 @@ def parse_npy_bytes(blob: bytes, entry_name: str = "<memory>") -> NpyArray:
             f"NPY_PAYLOAD_SIZE_MISMATCH: {entry_name} expected={expected_payload_bytes} actual={len(payload)}"
         )
 
-    if total_elems == 0:
-        values: List[Any] = []
-    elif descr == "|u1" or descr == "u1" or descr == "<u1":
-        values = list(payload)
-    else:
-        values = list(struct.unpack(f"<{total_elems}{fmt_char}", payload))
-
-    return NpyArray(descr=descr, shape=shape, data=values, raw_bytes=payload)
+    return NpyArray(descr=descr, shape=shape, data=None, raw_bytes=payload)
 
 
 def read_npz_with_hashes(path: Union[str, Path]) -> Tuple[Dict[str, bytes], Dict[str, str]]:
