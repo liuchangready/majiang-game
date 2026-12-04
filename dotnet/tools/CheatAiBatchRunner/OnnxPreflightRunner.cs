@@ -210,22 +210,113 @@ internal static class OnnxPreflightRunner
             : Path.GetFullPath(samplesPathArg);
 
         string manifestPath = Path.Combine(modelDir, "model_manifest.v1.json");
-        string onnxPath = Path.Combine(modelDir, "mahjong_preflight_v1.onnx");
-        string refPath = Path.Combine(modelDir, "reference_outputs.v1.json");
-
-        if (!File.Exists(manifestPath) || !File.Exists(onnxPath) || !File.Exists(refPath) || !File.Exists(samplesPath))
+        if (!File.Exists(manifestPath) || !File.Exists(samplesPath))
         {
             Console.Error.WriteLine($"ERROR: Required preflight input missing. modelDir={modelDir} samplesPath={samplesPath}");
             return 2;
         }
 
         using JsonDocument manifestDoc = JsonDocument.Parse(File.ReadAllText(manifestPath, Encoding.UTF8));
+        JsonElement manifestRoot = manifestDoc.RootElement;
+        JsonElement contractEl = manifestRoot.GetProperty("contract");
+        string? manifestSchemaVer = contractEl.GetProperty("schema_version").GetString();
+        int manifestLayoutVer = contractEl.GetProperty("layout_version").GetInt32();
+        int manifestFeatureVer = contractEl.GetProperty("feature_version").GetInt32();
+        int manifestCapVer = contractEl.GetProperty("capability_contract_version").GetInt32();
+        if (!string.Equals(manifestSchemaVer, AiFeatureEncoder.SchemaVersion, StringComparison.Ordinal) ||
+            manifestLayoutVer != AiFeatureEncoder.LayoutVersion ||
+            manifestFeatureVer != AiFeatureEncoder.FeatureVersion ||
+            manifestCapVer != AiFeatureEncoder.CapabilityContractVersion)
+        {
+            Console.Error.WriteLine(
+                $"ERROR: Model manifest contract mismatch: schema={manifestSchemaVer}, layout={manifestLayoutVer}, " +
+                $"feature={manifestFeatureVer}, capability={manifestCapVer}");
+            return 1;
+        }
+
+        string? purpose = manifestRoot.TryGetProperty("purpose", out JsonElement purposeEl) && purposeEl.ValueKind == JsonValueKind.String
+            ? purposeEl.GetString()
+            : null;
+        bool hasRulesetStr = contractEl.TryGetProperty("ruleset_version", out JsonElement rulesetStrEl);
+        bool hasRulesetNum = contractEl.TryGetProperty("ruleset_version_number", out JsonElement rulesetNumEl);
+        if (hasRulesetStr != hasRulesetNum)
+        {
+            Console.Error.WriteLine(
+                $"ERROR: Model manifest contract partial ruleset version fields " +
+                $"(ruleset_version present={hasRulesetStr}, ruleset_version_number present={hasRulesetNum}).");
+            return 1;
+        }
+        if (!hasRulesetStr && !hasRulesetNum)
+        {
+            bool isLegacyM205Preflight = string.Equals(purpose, "preflight_random_weights_only", StringComparison.Ordinal) &&
+                                         !manifestRoot.TryGetProperty("source_checkpoint", out _);
+            if (!isLegacyM205Preflight)
+            {
+                Console.Error.WriteLine(
+                    $"ERROR: Model manifest contract missing required ruleset_version and ruleset_version_number " +
+                    $"for purpose='{purpose ?? "<missing>"}'.");
+                return 1;
+            }
+        }
+        else
+        {
+            string? rulesetStr = rulesetStrEl.ValueKind == JsonValueKind.String ? rulesetStrEl.GetString() : null;
+            int? rulesetNum = rulesetNumEl.ValueKind == JsonValueKind.Number && rulesetNumEl.TryGetInt32(out int parsedRs)
+                ? parsedRs
+                : null;
+            if (!string.Equals(rulesetStr, "v5-riichi-standard-1", StringComparison.Ordinal) ||
+                rulesetNum != (int)ProtocolConstants.RulesetVersion)
+            {
+                Console.Error.WriteLine(
+                    $"ERROR: Model manifest contract ruleset version mismatch: ruleset_version='{rulesetStr ?? "<invalid>"}', " +
+                    $"ruleset_version_number='{rulesetNumEl}' (expected 'v5-riichi-standard-1' / {ProtocolConstants.RulesetVersion}).");
+                return 1;
+            }
+        }
+
+        string? modelVersion = manifestRoot.GetProperty("model_id").GetString();
+        if (string.IsNullOrWhiteSpace(modelVersion))
+        {
+            Console.Error.WriteLine("ERROR: Model manifest missing non-empty model_id.");
+            return 1;
+        }
+
+        JsonElement onnxArtifactEl = manifestRoot.GetProperty("onnx_artifact");
+        string? onnxFileName = onnxArtifactEl.TryGetProperty("file", out JsonElement onnxFileEl) && onnxFileEl.ValueKind == JsonValueKind.String
+            ? onnxFileEl.GetString()
+            : "mahjong_preflight_v1.onnx";
+        if (string.IsNullOrWhiteSpace(onnxFileName) ||
+            Path.IsPathRooted(onnxFileName) ||
+            !string.Equals(Path.GetFileName(onnxFileName), onnxFileName, StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine($"ERROR: Unsafe or invalid onnx_artifact.file in manifest: {onnxFileName}");
+            return 1;
+        }
+
+        JsonElement refOutputsEl = manifestRoot.GetProperty("reference_outputs");
+        string? refFileName = refOutputsEl.TryGetProperty("file", out JsonElement refFileEl) && refFileEl.ValueKind == JsonValueKind.String
+            ? refFileEl.GetString()
+            : "reference_outputs.v1.json";
+        if (string.IsNullOrWhiteSpace(refFileName) ||
+            Path.IsPathRooted(refFileName) ||
+            !string.Equals(Path.GetFileName(refFileName), refFileName, StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine($"ERROR: Unsafe or invalid reference_outputs.file in manifest: {refFileName}");
+            return 1;
+        }
+
+        string onnxPath = Path.Combine(modelDir, onnxFileName);
+        string refPath = Path.Combine(modelDir, refFileName);
+        if (!File.Exists(onnxPath) || !File.Exists(refPath))
+        {
+            Console.Error.WriteLine($"ERROR: Required preflight model/reference file missing. onnxPath={onnxPath} refPath={refPath}");
+            return 2;
+        }
+
         using JsonDocument samplesDoc = JsonDocument.Parse(File.ReadAllText(samplesPath, Encoding.UTF8));
         using JsonDocument refDoc = JsonDocument.Parse(File.ReadAllText(refPath, Encoding.UTF8));
 
-        JsonElement manifestRoot = manifestDoc.RootElement;
-        JsonElement contractEl = manifestRoot.GetProperty("contract");
-        string expectedOnnxSha = manifestRoot.GetProperty("onnx_artifact").GetProperty("sha256").GetString()!;
+        string expectedOnnxSha = onnxArtifactEl.GetProperty("sha256").GetString()!;
         string actualOnnxSha = Sha256File(onnxPath);
         if (!string.Equals(expectedOnnxSha, actualOnnxSha, StringComparison.OrdinalIgnoreCase))
         {
@@ -241,15 +332,33 @@ internal static class OnnxPreflightRunner
             return 1;
         }
 
-        string expectedRefSha = manifestRoot.GetProperty("reference_outputs").GetProperty("sha256").GetString()!;
+        string expectedRefSha = refOutputsEl.GetProperty("sha256").GetString()!;
         string actualRefSha = Sha256File(refPath);
         if (!string.Equals(expectedRefSha, actualRefSha, StringComparison.OrdinalIgnoreCase))
         {
-            Console.Error.WriteLine($"ERROR: reference_outputs.v1.json SHA-256 mismatch: expected={expectedRefSha} actual={actualRefSha}");
+            Console.Error.WriteLine($"ERROR: reference_outputs SHA-256 mismatch: expected={expectedRefSha} actual={actualRefSha}");
             return 1;
         }
 
-        string modelVersion = manifestRoot.GetProperty("model_id").GetString()!;
+        JsonElement refRoot = refDoc.RootElement;
+        string? refModelId = refRoot.GetProperty("model_id").GetString();
+        string? refModelSha = refRoot.GetProperty("model_sha256").GetString();
+        string? refSamplesSha = refRoot.GetProperty("samples_sha256").GetString();
+        if (!string.Equals(refModelId, modelVersion, StringComparison.Ordinal))
+        {
+            Console.Error.WriteLine($"ERROR: Reference model_id mismatch: manifest={modelVersion}, reference={refModelId}");
+            return 1;
+        }
+        if (!string.Equals(refModelSha, actualOnnxSha, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"ERROR: Reference model_sha256 mismatch: reference={refModelSha}, actual={actualOnnxSha}");
+            return 1;
+        }
+        if (!string.Equals(refSamplesSha, actualSamplesSha, StringComparison.OrdinalIgnoreCase))
+        {
+            Console.Error.WriteLine($"ERROR: Reference samples_sha256 mismatch: reference={refSamplesSha}, actual={actualSamplesSha}");
+            return 1;
+        }
 
         // 1. Load ONNX Runtime CPU session (IntraOpNumThreads=1, InterOpNumThreads=1)
         using var session = new OnnxRuntimeModelInferenceSession(
@@ -832,9 +941,18 @@ internal static class OnnxPreflightRunner
         LegalActionOption identityCandidate = identityObservation.LegalActions[baseCase.ExpectedOrdSlot];
         bool wrongCandidateIdentityRejected = AssertThrows(() =>
             AssertOrdinaryCandidateIdentity("neg", identityCandidate, identityObservation.BasicContext, wrongIdentity));
-        int wrongReferenceSlot = Array.FindIndex(baseCase.EncodedBuffers.LegalActionMask,
-            i => i == 1.0f && i != baseCase.ExpectedOrdSlot);
-        if (wrongReferenceSlot < 0 || SameCandidateIdentity(identityObservation.LegalActions[baseCase.ExpectedOrdSlot], identityObservation.LegalActions[wrongReferenceSlot]))
+        int wrongReferenceSlot = -1;
+        for (int idx = 0; idx < baseCase.EncodedBuffers.LegalActionMask.Length; idx++)
+        {
+            if (baseCase.EncodedBuffers.LegalActionMask[idx] == 1.0f &&
+                idx != baseCase.ExpectedOrdSlot &&
+                !SameCandidateIdentity(identityObservation.LegalActions[baseCase.ExpectedOrdSlot], identityObservation.LegalActions[idx]))
+            {
+                wrongReferenceSlot = idx;
+                break;
+            }
+        }
+        if (wrongReferenceSlot < 0)
             throw new InvalidOperationException("Could not construct a distinct active canonical-slot negative fixture.");
         bool wrongCanonicalReferenceSlotRejected = AssertThrows(() => AssertReferenceOrdinaryCandidateIdentity(
             "neg", identityObservation.LegalActions[baseCase.ExpectedOrdSlot], identityObservation.BasicContext,
@@ -848,7 +966,7 @@ internal static class OnnxPreflightRunner
             "neg", identityObservation.LegalActions[baseCase.ExpectedOrdSlot], identityObservation.BasicContext,
             identityObservation.LegalActions[wrongReferenceSlot]));
         bool wrongFrozenOrdinarySlotRejected = AssertThrows(() => ValidateExpectedHeadSelection(
-            "neg", isOrdinary: true, skipInference: false, ordinarySlot: baseCase.ExpectedOrdSlot + 1,
+            "neg", isOrdinary: true, skipInference: false, ordinarySlot: firstMasked,
             cheatSlot: -1, ordinaryMask: baseCase.EncodedBuffers.LegalActionMask,
             cheatMask: baseCase.EncodedBuffers.CheatOptionMask));
         bool noActiveCandidateRejected = AssertThrows(() => ValidateExpectedHeadSelection(
