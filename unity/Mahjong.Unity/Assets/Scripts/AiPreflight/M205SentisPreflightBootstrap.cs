@@ -100,13 +100,18 @@ namespace Mahjong.Unity.AiPreflight
         private void Start()
         {
             string envMode = Application.isEditor ? "unity_editor_runtime" : $"unity_player_{Application.platform}";
-            Debug.Log($"[M205] Bootstrap start mode={envMode} source={_config.Source} outDir={_config.OutputDirectory} quit={_config.QuitOnFinish}");
+            string resourceDir = string.IsNullOrWhiteSpace(_config.ResourceDirectory)
+                ? M205SentisPreflightRunner.DefaultResourceDirectory
+                : _config.ResourceDirectory;
+            Debug.Log($"[M205] Bootstrap start mode={envMode} source={_config.Source} resourceDir={resourceDir} schedBench={_config.RunSchedulerBenchmark} outDir={_config.OutputDirectory} quit={_config.QuitOnFinish}");
             StartCoroutine(M205SentisPreflightRunner.RunCoroutine(
                 _config.OutputDirectory,
                 envMode,
                 benchmarkIterations: 200,
                 runAsyncSchedulerAndLiveHost: true,
-                summary =>
+                resourceDirectory: resourceDir,
+                runSchedulerBenchmark: _config.RunSchedulerBenchmark,
+                onCompleted: summary =>
                 {
                     if (summary != null && summary.Passed)
                     {
@@ -116,8 +121,10 @@ namespace Mahjong.Unity.AiPreflight
                         string counterName = summary.ForwardStats != null ? summary.ForwardStats.AllocCounterName : "unknown";
                         Debug.Log(
                             $"M205_SENTIS_PREFLIGHT_PASS mode={summary.EnvironmentMode} source={_config.Source} " +
+                            $"resourceDir={summary.ResourceDirectory} modelId={summary.ModelId} onnxSha={summary.OnnxSha256} " +
                             $"maxDiff={summary.GlobalMaxAbsDiff:E3} coldMs={summary.ColdTotalMs:F3} " +
-                            $"fwdP50={summary.ForwardStats.P50Ms:F3}ms e2eP50={summary.EndToEndStats.P50Ms:F3}ms " +
+                            $"fwdP50={summary.ForwardStats.P50Ms:F3}ms fwdP99={summary.ForwardStats.P99Ms:F3}ms " +
+                            $"e2eP50={summary.EndToEndStats.P50Ms:F3}ms e2eP99={summary.EndToEndStats.P99Ms:F3}ms " +
                             $"allocCounter={counterName} fwdAlloc={allocStr} " +
                             $"outDir={summary.OutputDirectory} statusFile={summary.StatusFilePath} summary={summary.SummaryJsonPath} sha256={summary.SummaryJsonSha256}");
                     }
@@ -126,13 +133,18 @@ namespace Mahjong.Unity.AiPreflight
                         string reason = summary != null ? summary.FailureReason : "null summary";
                         string outDir = summary != null ? summary.OutputDirectory : _config.OutputDirectory;
                         Debug.LogError($"M205_SENTIS_PREFLIGHT_FAIL mode={envMode} source={_config.Source} outDir={outDir} reason={reason}");
-                        if (!Application.isEditor && !string.IsNullOrWhiteSpace(outDir))
+                        if (!Application.isEditor && !string.IsNullOrWhiteSpace(outDir) &&
+                            (string.IsNullOrEmpty(reason) || !reason.Contains("REFUSE_OVERWRITE_EXISTING_OUTPUT", StringComparison.Ordinal)))
                         {
                             try
                             {
                                 System.IO.Directory.CreateDirectory(outDir);
-                                System.IO.File.WriteAllText(System.IO.Path.Combine(outDir, "preflight-status.txt"),
-                                    "STATUS=FAIL\nFAILURE=" + reason + "\n", new System.Text.UTF8Encoding(false));
+                                string statusPath = System.IO.Path.Combine(outDir, "preflight-status.txt");
+                                if (!System.IO.File.Exists(statusPath))
+                                {
+                                    System.IO.File.WriteAllText(statusPath,
+                                        "STATUS=FAIL\nFAILURE=" + reason + "\n", new System.Text.UTF8Encoding(false));
+                                }
                             }
                             catch (Exception writeEx)
                             {
