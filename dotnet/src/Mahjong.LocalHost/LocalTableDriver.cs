@@ -231,6 +231,28 @@ namespace Mahjong.LocalHost
             return string.Join(";", parts);
         }
 
+        internal LocalAiSeatBindingSnapshot[] GetSeatBindingSnapshots()
+        {
+            var snapshots = new LocalAiSeatBindingSnapshot[4];
+            for (int seat = 0; seat < 4; seat++)
+            {
+                SeatAiBinding b = _seatBindings[seat];
+                snapshots[seat] = new LocalAiSeatBindingSnapshot(
+                    seat: seat,
+                    profileId: b.Profile.ProfileId,
+                    requestedStrategyId: b.Profile.StrategyId ?? string.Empty,
+                    effectiveStrategyId: b.EffectiveStrategyId,
+                    modelVersion: b.Profile.ModelVersion ?? string.Empty,
+                    fallbackStrategyId: b.Profile.FallbackStrategyId ?? string.Empty,
+                    usesModelInference: b.UsesModelInference,
+                    isDegradedFallback: b.IsDegradedFallback,
+                    fallbackReason: b.FallbackReason,
+                    cheatsEnabled: b.EffectiveCheatPolicy.Enabled);
+            }
+
+            return snapshots;
+        }
+
         private SeatAiBinding GetActiveBinding(int seat) =>
             _takeoverSeats[seat] ? _takeoverBindings[seat] : _seatBindings[seat];
 
