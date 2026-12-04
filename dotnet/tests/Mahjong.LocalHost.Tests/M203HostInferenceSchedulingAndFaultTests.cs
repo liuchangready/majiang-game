@@ -2272,8 +2272,9 @@ namespace Mahjong.LocalHost.Tests
 
             var stub = new FaultStubInferenceSession(async (buffers, cancel, token, idx) =>
             {
+                Task releaseTask = release.Task;
                 entered.TrySetResult(true);
-                await release.Task.ConfigureAwait(false);
+                await releaseTask.ConfigureAwait(false);
                 if (Volatile.Read(ref mode) == 1)
                 {
                     return ModelInferenceOutcome.Failed("SYNTHETIC_BACKEND_ERR");
@@ -2410,12 +2411,13 @@ namespace Mahjong.LocalHost.Tests
             Task<AiScheduledOrdinaryOutcome> occupier = scheduler.EvaluateOrdinaryAsync(ordCap, seat0Bind, cheatProfile, obs => obs.LegalActions[0], ct);
             await Task.WhenAll(delayClock.TimerEntered.Task, entered.Task).WaitAsync(TimeSpan.FromSeconds(3), ct);
 
-            // Seat 1 captures initial softDeadline = now + 30ms and enters slot wait.
-            var waiterEval = scheduler.EvaluateOrdinaryAsync(ordCap, ordBind, cheatProfile, obs => obs.LegalActions[0], ct);
-            for (int w = 0; w < 50 && scheduler.PendingSlotWaiterCountForTest == 0; w++)
-            {
-                await Task.Delay(5, ct);
-            }
+            // Give the slot wait a separate timer so finishing seat 0 cannot cancel it.
+            // Seat 1 captures its initial soft deadline before the clock advances.
+            delayClock.ResetTimerGate();
+            Task<AiScheduledOrdinaryOutcome> waiterEval = scheduler.EvaluateOrdinaryAsync(
+                ordCap, ordBind, cheatProfile, obs => obs.LegalActions[0], ct);
+            await delayClock.TimerEntered.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+            Assert.Equal(1, scheduler.PendingSlotWaiterCountForTest);
 
             delayClock.Advance(15L); // Slot waiting consumed 15ms of Seat 1's 30ms budget
             entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
