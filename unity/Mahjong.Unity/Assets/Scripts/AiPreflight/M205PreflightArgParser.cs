@@ -11,6 +11,8 @@ namespace Mahjong.Unity.AiPreflight
         public bool Enabled;
         public bool QuitOnFinish;
         public string OutputDirectory;
+        public string ResourceDirectory;
+        public bool RunSchedulerBenchmark;
         public string Source;
         public string DiagnosticError;
     }
@@ -33,15 +35,19 @@ namespace Mahjong.Unity.AiPreflight
                 Enabled = false,
                 QuitOnFinish = intentBoolQuit ?? false,
                 OutputDirectory = null,
+                ResourceDirectory = "M205Preflight",
+                RunSchedulerBenchmark = false,
                 Source = "disabled",
                 DiagnosticError = null,
             };
 
-            if (TryParseTokenArray(commandLineArgs, persistentDataPath, isAndroidPlatform, fallbackRunId, out string cliOutDir, out bool cliQuit, out string cliErr))
+            if (TryParseTokenArray(commandLineArgs, persistentDataPath, isAndroidPlatform, fallbackRunId, out string cliOutDir, out string cliResourceDir, out bool cliSchedBench, out bool cliQuit, out string cliErr))
             {
                 cfg.Enabled = true;
                 cfg.Source = "cli_argv";
                 cfg.OutputDirectory = cliOutDir;
+                cfg.ResourceDirectory = cliResourceDir;
+                cfg.RunSchedulerBenchmark = cliSchedBench;
                 cfg.QuitOnFinish = cfg.QuitOnFinish || cliQuit;
                 cfg.DiagnosticError = cliErr;
                 return cfg;
@@ -83,11 +89,13 @@ namespace Mahjong.Unity.AiPreflight
             if (!string.IsNullOrWhiteSpace(intentUnityExtraString))
             {
                 string[] unityTokens = SplitCommandLineTokens(intentUnityExtraString);
-                if (TryParseTokenArray(unityTokens, persistentDataPath, isAndroidPlatform: true, fallbackRunId, out string uOutDir, out bool uQuit, out string uErr))
+                if (TryParseTokenArray(unityTokens, persistentDataPath, isAndroidPlatform: true, fallbackRunId, out string uOutDir, out string uResourceDir, out bool uSchedBench, out bool uQuit, out string uErr))
                 {
                     cfg.Enabled = true;
                     cfg.Source = "android_intent_unity_string";
                     cfg.OutputDirectory = uOutDir;
+                    cfg.ResourceDirectory = uResourceDir;
+                    cfg.RunSchedulerBenchmark = uSchedBench;
                     cfg.QuitOnFinish = cfg.QuitOnFinish || uQuit;
                     cfg.DiagnosticError = uErr;
                     return cfg;
@@ -160,16 +168,21 @@ namespace Mahjong.Unity.AiPreflight
             bool isAndroidPlatform,
             string fallbackRunId,
             out string outputDir,
+            out string resourceDir,
+            out bool runSchedulerBenchmark,
             out bool quitOnFinish,
             out string diagnosticError)
         {
             outputDir = null;
+            resourceDir = "M205Preflight";
+            runSchedulerBenchmark = false;
             quitOnFinish = false;
             diagnosticError = null;
             if (tokens == null || tokens.Length == 0) return false;
 
             bool foundTrigger = false;
             string rawOut = null;
+            string rawResourceDir = null;
 
             for (int i = 0; i < tokens.Length; i++)
             {
@@ -186,6 +199,21 @@ namespace Mahjong.Unity.AiPreflight
                         rawOut = tokens[++i];
                     }
                 }
+                else if (string.Equals(tok, "-m205-sentis-resource-dir", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (i + 1 >= tokens.Length || string.IsNullOrWhiteSpace(tokens[i + 1]) || tokens[i + 1].StartsWith("-", StringComparison.Ordinal))
+                    {
+                        diagnosticError ??= "MISSING_RESOURCE_DIR_ARG";
+                    }
+                    else
+                    {
+                        rawResourceDir = tokens[++i];
+                    }
+                }
+                else if (string.Equals(tok, "-m205-sentis-scheduler-bench", StringComparison.OrdinalIgnoreCase))
+                {
+                    runSchedulerBenchmark = true;
+                }
                 else if (string.Equals(tok, "-m205-quit", StringComparison.OrdinalIgnoreCase))
                 {
                     quitOnFinish = true;
@@ -193,6 +221,18 @@ namespace Mahjong.Unity.AiPreflight
             }
 
             if (!foundTrigger) return false;
+            if (rawResourceDir != null)
+            {
+                string validatedRes = ValidateRelativeResourceDirectory(rawResourceDir, out string resErr);
+                if (resErr != null)
+                {
+                    diagnosticError ??= resErr;
+                }
+                else
+                {
+                    resourceDir = validatedRes;
+                }
+            }
             if (diagnosticError != null) return true;
 
             if (isAndroidPlatform)
@@ -212,6 +252,26 @@ namespace Mahjong.Unity.AiPreflight
             }
 
             return true;
+        }
+
+        public static string ValidateRelativeResourceDirectory(string rawDir, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(rawDir))
+            {
+                error = "EMPTY_RESOURCE_DIR";
+                return null;
+            }
+            string normalized = rawDir.Trim().Replace('\\', '/').Trim('/');
+            if (normalized.Length == 0 ||
+                normalized.IndexOf("..", StringComparison.Ordinal) >= 0 ||
+                normalized.IndexOf(':') >= 0 ||
+                Path.IsPathRooted(rawDir.Trim()))
+            {
+                error = "INVALID_RESOURCE_DIR_PATH:" + rawDir;
+                return null;
+            }
+            return normalized;
         }
 
         private static string ResolveWritablePath(string persistentDataPath, string subPath, out string error)
