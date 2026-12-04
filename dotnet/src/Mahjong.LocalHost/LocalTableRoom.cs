@@ -26,6 +26,8 @@ namespace Mahjong.LocalHost
         private bool _controlInitialized;
         private bool _phaseStarted;
         private LocalTableRuntime? _authority;
+        private AiInferenceMetricsSnapshot? _finalAiInferenceMetrics;
+        private IReadOnlyList<LocalAiSeatBindingSnapshot>? _finalAiSeatBindings;
 
         private sealed class TicketEntry
         {
@@ -49,6 +51,33 @@ namespace Mahjong.LocalHost
         public string SaveDirectory => LocalTableHostPaths.ResolveSaveDirectory(_options.SaveDirectory);
         public LocalTableSeatPlan SeatPlan => _options.SeatPlan;
         internal LocalTableRuntime AuthorityForTest => _authority!;
+
+        /// <summary>
+        /// Returns a read-only snapshot of the bounded host inference scheduler metrics, or null when
+        /// no <see cref="Mahjong.Ai.IModelInferenceSession"/> was configured for this room. Safe to
+        /// call after <see cref="DisposeAsync"/> to verify post-shutdown worker/slot release.
+        /// </summary>
+        public AiInferenceMetricsSnapshot? GetAiInferenceMetrics()
+        {
+            lock (_gate)
+            {
+                return _authority != null ? _authority.GetAiInferenceMetrics() : _finalAiInferenceMetrics;
+            }
+        }
+
+        /// <summary>
+        /// Returns sanitized per-seat AI binding summaries for this room. Safe to call after
+        /// <see cref="DisposeAsync"/>.
+        /// </summary>
+        public IReadOnlyList<LocalAiSeatBindingSnapshot> GetAiSeatBindings()
+        {
+            lock (_gate)
+            {
+                return _authority != null
+                    ? _authority.GetAiSeatBindings()
+                    : (_finalAiSeatBindings ?? Array.Empty<LocalAiSeatBindingSnapshot>());
+            }
+        }
 
         public static async ValueTask<LocalTableRoom> OpenAsync(
             LocalTableHostOptions options,
@@ -294,7 +323,17 @@ namespace Mahjong.LocalHost
                 _tickets.Clear();
             }
             for (int i = 0; i < connections.Length; i++) await connections[i].DisposeAsync().ConfigureAwait(false);
-            if (authority != null) await authority.DisposeAuthorityAsync().ConfigureAwait(false);
+            if (authority != null)
+            {
+                IReadOnlyList<LocalAiSeatBindingSnapshot> finalBindings = authority.GetAiSeatBindings();
+                await authority.DisposeAuthorityAsync().ConfigureAwait(false);
+                AiInferenceMetricsSnapshot? finalMetrics = authority.GetAiInferenceMetrics();
+                lock (_gate)
+                {
+                    _finalAiSeatBindings = finalBindings;
+                    _finalAiInferenceMetrics = finalMetrics;
+                }
+            }
         }
 
         private LocalTableConnectionTicket NewTicket(LocalViewerRole role, int seat, string account)

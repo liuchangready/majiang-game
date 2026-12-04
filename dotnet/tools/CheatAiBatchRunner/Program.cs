@@ -12,6 +12,7 @@ namespace CheatAiBatchRunner;
 internal static class Program
 {
     private const string DefaultProfile = LocalAiProfiles.RandomCheatBasic;
+    internal const string OnnxCpuProfile = "onnx-cpu";
 
     private static int Main(string[] args)
     {
@@ -33,6 +34,11 @@ internal static class Program
         if (args.Length == 1 && args[0] == "--self-test-model-reference-schema")
         {
             return OnnxPreflightRunner.RunReferenceSchemaSelfTest();
+        }
+
+        if (args.Length == 1 && args[0] == "--self-test-onnx-paired")
+        {
+            return await OnnxPairedSelfTest.RunAsync().ConfigureAwait(false);
         }
 
         if (args.Length >= 1 && args[0] == "--preflight-onnx")
@@ -65,12 +71,12 @@ internal static class Program
         if (options.SeatProfiles.Count > 0)
         {
             string[] unavailable = options.SeatProfiles
-                .Where(profile => !LocalAiProfiles.IsKnown(profile))
+                .Where(profile => !LocalAiProfiles.IsKnown(profile) || UsesModelProfile(profile))
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
             if (unavailable.Length > 0)
             {
-                Console.Error.WriteLine("NOT_RUN: unavailable profile(s): " + string.Join(",", unavailable) + ".");
+                Console.Error.WriteLine("NOT_RUN: unavailable or unsupported profile(s) for single-mode --rounds: " + string.Join(",", unavailable) + ".");
                 return 3;
             }
 
@@ -86,18 +92,27 @@ internal static class Program
         return await RunSingleModeAsync(options).ConfigureAwait(false);
     }
 
+    private static bool IsKnownRunnerProfile(string? profileId) =>
+        LocalAiProfiles.IsKnown(profileId) ||
+        string.Equals(profileId, OnnxCpuProfile, StringComparison.Ordinal);
+
+    private static bool UsesModelProfile(string? profileId) =>
+        string.Equals(profileId, LocalAiProfiles.ModelInference, StringComparison.Ordinal) ||
+        string.Equals(profileId, OnnxCpuProfile, StringComparison.Ordinal);
+
     private static void PrintUsage()
     {
         Console.Error.WriteLine(
             "usage:\n" +
             "  CheatAiBatchRunner --rounds N [--seed N] [--output DIR] [--round-timeout-seconds N] [--overall-timeout-minutes N] [--seat-profiles P0,P1,P2,P3] [--disable-ai-cheats]\n" +
             "  CheatAiBatchRunner --plan-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--output DIR]\n" +
-            "  CheatAiBatchRunner --run-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--opponent-profile ID] [--character-ids C0,C1,C2,C3] [--ruleset-version V] [--max-spend-per-round M] [--reserve-points R] [--round-timeout-seconds N | --round-timeout-ms MS] [--overall-timeout-minutes N | --overall-timeout-ms MS] [--preregistration-path FILE] [--preregistration-sha256 HEX] [--output DIR]\n" +
+            "  CheatAiBatchRunner --run-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--opponent-profile ID] [--character-ids C0,C1,C2,C3] [--ruleset-version V] [--max-spend-per-round M] [--reserve-points R] [--disable-ai-cheats] [--model-dir DIR | --model-manifest FILE] [--onnx-model FILE] [--contract-manifest FILE] [--onnx-intra-op-threads N] [--onnx-inter-op-threads N] [--round-timeout-seconds N | --round-timeout-ms MS] [--overall-timeout-minutes N | --overall-timeout-ms MS] [--preregistration-path FILE] [--preregistration-sha256 HEX] [--output DIR]\n" +
             "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1]\n" +
             "  CheatAiBatchRunner --export-dataset --export-contract-samples FILE --output DIR\n" +
             "  CheatAiBatchRunner --export-dataset --export-ppo-fixture --output DIR [--seed N]\n" +
             "  CheatAiBatchRunner --preflight-onnx --output DIR [--model-dir DIR] [--samples-path FILE] [--iterations N]\n" +
-            "  CheatAiBatchRunner --self-test-paired-statistics");
+            "  CheatAiBatchRunner --self-test-paired-statistics\n" +
+            "  CheatAiBatchRunner --self-test-onnx-paired");
     }
 
     private static async Task<int> RunOnnxPreflightAsync(string[] args)
@@ -239,12 +254,12 @@ internal static class Program
         if (options.SeatProfiles.Count > 0)
         {
             string[] unavailable = options.SeatProfiles
-                .Where(profile => !LocalAiProfiles.IsKnown(profile))
+                .Where(profile => !LocalAiProfiles.IsKnown(profile) || UsesModelProfile(profile))
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
             if (unavailable.Length > 0)
             {
-                Console.Error.WriteLine("NOT_RUN: unavailable profile(s): " + string.Join(",", unavailable) + ".");
+                Console.Error.WriteLine("NOT_RUN: unavailable or unsupported profile(s) for --export-dataset: " + string.Join(",", unavailable) + ".");
                 return 3;
             }
 
@@ -272,12 +287,12 @@ internal static class Program
             options.OpponentProfile,
         };
         string[] unavailable = profilesToCheck
-            .Where(profile => !LocalAiProfiles.IsKnown(profile))
+            .Where(profile => !LocalAiProfiles.IsKnown(profile) || UsesModelProfile(profile))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         if (unavailable.Length > 0)
         {
-            Console.Error.WriteLine("NOT_RUN: unavailable profile(s): " + string.Join(",", unavailable) + ".");
+            Console.Error.WriteLine("NOT_RUN: unavailable or unsupported profile(s) for --export-dataset: " + string.Join(",", unavailable) + ".");
             return 3;
         }
 
@@ -673,7 +688,7 @@ internal static class Program
         Console.WriteLine("sha256_manifest=" + res.Sha256ManifestPath);
     }
 
-    private static async Task<int> RunPairedBatchAsync(RunnerOptions options)
+    internal static async Task<int> RunPairedBatchAsync(RunnerOptions options)
     {
         string[] profilesToCheck = new[]
         {
@@ -682,13 +697,34 @@ internal static class Program
             options.OpponentProfile,
         };
         string[] unavailable = profilesToCheck
-            .Where(profile => !LocalAiProfiles.IsKnown(profile))
+            .Where(profile => !IsKnownRunnerProfile(profile))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         if (unavailable.Length > 0)
         {
             Console.Error.WriteLine("NOT_RUN: unavailable profile(s): " + string.Join(",", unavailable) + ".");
             return 3;
+        }
+
+        bool candidateUsesModel = UsesModelProfile(options.CandidateProfile);
+        bool controlUsesModel = UsesModelProfile(options.ControlProfile);
+        bool opponentUsesModel = UsesModelProfile(options.OpponentProfile);
+        if (candidateUsesModel || controlUsesModel || opponentUsesModel)
+        {
+            if (!candidateUsesModel || controlUsesModel || opponentUsesModel)
+            {
+                Console.Error.WriteLine(
+                    "ERROR: ONNX paired runner only supports a model profile on --candidate-profile; " +
+                    $"--control-profile ('{options.ControlProfile}') and --opponent-profile ('{options.OpponentProfile}') must be non-model profiles.");
+                return 2;
+            }
+
+            if (!options.DisableAiCheats)
+            {
+                Console.Error.WriteLine(
+                    "ERROR: ONNX paired runner requires --disable-ai-cheats (no-cheat contract: all 4 seats must disable AI cheats).");
+                return 2;
+            }
         }
 
         string fullOutput = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options.OutputDirectory));
@@ -706,6 +742,14 @@ internal static class Program
             Console.Error.WriteLine("ERROR: paired output was not published: Output directory is already occupied: " + fullOutput);
             return 2;
         }
+
+        (ValidatedOnnxSessionHandle? onnxHandle, int onnxErrorExit) =
+            await PrepareOnnxSessionIfNeededAsync(options, profilesToCheck).ConfigureAwait(false);
+        if (onnxErrorExit != 0)
+        {
+            return onnxErrorExit;
+        }
+        using ValidatedOnnxSessionHandle? ownedOnnxHandle = onnxHandle;
 
         string lockPath = Path.Combine(parent, "." + leaf + ".paired-run.lock");
         FileStream outputLock;
@@ -806,6 +850,7 @@ internal static class Program
                                 options.CandidateProfile,
                                 rotationSeed,
                                 options,
+                                ownedOnnxHandle,
                                 roundsDirectory,
                                 decisionsWriter,
                                 pairedRoundsWriter,
@@ -824,6 +869,7 @@ internal static class Program
                                 options.ControlProfile,
                                 rotationSeed,
                                 options,
+                                ownedOnnxHandle,
                                 roundsDirectory,
                                 decisionsWriter,
                                 pairedRoundsWriter,
@@ -842,6 +888,11 @@ internal static class Program
                 await pairedRoundsWriter.FlushAsync().ConfigureAwait(false);
             }
 
+            if (ownedOnnxHandle != null)
+            {
+                ownedOnnxHandle.Dispose();
+            }
+
             stopwatch.Stop();
             var plan = new PairedRunPlan.Plan(
                 "plan",
@@ -855,6 +906,32 @@ internal static class Program
             BehaviorAggregate behaviorAggregate = ComputeBehaviorAggregate(telemetries, options);
             ReconciliationAggregate reconciliationSummary = ComputeReconciliationAggregate(telemetries);
 
+            object? onnxModelConfig = ownedOnnxHandle == null
+                ? null
+                : new
+                {
+                    modelId = ownedOnnxHandle.Info.ModelId,
+                    manifestSchemaVersion = ownedOnnxHandle.Info.ManifestSchemaVersion,
+                    manifestPath = ownedOnnxHandle.Info.ManifestPath,
+                    manifestSha256 = ownedOnnxHandle.Info.ManifestSha256,
+                    onnxPath = ownedOnnxHandle.Info.OnnxPath,
+                    onnxSizeBytes = ownedOnnxHandle.Info.OnnxSizeBytes,
+                    onnxSha256 = ownedOnnxHandle.Info.OnnxSha256,
+                    contractManifestPath = string.IsNullOrEmpty(ownedOnnxHandle.Info.ContractManifestPath) ? null : ownedOnnxHandle.Info.ContractManifestPath,
+                    contractSchemaVersion = ownedOnnxHandle.Info.ContractSchemaVersion,
+                    contractLayoutVersion = ownedOnnxHandle.Info.ContractLayoutVersion,
+                    contractFeatureVersion = ownedOnnxHandle.Info.ContractFeatureVersion,
+                    contractCapabilityVersion = ownedOnnxHandle.Info.ContractCapabilityVersion,
+                    contractManifestSha256 = ownedOnnxHandle.Info.ContractManifestSha256,
+                    intraOpNumThreads = ownedOnnxHandle.Info.IntraOpNumThreads,
+                    interOpNumThreads = ownedOnnxHandle.Info.InterOpNumThreads,
+                    coldLoadMs = ownedOnnxHandle.Info.ColdLoadMs,
+                    warmupRuns = ownedOnnxHandle.Info.WarmupRuns,
+                    warmupMaxMs = ownedOnnxHandle.Info.WarmupMaxMs,
+                    sessionsCreated = 1,
+                    sessionsDisposed = ownedOnnxHandle.IsDisposed ? 1 : 0,
+                };
+
             var executionConfig = new
             {
                 mode = "run-pairs",
@@ -867,12 +944,14 @@ internal static class Program
                 opponentProfileId = options.OpponentProfile,
                 characterIds = options.CharacterIds,
                 rulesetVersion = options.RulesetVersion,
-                maxSpendPerRound = options.MaxSpendPerRound,
+                aiCheatsEnabled = !options.DisableAiCheats,
+                maxSpendPerRound = options.DisableAiCheats ? 0 : options.MaxSpendPerRound,
                 reservePoints = options.ReservePoints,
                 roundTimeoutMs = (long)options.EffectiveRoundTimeout.TotalMilliseconds,
                 overallTimeoutMs = (long)options.EffectiveOverallTimeout.TotalMilliseconds,
                 preregistrationPath = string.IsNullOrEmpty(options.PreregistrationPath) ? null : options.PreregistrationPath,
                 preregistrationSha256 = string.IsNullOrEmpty(options.PreregistrationSha256) ? null : options.PreregistrationSha256,
+                onnxModel = onnxModelConfig,
                 startedUtc,
                 finishedUtc = DateTimeOffset.UtcNow,
                 totalWallClockMilliseconds = (long)stopwatch.Elapsed.TotalMilliseconds,
@@ -932,6 +1011,20 @@ internal static class Program
             Console.WriteLine("paired_rounds_jsonl=" + Path.Combine(fullOutput, "paired-rounds.jsonl"));
             Console.WriteLine("decisions_jsonl=" + Path.Combine(fullOutput, "decisions.jsonl"));
             Console.WriteLine("manifest=" + Path.Combine(fullOutput, "sha256.txt"));
+            if (ownedOnnxHandle != null)
+            {
+                Console.WriteLine(
+                    "onnx_run_summary modelId=" + ownedOnnxHandle.Info.ModelId +
+                    " manifestSha256=" + ownedOnnxHandle.Info.ManifestSha256 +
+                    " onnxSha256=" + ownedOnnxHandle.Info.OnnxSha256 +
+                    " sessionDisposed=" + ownedOnnxHandle.IsDisposed +
+                    " candidateModelAccepted=" + behaviorAggregate.Candidate.ModelOrdinaryAccepted +
+                    " candidateFallbacks=" + behaviorAggregate.Candidate.OrdinaryFallbacks +
+                    " candidateTimeoutDefaults=" + behaviorAggregate.Candidate.TimeoutDefaults +
+                    " candidateSchedulerSucceeded=" + behaviorAggregate.Candidate.SchedulerModelSucceeded +
+                    " controlModelAccepted=" + behaviorAggregate.Control.ModelOrdinaryAccepted +
+                    " controlSchedulerRequests=" + behaviorAggregate.Control.SchedulerTotalRequests);
+            }
             if (statistics.FirstFailure != null)
             {
                 Console.Error.WriteLine(
@@ -975,6 +1068,7 @@ internal static class Program
         string targetProfileId,
         ulong rotationSeed,
         RunnerOptions options,
+        ValidatedOnnxSessionHandle? onnxHandle,
         string roundsDirectory,
         StreamWriter decisionsWriter,
         StreamWriter pairedRoundsWriter,
@@ -992,11 +1086,27 @@ internal static class Program
         ulong strategyBaseSeed = PairedRunPlan.DeriveStrategyBaseSeed(rotationSeed);
         var seatSeeds = new ulong[4];
         var seatProfiles = new CharacterAiProfile[4];
+        bool isCandidateLeg = string.Equals(legName, "candidate", StringComparison.Ordinal);
+        bool legUsesModel = isCandidateLeg && UsesModelProfile(targetProfileId);
+        if (!legUsesModel && UsesModelProfile(targetProfileId))
+        {
+            throw new InvalidOperationException("Control leg must never bind a model profile: " + targetProfileId);
+        }
+        if (UsesModelProfile(options.OpponentProfile))
+        {
+            throw new InvalidOperationException("Opponent seats must never bind a model profile: " + options.OpponentProfile);
+        }
         for (int seat = 0; seat < 4; seat++)
         {
             seatSeeds[seat] = PairedRunPlan.DeriveSeatStrategySeed(rotationSeed, seat);
             string seatProfileId = seat == rotationIndex ? targetProfileId : options.OpponentProfile;
-            seatProfiles[seat] = BuildSeatProfile(seatProfileId, seatSeeds[seat], options.MaxSpendPerRound, options.ReservePoints);
+            seatProfiles[seat] = BuildSeatProfile(
+                seatProfileId,
+                seatSeeds[seat],
+                options.MaxSpendPerRound,
+                options.ReservePoints,
+                options.DisableAiCheats,
+                onnxHandle?.Info);
         }
 
         string roomId = pairId + "-r" + rotationIndex.ToString(CultureInfo.InvariantCulture) + "-" + legName;
@@ -1005,6 +1115,7 @@ internal static class Program
 
         var recorder = new DecisionRecorder();
         var environment = new DeterministicEnvironment(shuffleSeed);
+        IModelInferenceSession? legSession = legUsesModel ? onnxHandle?.Session : null;
         var hostOptions = new LocalTableHostOptions
         {
             SaveDirectory = saveDirectory,
@@ -1020,6 +1131,7 @@ internal static class Program
             {
                 Seed = strategyBaseSeed,
                 SeatProfiles = seatProfiles,
+                ModelSession = legSession,
             },
             AiDecisionObserver = recorder,
         };
@@ -1029,15 +1141,17 @@ internal static class Program
         LocalRoundSummary? summary = null;
         string status = "failed";
         string error = string.Empty;
+        IReadOnlyList<LocalAiSeatBindingSnapshot> seatBindings = Array.Empty<LocalAiSeatBindingSnapshot>();
+        AiInferenceMetricsSnapshot? postShutdownMetrics = null;
+        LocalTableRoom? room = null;
 
         try
         {
-            await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(hostOptions, overallToken).ConfigureAwait(false))
-            {
-                using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(overallToken);
-                roundTimeout.CancelAfter(options.EffectiveRoundTimeout);
-                summary = await WaitForTerminalAsync(saveDirectory, roundTimeout.Token).ConfigureAwait(false);
-            }
+            room = await LocalTableHost.OpenRoomAsync(hostOptions, overallToken).ConfigureAwait(false);
+            seatBindings = room.GetAiSeatBindings();
+            using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(overallToken);
+            roundTimeout.CancelAfter(options.EffectiveRoundTimeout);
+            summary = await WaitForTerminalAsync(saveDirectory, roundTimeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!overallToken.IsCancellationRequested)
         {
@@ -1054,10 +1168,23 @@ internal static class Program
             status = "failed";
             error = exception.GetType().Name + ": " + exception.Message;
         }
+        finally
+        {
+            if (room != null)
+            {
+                await room.DisposeAsync().ConfigureAwait(false);
+                postShutdownMetrics = room.GetAiInferenceMetrics();
+                if (seatBindings.Count == 0)
+                {
+                    seatBindings = room.GetAiSeatBindings();
+                }
+            }
+        }
 
         roundWatch.Stop();
         DateTimeOffset finishedUtc = DateTimeOffset.UtcNow;
         DecisionRecord[] decisions = recorder.Snapshot();
+        HashSet<string> fallbackDecisionKeys = CollectFallbackDecisionKeys(decisions);
 
         string roundId = summary != null && !string.IsNullOrWhiteSpace(summary.RoundId) ? summary.RoundId : expectedRoundId;
         bool? terminal = summary?.Finished;
@@ -1071,7 +1198,14 @@ internal static class Program
             .Select(u => new SeatCheatUsageRecord { Seat = u.Seat, Reason = u.Reason, Count = u.Count, SpentPoints = u.SpentPoints })
             .ToArray() ?? Array.Empty<SeatCheatUsageRecord>();
 
-        RoundReconciliation reconciliation = ReconcileRound(summary, decisions);
+        RoundReconciliation reconciliation = ReconcileRound(
+            summary,
+            decisions,
+            options.DisableAiCheats,
+            legUsesModel,
+            rotationIndex,
+            seatBindings,
+            postShutdownMetrics);
         bool passed = false;
 
         if (summary != null && string.IsNullOrEmpty(error))
@@ -1109,6 +1243,7 @@ internal static class Program
         for (int i = 0; i < decisions.Length; i++)
         {
             DecisionRecord d = decisions[i];
+            string decisionSource = ResolveDecisionSource(d, fallbackDecisionKeys);
             await decisionsWriter.WriteLineAsync(JsonSerializer.Serialize(
                 new
                 {
@@ -1122,6 +1257,7 @@ internal static class Program
                     d.Seat,
                     d.Phase,
                     d.DecisionKind,
+                    decisionSource,
                     d.OptionId,
                     d.CapabilityId,
                     d.Status,
@@ -1155,7 +1291,12 @@ internal static class Program
 
         await decisionsWriter.FlushAsync().ConfigureAwait(false);
 
-        RoundBehaviorStats behaviorStats = ComputeRoundBehaviorStats(decisions, seatCheatUsage, rotationIndex);
+        RoundBehaviorStats behaviorStats = ComputeRoundBehaviorStats(
+            decisions,
+            fallbackDecisionKeys,
+            seatCheatUsage,
+            rotationIndex,
+            postShutdownMetrics);
         var telemetry = new PairedRoundTelemetry
         {
             PairId = pairId,
@@ -1190,6 +1331,20 @@ internal static class Program
             StartedUtc = startedUtc,
             FinishedUtc = finishedUtc,
             Error = error,
+            ModelSessionBound = legSession != null,
+            SeatBindings = seatBindings.Select(b => new SeatBindingTelemetry
+            {
+                Seat = b.Seat,
+                ProfileId = b.ProfileId,
+                RequestedStrategyId = b.RequestedStrategyId,
+                EffectiveStrategyId = b.EffectiveStrategyId,
+                ModelVersion = b.ModelVersion,
+                UsesModelInference = b.UsesModelInference,
+                IsDegradedFallback = b.IsDegradedFallback,
+                FallbackReason = b.FallbackReason,
+                CheatsEnabled = b.CheatsEnabled,
+            }).ToArray(),
+            InferenceMetrics = postShutdownMetrics == null ? null : InferenceMetricsTelemetry.FromSnapshot(postShutdownMetrics),
             Reconciliation = reconciliation,
             BehaviorStats = behaviorStats,
         };
@@ -1222,16 +1377,132 @@ internal static class Program
         return (leg, telemetry);
     }
 
+    private static async Task<(ValidatedOnnxSessionHandle? Handle, int ErrorExitCode)> PrepareOnnxSessionIfNeededAsync(
+        RunnerOptions options,
+        IEnumerable<string> usedProfiles)
+    {
+        bool anyModelProfile = usedProfiles.Any(UsesModelProfile);
+        if (!anyModelProfile)
+        {
+            if (options.HasAnyOnnxOption)
+            {
+                Console.Error.WriteLine(
+                    "ERROR: ONNX model options (--model-dir/--model-manifest/--onnx-model/--contract-manifest/--onnx-*-op-threads) " +
+                    "require an explicit model profile ('" + OnnxCpuProfile + "' or '" + LocalAiProfiles.ModelInference + "').");
+                return (null, 2);
+            }
+
+            return (null, 0);
+        }
+
+        try
+        {
+            var req = new OnnxCandidateLoadRequest
+            {
+                ModelDir = string.IsNullOrEmpty(options.ModelDir) ? null : options.ModelDir,
+                ModelManifestPath = string.IsNullOrEmpty(options.ModelManifestPath) ? null : options.ModelManifestPath,
+                OnnxModelPath = string.IsNullOrEmpty(options.OnnxModelPath) ? null : options.OnnxModelPath,
+                ContractManifestPath = string.IsNullOrEmpty(options.ContractManifestPath) ? null : options.ContractManifestPath,
+                IntraOpNumThreads = options.OnnxIntraOpThreads,
+                InterOpNumThreads = options.OnnxInterOpThreads,
+            };
+            ValidatedOnnxSessionHandle handle = await OnnxCandidateModelLoader.ValidateAndLoadAsync(req).ConfigureAwait(false);
+            return (handle, 0);
+        }
+        catch (OnnxModelValidationException ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return (null, ex.ExitCode);
+        }
+    }
+
+    private static HashSet<string> CollectFallbackDecisionKeys(DecisionRecord[] decisions)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < decisions.Length; i++)
+        {
+            DecisionRecord d = decisions[i];
+            if ((d.DecisionKind == "ordinary-fallback" || d.DecisionKind == "cheat-fallback") &&
+                !string.IsNullOrWhiteSpace(d.DecisionId))
+            {
+                keys.Add($"{d.RoundId}|{d.Seat}|{d.DecisionId}|{d.StateVersion}");
+            }
+        }
+
+        return keys;
+    }
+
+    private static string ResolveDecisionSource(DecisionRecord d, HashSet<string> fallbackDecisionKeys)
+    {
+        if (d.DecisionKind == "timeout-default")
+        {
+            return "timeout-default";
+        }
+
+        if (d.DecisionKind == "strategy-fallback")
+        {
+            return "strategy-fallback";
+        }
+
+        if (d.DecisionKind == "ordinary-fallback" || d.DecisionKind == "cheat-fallback")
+        {
+            return "fallback";
+        }
+
+        if (d.DecisionKind == "cheat-skip")
+        {
+            if (string.Equals(d.ReasonCode, "MODEL_SKIPPED", StringComparison.Ordinal))
+            {
+                return "model";
+            }
+
+            if (string.Equals(d.ReasonCode, "CHEAT_DISABLED", StringComparison.Ordinal) ||
+                string.Equals(d.ReasonCode, "STRATEGY_SKIPPED", StringComparison.Ordinal))
+            {
+                return "heuristic";
+            }
+
+            return "fallback";
+        }
+
+        if (!string.IsNullOrWhiteSpace(d.DecisionId) &&
+            fallbackDecisionKeys.Contains($"{d.RoundId}|{d.Seat}|{d.DecisionId}|{d.StateVersion}"))
+        {
+            return "fallback";
+        }
+
+        return string.Equals(d.StrategyId, LocalAiProfiles.ModelInference, StringComparison.Ordinal)
+            ? "model"
+            : "heuristic";
+    }
+
     private static CharacterAiProfile BuildSeatProfile(
         string profileId,
         ulong seatSeed,
         int maxSpend,
         int reservePoints,
-        bool disableAiCheats = false)
+        bool disableAiCheats = false,
+        ValidatedOnnxModelInfo? onnxModel = null)
     {
         var cheatPolicy = disableAiCheats
             ? new AiCheatPolicy(enabled: false, maxSpendPerRound: 0, reservePoints: reservePoints)
             : new AiCheatPolicy(enabled: true, maxSpendPerRound: maxSpend, reservePoints: reservePoints);
+
+        if (UsesModelProfile(profileId))
+        {
+            if (onnxModel == null)
+            {
+                throw new InvalidOperationException("ONNX model metadata is required for model profile: " + profileId);
+            }
+
+            return CharacterAiProfile.CreateModel(
+                profileId: profileId,
+                style: CharacterStyle.Neutral,
+                cheatPolicy: cheatPolicy,
+                modelVersion: onnxModel.ModelId,
+                fallbackStrategyId: LocalAiProfiles.Basic,
+                seed: seatSeed);
+        }
 
         return profileId switch
         {
@@ -1258,7 +1529,14 @@ internal static class Program
         };
     }
 
-    private static RoundReconciliation ReconcileRound(LocalRoundSummary? summary, DecisionRecord[] decisions)
+    private static RoundReconciliation ReconcileRound(
+        LocalRoundSummary? summary,
+        DecisionRecord[] decisions,
+        bool disableAiCheats,
+        bool legUsesModel,
+        int targetSeat,
+        IReadOnlyList<LocalAiSeatBindingSnapshot> seatBindings,
+        AiInferenceMetricsSnapshot? postShutdownMetrics)
     {
         if (summary == null)
         {
@@ -1268,6 +1546,97 @@ internal static class Program
         if (summary.CheatBalances.Count != 4)
         {
             return new RoundReconciliation { Passed = false, Error = "CheatBalances length != 4." };
+        }
+
+        if (disableAiCheats)
+        {
+            if (summary.SeatCheatUsage.Count != 0 || summary.CheatBalances.Any(b => b != 120))
+            {
+                return new RoundReconciliation
+                {
+                    Passed = false,
+                    Error = "AI cheats were disabled (--disable-ai-cheats), but authoritative cheat usage or balance change occurred.",
+                };
+            }
+
+            if (decisions.Any(d => d.DecisionKind == "cheat" && d.Status == "accepted"))
+            {
+                return new RoundReconciliation
+                {
+                    Passed = false,
+                    Error = "AI cheats were disabled (--disable-ai-cheats), but an accepted cheat decision was recorded.",
+                };
+            }
+
+            if (seatBindings.Count == 4 && seatBindings.Any(b => b.CheatsEnabled))
+            {
+                return new RoundReconciliation
+                {
+                    Passed = false,
+                    Error = "AI cheats were disabled (--disable-ai-cheats), but seat binding reported CheatsEnabled=true.",
+                };
+            }
+        }
+
+        if (seatBindings.Count != 4)
+        {
+            return new RoundReconciliation { Passed = false, Error = "SeatBindings length != 4." };
+        }
+
+        if (legUsesModel)
+        {
+            LocalAiSeatBindingSnapshot targetBinding = seatBindings[targetSeat];
+            if (!targetBinding.UsesModelInference ||
+                targetBinding.IsDegradedFallback ||
+                !string.Equals(targetBinding.EffectiveStrategyId, LocalAiProfiles.ModelInference, StringComparison.Ordinal))
+            {
+                return new RoundReconciliation
+                {
+                    Passed = false,
+                    Error = $"Target seat {targetSeat} did not bind cleanly to model-inference (strategy={targetBinding.EffectiveStrategyId}, degraded={targetBinding.IsDegradedFallback}, reason={targetBinding.FallbackReason}).",
+                };
+            }
+
+            for (int seat = 0; seat < 4; seat++)
+            {
+                if (seat != targetSeat && (seatBindings[seat].UsesModelInference || seatBindings[seat].IsDegradedFallback))
+                {
+                    return new RoundReconciliation
+                    {
+                        Passed = false,
+                        Error = $"Opponent seat {seat} unexpectedly bound to model-inference on candidate leg (targetSeat={targetSeat}).",
+                    };
+                }
+            }
+
+            if (postShutdownMetrics == null)
+            {
+                return new RoundReconciliation { Passed = false, Error = "Post-shutdown AI inference metrics missing on model leg." };
+            }
+
+            if (postShutdownMetrics.InUseSlotCount != 0 ||
+                postShutdownMetrics.CancelledPendingExitSlotCount != 0 ||
+                postShutdownMetrics.ShutdownTimedOutWorkersCount != 0 ||
+                postShutdownMetrics.AvailableSlotCount != postShutdownMetrics.MaxConcurrentWorkers)
+            {
+                return new RoundReconciliation
+                {
+                    Passed = false,
+                    Error = $"Scheduler worker/slot release incomplete after room shutdown (avail={postShutdownMetrics.AvailableSlotCount}/{postShutdownMetrics.MaxConcurrentWorkers}, inUse={postShutdownMetrics.InUseSlotCount}, pendingExit={postShutdownMetrics.CancelledPendingExitSlotCount}, shutdownTimeouts={postShutdownMetrics.ShutdownTimedOutWorkersCount}).",
+                };
+            }
+        }
+        else
+        {
+            if (postShutdownMetrics != null)
+            {
+                return new RoundReconciliation { Passed = false, Error = "Non-model leg unexpectedly created an AI inference scheduler." };
+            }
+
+            if (seatBindings.Any(b => b.UsesModelInference))
+            {
+                return new RoundReconciliation { Passed = false, Error = "Non-model leg unexpectedly bound a seat to model-inference." };
+            }
         }
 
         // Verify per-seat ledger conservation: initial 120 - balance == sum(SeatCheatUsage) == sum(accepted cheat OptionCost).
@@ -1362,8 +1731,10 @@ internal static class Program
 
     private static RoundBehaviorStats ComputeRoundBehaviorStats(
         DecisionRecord[] decisions,
+        HashSet<string> fallbackDecisionKeys,
         SeatCheatUsageRecord[] seatCheatUsage,
-        int targetSeat)
+        int targetSeat,
+        AiInferenceMetricsSnapshot? metrics)
     {
         var stats = new RoundBehaviorStats();
         foreach (DecisionRecord d in decisions)
@@ -1373,9 +1744,14 @@ internal static class Program
                 continue;
             }
 
+            string decisionSource = ResolveDecisionSource(d, fallbackDecisionKeys);
             if (d.DecisionKind == "ordinary" && d.Status == "selected")
             {
                 stats.OrdinaryWindows++;
+                if (decisionSource == "model") stats.ModelOrdinarySelected++;
+                else if (decisionSource == "fallback") stats.FallbackOrdinarySelected++;
+                else if (decisionSource == "heuristic") stats.HeuristicOrdinarySelected++;
+
                 if (HasCapability(d.LegalCapabilities, "Riichi")) stats.RiichiOpportunities++;
                 if (HasCapability(d.LegalCapabilities, "Chi") ||
                     HasCapability(d.LegalCapabilities, "Pon") ||
@@ -1385,6 +1761,10 @@ internal static class Program
             }
             else if (d.DecisionKind == "ordinary" && d.Status == "accepted")
             {
+                if (decisionSource == "model") stats.ModelOrdinaryAccepted++;
+                else if (decisionSource == "fallback") stats.FallbackOrdinaryAccepted++;
+                else if (decisionSource == "heuristic") stats.HeuristicOrdinaryAccepted++;
+
                 if (d.OptionId.StartsWith("riichi", StringComparison.OrdinalIgnoreCase)) stats.RiichiAccepted++;
                 else if (d.OptionId.StartsWith("chi", StringComparison.OrdinalIgnoreCase) ||
                          d.OptionId.StartsWith("pon", StringComparison.OrdinalIgnoreCase) ||
@@ -1393,6 +1773,14 @@ internal static class Program
                          d.OptionId.StartsWith("added-kan", StringComparison.OrdinalIgnoreCase)) stats.MeldAccepted++;
                 else if (string.Equals(d.OptionId, "tsumo", StringComparison.OrdinalIgnoreCase) ||
                          string.Equals(d.OptionId, "ron", StringComparison.OrdinalIgnoreCase)) stats.WinAccepted++;
+            }
+            else if (d.DecisionKind == "ordinary-rejected")
+            {
+                if (decisionSource == "model") stats.ModelOrdinaryRejected++;
+            }
+            else if (d.DecisionKind == "ordinary-fallback")
+            {
+                stats.OrdinaryFallbacks++;
             }
             else if (d.DecisionKind is "cheat" or "cheat-skip" or "cheat-fallback")
             {
@@ -1430,6 +1818,24 @@ internal static class Program
             {
                 stats.StrategyFallbacks++;
             }
+        }
+
+        if (metrics != null)
+        {
+            stats.SchedulerTotalRequests = metrics.TotalRequests;
+            stats.SchedulerModelSucceeded = metrics.ModelSucceededCount;
+            stats.SchedulerSoftTimeouts = metrics.SoftTimeoutCount;
+            stats.SchedulerBackendErrorFallbacks = metrics.BackendErrorFallbackCount;
+            stats.SchedulerBackendCancelled = metrics.BackendCancelledCount;
+            stats.SchedulerInvalidOutputFallbacks = metrics.InvalidOutputFallbackCount;
+            stats.SchedulerEncodingFallbacks = metrics.EncodingFallbackCount;
+            stats.SchedulerBudgetSkipped = metrics.BudgetSkippedCount;
+            stats.SchedulerAuthoritativeDeadlines = metrics.AuthoritativeDeadlineReachedCount;
+            stats.SchedulerLateResultsDiscarded = metrics.LateResultDiscardedCount;
+            stats.SchedulerInvalidatedResultsDiscarded = metrics.InvalidatedResultDiscardedCount;
+            stats.SchedulerShutdownTimedOutWorkers = metrics.ShutdownTimedOutWorkersCount;
+            stats.SchedulerPostShutdownInUseSlots = metrics.InUseSlotCount;
+            stats.SchedulerPostShutdownCancelledPendingSlots = metrics.CancelledPendingExitSlotCount;
         }
 
         stats.TargetSeatSpentPoints = seatCheatUsage.Where(u => u.Seat == targetSeat).Sum(u => u.SpentPoints);
@@ -1487,6 +1893,28 @@ internal static class Program
             CheatRejected = list.Sum(t => t.BehaviorStats.CheatRejected),
             TimeoutDefaults = list.Sum(t => t.BehaviorStats.TimeoutDefaults),
             StrategyFallbacks = list.Sum(t => t.BehaviorStats.StrategyFallbacks),
+            ModelOrdinarySelected = list.Sum(t => t.BehaviorStats.ModelOrdinarySelected),
+            ModelOrdinaryAccepted = list.Sum(t => t.BehaviorStats.ModelOrdinaryAccepted),
+            ModelOrdinaryRejected = list.Sum(t => t.BehaviorStats.ModelOrdinaryRejected),
+            FallbackOrdinarySelected = list.Sum(t => t.BehaviorStats.FallbackOrdinarySelected),
+            FallbackOrdinaryAccepted = list.Sum(t => t.BehaviorStats.FallbackOrdinaryAccepted),
+            HeuristicOrdinarySelected = list.Sum(t => t.BehaviorStats.HeuristicOrdinarySelected),
+            HeuristicOrdinaryAccepted = list.Sum(t => t.BehaviorStats.HeuristicOrdinaryAccepted),
+            OrdinaryFallbacks = list.Sum(t => t.BehaviorStats.OrdinaryFallbacks),
+            SchedulerTotalRequests = list.Sum(t => t.BehaviorStats.SchedulerTotalRequests),
+            SchedulerModelSucceeded = list.Sum(t => t.BehaviorStats.SchedulerModelSucceeded),
+            SchedulerSoftTimeouts = list.Sum(t => t.BehaviorStats.SchedulerSoftTimeouts),
+            SchedulerBackendErrorFallbacks = list.Sum(t => t.BehaviorStats.SchedulerBackendErrorFallbacks),
+            SchedulerBackendCancelled = list.Sum(t => t.BehaviorStats.SchedulerBackendCancelled),
+            SchedulerInvalidOutputFallbacks = list.Sum(t => t.BehaviorStats.SchedulerInvalidOutputFallbacks),
+            SchedulerEncodingFallbacks = list.Sum(t => t.BehaviorStats.SchedulerEncodingFallbacks),
+            SchedulerBudgetSkipped = list.Sum(t => t.BehaviorStats.SchedulerBudgetSkipped),
+            SchedulerAuthoritativeDeadlines = list.Sum(t => t.BehaviorStats.SchedulerAuthoritativeDeadlines),
+            SchedulerLateResultsDiscarded = list.Sum(t => t.BehaviorStats.SchedulerLateResultsDiscarded),
+            SchedulerInvalidatedResultsDiscarded = list.Sum(t => t.BehaviorStats.SchedulerInvalidatedResultsDiscarded),
+            SchedulerShutdownTimedOutWorkers = list.Sum(t => t.BehaviorStats.SchedulerShutdownTimedOutWorkers),
+            SchedulerPostShutdownInUseSlots = list.Sum(t => t.BehaviorStats.SchedulerPostShutdownInUseSlots),
+            SchedulerPostShutdownCancelledPendingSlots = list.Sum(t => t.BehaviorStats.SchedulerPostShutdownCancelledPendingSlots),
         };
     }
 
@@ -2326,7 +2754,7 @@ internal static class Program
         }
     }
 
-    private sealed class RunnerOptions
+    internal sealed class RunnerOptions
     {
         public int Rounds { get; private set; } = 100;
         public ulong Seed { get; private set; } = 20261111UL;
@@ -2358,6 +2786,19 @@ internal static class Program
         public double TestRatio { get; private set; } = 0.1;
         public string ExportContractSamplesPath { get; private set; } = string.Empty;
         public bool ExportPpoFixture { get; private set; }
+        public string ModelDir { get; private set; } = string.Empty;
+        public string ModelManifestPath { get; private set; } = string.Empty;
+        public string OnnxModelPath { get; private set; } = string.Empty;
+        public string ContractManifestPath { get; private set; } = string.Empty;
+        public int OnnxIntraOpThreads { get; private set; } = 1;
+        public int OnnxInterOpThreads { get; private set; } = 1;
+        private bool HasOnnxThreadsOption { get; set; }
+        public bool HasAnyOnnxOption =>
+            !string.IsNullOrEmpty(ModelDir) ||
+            !string.IsNullOrEmpty(ModelManifestPath) ||
+            !string.IsNullOrEmpty(OnnxModelPath) ||
+            !string.IsNullOrEmpty(ContractManifestPath) ||
+            HasOnnxThreadsOption;
 
         public TimeSpan EffectiveRoundTimeout => RoundTimeoutMs > 0
             ? TimeSpan.FromMilliseconds(RoundTimeoutMs)
@@ -2559,6 +3000,34 @@ internal static class Program
                         if (string.IsNullOrWhiteSpace(value)) return null;
                         options.ExportContractSamplesPath = Path.GetFullPath(value);
                         break;
+                    case "--model-dir":
+                        if (string.IsNullOrWhiteSpace(value)) return null;
+                        options.ModelDir = Path.GetFullPath(value);
+                        break;
+                    case "--model-manifest":
+                        if (string.IsNullOrWhiteSpace(value)) return null;
+                        options.ModelManifestPath = Path.GetFullPath(value);
+                        break;
+                    case "--onnx-model":
+                        if (string.IsNullOrWhiteSpace(value)) return null;
+                        options.OnnxModelPath = Path.GetFullPath(value);
+                        break;
+                    case "--contract-manifest":
+                        if (string.IsNullOrWhiteSpace(value)) return null;
+                        options.ContractManifestPath = Path.GetFullPath(value);
+                        break;
+                    case "--onnx-intra-op-threads":
+                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int intraThreads) || intraThreads < 1)
+                            return null;
+                        options.OnnxIntraOpThreads = intraThreads;
+                        options.HasOnnxThreadsOption = true;
+                        break;
+                    case "--onnx-inter-op-threads":
+                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int interThreads) || interThreads < 1)
+                            return null;
+                        options.OnnxInterOpThreads = interThreads;
+                        options.HasOnnxThreadsOption = true;
+                        break;
                     default:
                         return null;
                 }
@@ -2580,7 +3049,12 @@ internal static class Program
                  options.HasRulesetVersionOption || options.HasMaxSpendOption ||
                  options.HasReservePointsOption || options.HasPreregOption ||
                  options.HasRoundTimeoutOption || options.HasOverallTimeoutOption ||
-                 options.ExportDataset))
+                 options.ExportDataset || options.HasAnyOnnxOption))
+            {
+                return null;
+            }
+
+            if (options.HasAnyOnnxOption && (options.ExportDataset || options.RunPairs == 0))
             {
                 return null;
             }
@@ -2655,8 +3129,80 @@ internal static class Program
         public DateTimeOffset StartedUtc { get; set; }
         public DateTimeOffset FinishedUtc { get; set; }
         public string Error { get; set; } = string.Empty;
+        public bool ModelSessionBound { get; set; }
+        public SeatBindingTelemetry[] SeatBindings { get; set; } = Array.Empty<SeatBindingTelemetry>();
+        public InferenceMetricsTelemetry? InferenceMetrics { get; set; }
         public RoundReconciliation Reconciliation { get; set; } = new();
         public RoundBehaviorStats BehaviorStats { get; set; } = new();
+    }
+
+    private sealed class SeatBindingTelemetry
+    {
+        public int Seat { get; set; }
+        public string ProfileId { get; set; } = string.Empty;
+        public string RequestedStrategyId { get; set; } = string.Empty;
+        public string EffectiveStrategyId { get; set; } = string.Empty;
+        public string ModelVersion { get; set; } = string.Empty;
+        public bool UsesModelInference { get; set; }
+        public bool IsDegradedFallback { get; set; }
+        public string FallbackReason { get; set; } = string.Empty;
+        public bool CheatsEnabled { get; set; }
+    }
+
+    private sealed class InferenceMetricsTelemetry
+    {
+        public long TotalRequests { get; set; }
+        public long ModelSucceededCount { get; set; }
+        public long EncodingFallbackCount { get; set; }
+        public long BudgetSkippedCount { get; set; }
+        public long RemainingBelowMinimumCount { get; set; }
+        public long NonPositiveBudgetCount { get; set; }
+        public long CircuitBreakerOpenSkipCount { get; set; }
+        public long SlotUnavailableCount { get; set; }
+        public long AuthoritativeDeadlineReachedCount { get; set; }
+        public long SoftTimeoutCount { get; set; }
+        public long BackendErrorFallbackCount { get; set; }
+        public long BackendCancelledCount { get; set; }
+        public long InvalidOutputFallbackCount { get; set; }
+        public long LateResultDiscardedCount { get; set; }
+        public long InvalidatedResultDiscardedCount { get; set; }
+        public long StaleWindowRejectedCount { get; set; }
+        public long ReconciledOriginalRequestCount { get; set; }
+        public long CircuitBreakerTripsCount { get; set; }
+        public long ShutdownTimedOutWorkersCount { get; set; }
+        public int MaxConcurrentWorkers { get; set; }
+        public int PeakConcurrentWorkers { get; set; }
+        public int AvailableSlotCount { get; set; }
+        public int InUseSlotCount { get; set; }
+        public int CancelledPendingExitSlotCount { get; set; }
+
+        public static InferenceMetricsTelemetry FromSnapshot(AiInferenceMetricsSnapshot m) => new()
+        {
+            TotalRequests = m.TotalRequests,
+            ModelSucceededCount = m.ModelSucceededCount,
+            EncodingFallbackCount = m.EncodingFallbackCount,
+            BudgetSkippedCount = m.BudgetSkippedCount,
+            RemainingBelowMinimumCount = m.RemainingBelowMinimumCount,
+            NonPositiveBudgetCount = m.NonPositiveBudgetCount,
+            CircuitBreakerOpenSkipCount = m.CircuitBreakerOpenSkipCount,
+            SlotUnavailableCount = m.SlotUnavailableCount,
+            AuthoritativeDeadlineReachedCount = m.AuthoritativeDeadlineReachedCount,
+            SoftTimeoutCount = m.SoftTimeoutCount,
+            BackendErrorFallbackCount = m.BackendErrorFallbackCount,
+            BackendCancelledCount = m.BackendCancelledCount,
+            InvalidOutputFallbackCount = m.InvalidOutputFallbackCount,
+            LateResultDiscardedCount = m.LateResultDiscardedCount,
+            InvalidatedResultDiscardedCount = m.InvalidatedResultDiscardedCount,
+            StaleWindowRejectedCount = m.StaleWindowRejectedCount,
+            ReconciledOriginalRequestCount = m.ReconciledOriginalRequestCount,
+            CircuitBreakerTripsCount = m.CircuitBreakerTripsCount,
+            ShutdownTimedOutWorkersCount = m.ShutdownTimedOutWorkersCount,
+            MaxConcurrentWorkers = m.MaxConcurrentWorkers,
+            PeakConcurrentWorkers = m.PeakConcurrentWorkers,
+            AvailableSlotCount = m.AvailableSlotCount,
+            InUseSlotCount = m.InUseSlotCount,
+            CancelledPendingExitSlotCount = m.CancelledPendingExitSlotCount,
+        };
     }
 
     private sealed class SeatCheatUsageRecord
@@ -2707,6 +3253,28 @@ internal static class Program
         public int CheatRejected { get; set; }
         public int TimeoutDefaults { get; set; }
         public int StrategyFallbacks { get; set; }
+        public int ModelOrdinarySelected { get; set; }
+        public int ModelOrdinaryAccepted { get; set; }
+        public int ModelOrdinaryRejected { get; set; }
+        public int FallbackOrdinarySelected { get; set; }
+        public int FallbackOrdinaryAccepted { get; set; }
+        public int HeuristicOrdinarySelected { get; set; }
+        public int HeuristicOrdinaryAccepted { get; set; }
+        public int OrdinaryFallbacks { get; set; }
+        public long SchedulerTotalRequests { get; set; }
+        public long SchedulerModelSucceeded { get; set; }
+        public long SchedulerSoftTimeouts { get; set; }
+        public long SchedulerBackendErrorFallbacks { get; set; }
+        public long SchedulerBackendCancelled { get; set; }
+        public long SchedulerInvalidOutputFallbacks { get; set; }
+        public long SchedulerEncodingFallbacks { get; set; }
+        public long SchedulerBudgetSkipped { get; set; }
+        public long SchedulerAuthoritativeDeadlines { get; set; }
+        public long SchedulerLateResultsDiscarded { get; set; }
+        public long SchedulerInvalidatedResultsDiscarded { get; set; }
+        public long SchedulerShutdownTimedOutWorkers { get; set; }
+        public int SchedulerPostShutdownInUseSlots { get; set; }
+        public int SchedulerPostShutdownCancelledPendingSlots { get; set; }
     }
 
     private sealed class BehaviorAggregate
@@ -2740,6 +3308,28 @@ internal static class Program
         public int CheatRejected { get; set; }
         public int TimeoutDefaults { get; set; }
         public int StrategyFallbacks { get; set; }
+        public int ModelOrdinarySelected { get; set; }
+        public int ModelOrdinaryAccepted { get; set; }
+        public int ModelOrdinaryRejected { get; set; }
+        public int FallbackOrdinarySelected { get; set; }
+        public int FallbackOrdinaryAccepted { get; set; }
+        public int HeuristicOrdinarySelected { get; set; }
+        public int HeuristicOrdinaryAccepted { get; set; }
+        public int OrdinaryFallbacks { get; set; }
+        public long SchedulerTotalRequests { get; set; }
+        public long SchedulerModelSucceeded { get; set; }
+        public long SchedulerSoftTimeouts { get; set; }
+        public long SchedulerBackendErrorFallbacks { get; set; }
+        public long SchedulerBackendCancelled { get; set; }
+        public long SchedulerInvalidOutputFallbacks { get; set; }
+        public long SchedulerEncodingFallbacks { get; set; }
+        public long SchedulerBudgetSkipped { get; set; }
+        public long SchedulerAuthoritativeDeadlines { get; set; }
+        public long SchedulerLateResultsDiscarded { get; set; }
+        public long SchedulerInvalidatedResultsDiscarded { get; set; }
+        public long SchedulerShutdownTimedOutWorkers { get; set; }
+        public long SchedulerPostShutdownInUseSlots { get; set; }
+        public long SchedulerPostShutdownCancelledPendingSlots { get; set; }
     }
 
     private sealed class RunSummary

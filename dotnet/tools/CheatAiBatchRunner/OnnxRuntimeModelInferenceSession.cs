@@ -106,19 +106,53 @@ internal sealed class OnnxRuntimeModelInferenceSession : IModelInferenceSession,
         ContractVersion = contractVersion ?? AiTensorContractVersion.Current;
 
         var sw = Stopwatch.StartNew();
-        using var sessionOptions = new SessionOptions
-        {
-            IntraOpNumThreads = intraOpNumThreads,
-            InterOpNumThreads = interOpNumThreads,
-            ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-        };
+        using var sessionOptions = CreateSessionOptions(intraOpNumThreads, interOpNumThreads);
         _session = new InferenceSession(ModelPath, sessionOptions);
         sw.Stop();
         ColdLoadMs = sw.Elapsed.TotalMilliseconds;
 
         ValidateSessionMetadata();
     }
+
+    public OnnxRuntimeModelInferenceSession(
+        byte[] onnxModelBytes,
+        string modelPathLabel,
+        string modelVersion = "mahjong-preflight-small-fp32-v1",
+        int intraOpNumThreads = 1,
+        int interOpNumThreads = 1,
+        AiTensorContractVersion? contractVersion = null)
+    {
+        if (onnxModelBytes == null || onnxModelBytes.Length == 0)
+        {
+            throw new ArgumentException("ONNX model bytes must be non-empty.", nameof(onnxModelBytes));
+        }
+
+        if (intraOpNumThreads < 1) throw new ArgumentOutOfRangeException(nameof(intraOpNumThreads));
+        if (interOpNumThreads < 1) throw new ArgumentOutOfRangeException(nameof(interOpNumThreads));
+
+        ModelPath = string.IsNullOrWhiteSpace(modelPathLabel) ? "<memory>" : Path.GetFullPath(modelPathLabel);
+        ModelVersion = string.IsNullOrWhiteSpace(modelVersion) ? "mahjong-preflight-small-fp32-v1" : modelVersion;
+        IntraOpNumThreads = intraOpNumThreads;
+        InterOpNumThreads = interOpNumThreads;
+        ContractVersion = contractVersion ?? AiTensorContractVersion.Current;
+
+        var sw = Stopwatch.StartNew();
+        using var sessionOptions = CreateSessionOptions(intraOpNumThreads, interOpNumThreads);
+        _session = new InferenceSession(onnxModelBytes, sessionOptions);
+        sw.Stop();
+        ColdLoadMs = sw.Elapsed.TotalMilliseconds;
+
+        ValidateSessionMetadata();
+    }
+
+    private static SessionOptions CreateSessionOptions(int intraOpNumThreads, int interOpNumThreads) =>
+        new()
+        {
+            IntraOpNumThreads = intraOpNumThreads,
+            InterOpNumThreads = interOpNumThreads,
+            ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+            GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+        };
 
     public string ModelPath { get; }
 
