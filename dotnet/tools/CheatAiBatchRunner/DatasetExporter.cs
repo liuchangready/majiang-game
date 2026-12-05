@@ -774,15 +774,17 @@ internal sealed class DatasetExporter : IDisposable
         }
     }
 
-    public DatasetPublishResult CommitAndPublish()
+    public DatasetPublishResult CommitAndPublish(CancellationToken cancellationToken = default)
     {
         if (_finalized)
             throw new InvalidOperationException("DatasetExporter has already committed.");
 
+        cancellationToken.ThrowIfCancellationRequested();
         foreach (SplitBuffer buf in _splits.Values)
         {
             if (buf.Rows.Count > 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 FlushSplitShard(buf);
             }
         }
@@ -879,6 +881,7 @@ internal sealed class DatasetExporter : IDisposable
             fs.Write(bytes, 0, bytes.Length);
             fs.Flush(flushToDisk: true);
         }
+        cancellationToken.ThrowIfCancellationRequested();
         File.Move(manifestTmp, manifestPath, overwrite: false);
 
         string shaPath = Path.Combine(_stagingDir, "sha256.txt");
@@ -890,8 +893,10 @@ internal sealed class DatasetExporter : IDisposable
             fs.Write(bytes, 0, bytes.Length);
             fs.Flush(flushToDisk: true);
         }
+        cancellationToken.ThrowIfCancellationRequested();
         File.Move(shaTmp, shaPath, overwrite: false);
 
+        cancellationToken.ThrowIfCancellationRequested();
         Directory.Move(_stagingDir, _fullOutput);
         _finalized = true;
 
