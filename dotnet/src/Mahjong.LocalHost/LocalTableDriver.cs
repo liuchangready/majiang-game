@@ -2665,6 +2665,7 @@ namespace Mahjong.LocalHost
                 replayed: submitResult.Replayed);
             if (frozen.DatasetContext != null)
             {
+                LocalAiDatasetActionEvidence actionEvidence = BuildAuthorizedOrdinaryActionEvidence(frozen, currentObservation);
                 EmitOrdinarySubmissionDatasetTrace(
                     currentObservation,
                     frozen.RecoveryGeneration,
@@ -2674,7 +2675,8 @@ namespace Mahjong.LocalHost
                     submitResult.Receipt?.RequestId.Value ?? submittedRequestId,
                     frozen.ObservedProfileId,
                     frozen.ObservedStrategyId,
-                    frozen.DatasetContext);
+                    frozen.DatasetContext,
+                    actionEvidence);
             }
         }
 
@@ -3655,6 +3657,74 @@ namespace Mahjong.LocalHost
             return binding.EffectiveStrategyId + "@" + ver;
         }
 
+        private static LocalAiDatasetActionEvidence BuildAuthorizedOrdinaryActionEvidence(
+            FrozenAiSubmission frozen,
+            Mahjong.Ai.AiObservation observation)
+        {
+            var candidates = new LocalAiDatasetCandidateAction[observation.LegalActions.Count];
+            for (int i = 0; i < observation.LegalActions.Count; i++)
+            {
+                LegalActionOption opt = observation.LegalActions[i];
+                string? kanKind = null;
+                string? abortiveDraw = null;
+                if (observation.BasicContext != null &&
+                    observation.BasicContext.TryGetFacts(opt, out BasicCandidateFacts facts))
+                {
+                    kanKind = facts.KanKind?.ToString();
+                    abortiveDraw = facts.AbortiveDraw?.ToString();
+                }
+
+                int[] tileIds = opt.Tiles.Count == 0
+                    ? Array.Empty<int>()
+                    : opt.Tiles.Select(t => t.Value).ToArray();
+                candidates[i] = new LocalAiDatasetCandidateAction(
+                    slot: i,
+                    kind: opt.Kind.ToString(),
+                    optionId: opt.OptionId ?? opt.Kind.ToString(),
+                    tileId: opt.Tile?.Value,
+                    tileIds: tileIds,
+                    kanKind: kanKind,
+                    abortiveDraw: abortiveDraw);
+            }
+
+            AiWindowBinding bound = frozen.BoundIdentity;
+            if (frozen.CommandEnvelope != null)
+            {
+                RoundCommand cmd = frozen.CommandEnvelope.Command;
+                int[] meldTiles = cmd.MeldTiles == null || cmd.MeldTiles.Count == 0
+                    ? Array.Empty<int>()
+                    : cmd.MeldTiles.Select(t => t.Value).ToArray();
+                return new LocalAiDatasetActionEvidence(
+                    frozenLegalActions: candidates,
+                    commandApi: bound.Api ?? string.Empty,
+                    commandAction: cmd.Action.ToString(),
+                    commandTileId: cmd.Tile?.Value,
+                    commandMeldTileIds: meldTiles,
+                    payloadSha256: frozen.CommandEnvelope.PayloadSha256?.ToHex() ?? bound.PayloadSha256?.ToHex() ?? string.Empty);
+            }
+
+            if (frozen.SettlementRequest != null)
+            {
+                TableSettlementIntent intent = frozen.SettlementRequest.Intent;
+                return new LocalAiDatasetActionEvidence(
+                    frozenLegalActions: candidates,
+                    commandApi: bound.Api ?? string.Empty,
+                    commandAction: intent.Action.ToString(),
+                    commandTileId: null,
+                    commandMeldTileIds: Array.Empty<int>(),
+                    payloadSha256: bound.PayloadSha256?.ToHex() ?? string.Empty,
+                    abortiveDrawReason: intent.AbortiveReason?.ToString());
+            }
+
+            return new LocalAiDatasetActionEvidence(
+                frozenLegalActions: candidates,
+                commandApi: bound.Api ?? string.Empty,
+                commandAction: string.Empty,
+                commandTileId: null,
+                commandMeldTileIds: Array.Empty<int>(),
+                payloadSha256: bound.PayloadSha256?.ToHex() ?? string.Empty);
+        }
+
         private void EmitOrdinarySubmissionDatasetTrace(
             Mahjong.Ai.AiObservation observation,
             long recoveryGeneration,
@@ -3664,7 +3734,8 @@ namespace Mahjong.LocalHost
             string requestId,
             string observedProfileId,
             string observedStrategyId,
-            DatasetFrozenTraceContext ctx)
+            DatasetFrozenTraceContext ctx,
+            LocalAiDatasetActionEvidence? actionEvidence = null)
         {
             bool accepted = submitResult.IsSuccess;
             bool definitive = IsDefinitiveOutcome(submitResult.Status);
@@ -3715,7 +3786,8 @@ namespace Mahjong.LocalHost
                 isCapacityOverflow: ctx.IsCapacityOverflow,
                 behaviorLogProb: preservedLogProb,
                 valueEstimate: preservedValue,
-                inputs: ctx.Inputs);
+                inputs: ctx.Inputs,
+                actionEvidence: actionEvidence);
         }
 
         private void EmitCheatSubmissionDatasetTrace(
@@ -3821,7 +3893,8 @@ namespace Mahjong.LocalHost
             bool isCapacityOverflow,
             float? behaviorLogProb,
             float? valueEstimate,
-            AiEncodedInputsSnapshot? inputs)
+            AiEncodedInputsSnapshot? inputs,
+            LocalAiDatasetActionEvidence? actionEvidence = null)
         {
             if (_datasetObserver == null)
             {
@@ -3874,7 +3947,8 @@ namespace Mahjong.LocalHost
                 hasValueEstimate: valueEstimate.HasValue,
                 valueEstimate: valueEstimate ?? 0.0f,
                 encodedInputsValid: inputs != null,
-                inputs: inputs));
+                inputs: inputs,
+                actionEvidence: actionEvidence));
         }
 
         private List<AiWindowBinding>? SnapshotPendingBindingsForSeat(int seat)
