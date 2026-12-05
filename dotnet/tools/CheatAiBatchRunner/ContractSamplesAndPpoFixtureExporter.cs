@@ -159,13 +159,172 @@ internal static class ContractSamplesAndPpoFixtureExporter
                 return 1;
             }
 
-            Console.WriteLine("PASS dataset self-test: samples=8 bcEligible=1 ppoValid=0 replayedDedup=3 rejected=3 softTimeout=2 authTimeout=1");
+            if (!VerifyAtomicPpoSidecarCommitBoundary(tempDir))
+            {
+                return 1;
+            }
+
+            Console.WriteLine("PASS dataset self-test: samples=8 bcEligible=1 ppoValid=0 replayedDedup=3 rejected=3 softTimeout=2 authTimeout=1 atomicSidecarCommit=pass");
             return 0;
         }
         finally
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    private static bool VerifyAtomicPpoSidecarCommitBoundary(string tempDir)
+    {
+        var seatMeta = Enumerable.Range(0, 4).Select(s => (object)new { seat = s, profile_id = "onnx-cpu" }).ToArray();
+        DatasetExportOptions MakeOpts(string outPath) => new()
+        {
+            OutputDirectory = outPath,
+            RulesetVersion = "v5-riichi-standard-1",
+            RulesetVersionNumber = 1,
+            ShardMaxSamples = 100,
+            TrainRatio = 0.8,
+            ValRatio = 0.1,
+            TestRatio = 0.1,
+            AiCheatsEnabled = false,
+            ExportMode = "ppo-rounds-localhost",
+            SeatMetadata = seatMeta,
+            RequirePpoSidecar = true,
+        };
+
+        void AssertNoFinalOutput(string outPath)
+        {
+            if (Directory.Exists(outPath) || File.Exists(outPath))
+                throw new InvalidOperationException($"Half-published output exists: {outPath}");
+            if (File.Exists(outPath + ".ppo_sidecar.json") || File.Exists(outPath + ".ppo_sidecar.sha256"))
+                throw new InvalidOperationException($"Unexpected sibling sidecar file exists for {outPath}");
+        }
+
+        // 1. Occupied destination (existing directory or existing file) rejects upfront and preserves sentinel.
+        string outOccDir = Path.Combine(tempDir, "occ-dir");
+        Directory.CreateDirectory(outOccDir);
+        File.WriteAllText(Path.Combine(outOccDir, "keep.txt"), "SENTINEL_DIR");
+        bool threw = false;
+        try { using var _ = DatasetExporter.CreateExclusive(MakeOpts(outOccDir)); }
+        catch (IOException) { threw = true; }
+        if (!threw || File.ReadAllText(Path.Combine(outOccDir, "keep.txt")) != "SENTINEL_DIR")
+        {
+            Console.Error.WriteLine("FAIL occupied output dir did not reject/preserve sentinel.");
+            return false;
+        }
+
+        string outOccFile = Path.Combine(tempDir, "occ-file");
+        File.WriteAllText(outOccFile, "SENTINEL_FILE");
+        threw = false;
+        try { using var _ = DatasetExporter.CreateExclusive(MakeOpts(outOccFile)); }
+        catch (IOException) { threw = true; }
+        if (!threw || File.ReadAllText(outOccFile) != "SENTINEL_FILE")
+        {
+            Console.Error.WriteLine("FAIL occupied output file did not reject/preserve sentinel.");
+            return false;
+        }
+
+        // 2. Real Windows FileShare.Read handle held on staged ppo_sidecar.json + commit failure at before_output_move:
+        //    no final path becomes readable before commit; after closing handle, same-path retry succeeds cleanly.
+        string outReadLock = Path.Combine(tempDir, "read-handle-repro");
+        string leafReadLock = Path.GetFileName(outReadLock);
+        FileStream? readHandle = null;
+        threw = false;
+        try
+        {
+            using (var exp = DatasetExporter.CreateExclusive(MakeOpts(outReadLock)))
+            {
+                try
+                {
+                    exp.CommitAndPublish(
+                        CancellationToken.None,
+                        manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"dataset_manifest_sha256\":\"" + manifestSha + "\"}"),
+                        stage =>
+                        {
+                            if (stage != "before_output_move") return;
+                            AssertNoFinalOutput(outReadLock);
+                            string staged = Directory.GetDirectories(tempDir, leafReadLock + ".staging-*").Single();
+                            readHandle = new FileStream(
+                                Path.Combine(staged, "ppo_sidecar.json"),
+                                FileMode.Open,
+                                FileAccess.Read,
+                                FileShare.Read);
+                            throw new IOException("Injected final publication failure while read handle is open.");
+                        });
+                }
+                catch (IOException) { threw = true; }
+            }
+            if (!threw)
+            {
+                Console.Error.WriteLine("FAIL read-handle failure did not throw.");
+                return false;
+            }
+            AssertNoFinalOutput(outReadLock);
+        }
+        finally
+        {
+            readHandle?.Dispose();
+        }
+        AssertNoFinalOutput(outReadLock);
+
+        // Same-path retry immediately after handle close MUST succeed without manual cleanup!
+        using (var retry = DatasetExporter.CreateExclusive(MakeOpts(outReadLock)))
+        {
+            DatasetPublishResult res = retry.CommitAndPublish(
+                CancellationToken.None,
+                manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"dataset_manifest_sha256\":\"" + manifestSha + "\"}"));
+            if (res.PpoSidecar == null ||
+                !File.Exists(res.ManifestPath) ||
+                !File.Exists(Path.Combine(outReadLock, "ppo_sidecar.json")) ||
+                !File.Exists(Path.Combine(outReadLock, "ppo_sidecar.sha256")))
+            {
+                Console.Error.WriteLine("FAIL same-path retry after read-handle close failed.");
+                return false;
+            }
+            string shaTxt = File.ReadAllText(res.Sha256ManifestPath);
+            if (!shaTxt.Contains("  ppo_sidecar.json\n", StringComparison.Ordinal) ||
+                !shaTxt.Contains("  ppo_sidecar.sha256\n", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine("FAIL sha256.txt missing co-located sidecar entries.");
+                return false;
+            }
+        }
+
+        // 3. Cancellation / normal failure removes staging dir too and allows same-path retry.
+        string outCancel = Path.Combine(tempDir, "cancel-commit");
+        string leafCancel = Path.GetFileName(outCancel);
+        using var cts = new CancellationTokenSource();
+        threw = false;
+        using (var exp = DatasetExporter.CreateExclusive(MakeOpts(outCancel)))
+        {
+            try
+            {
+                exp.CommitAndPublish(
+                    cts.Token,
+                    manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"manifest\":\"" + manifestSha + "\"}"),
+                    stage => { if (stage == "before_output_move") cts.Cancel(); });
+            }
+            catch (OperationCanceledException) { threw = true; }
+        }
+        if (!threw) { Console.Error.WriteLine("FAIL cancel-commit did not throw."); return false; }
+        AssertNoFinalOutput(outCancel);
+        if (Directory.GetFileSystemEntries(tempDir, leafCancel + ".*").Length > 0)
+        {
+            Console.Error.WriteLine("FAIL cancel-commit left staging/lock artifacts.");
+            return false;
+        }
+
+        using (var retryCancel = DatasetExporter.CreateExclusive(MakeOpts(outCancel)))
+        {
+            DatasetPublishResult res2 = retryCancel.CommitAndPublish(
+                CancellationToken.None,
+                manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"dataset_manifest_sha256\":\"" + manifestSha + "\"}"));
+            if (res2.PpoSidecar == null || !File.Exists(res2.PpoSidecar.SidecarPath))
+            {
+                Console.Error.WriteLine("FAIL retry after cancel did not publish cleanly.");
+                return false;
+            }
+        }
+        return true;
     }
 
     public static DatasetPublishResult ExportContractSamples(string samplesPath, string outputDirectory)
