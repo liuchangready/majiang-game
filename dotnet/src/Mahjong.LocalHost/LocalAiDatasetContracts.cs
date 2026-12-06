@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Mahjong.Ai;
 
 namespace Mahjong.LocalHost
@@ -119,7 +120,8 @@ namespace Mahjong.LocalHost
             bool hasValueEstimate,
             float valueEstimate,
             bool encodedInputsValid,
-            AiEncodedInputsSnapshot? inputs)
+            AiEncodedInputsSnapshot? inputs,
+            LocalAiDatasetActionEvidence? actionEvidence = null)
         {
             RoomId = roomId ?? string.Empty;
             RoundId = roundId ?? string.Empty;
@@ -163,6 +165,7 @@ namespace Mahjong.LocalHost
             ValueEstimate = valueEstimate;
             EncodedInputsValid = encodedInputsValid;
             Inputs = inputs;
+            ActionEvidence = actionEvidence;
         }
 
         public string RoomId { get; }
@@ -207,6 +210,74 @@ namespace Mahjong.LocalHost
         public float ValueEstimate { get; }
         public bool EncodedInputsValid { get; }
         public AiEncodedInputsSnapshot? Inputs { get; }
+
+        public LocalAiDatasetActionEvidence? ActionEvidence { get; }
+    }
+
+    /// <summary>
+    /// Frozen legal candidate descriptor captured for an authorized seat window so
+    /// PPO action-binding sidecars can distinguish candidates of the same action kind.
+    /// </summary>
+    public sealed class LocalAiDatasetCandidateAction
+    {
+        public LocalAiDatasetCandidateAction(
+            int slot,
+            string kind,
+            string optionId,
+            int? tileId,
+            int[] tileIds,
+            string? kanKind = null,
+            string? abortiveDraw = null)
+        {
+            Slot = slot;
+            Kind = kind ?? string.Empty;
+            OptionId = optionId ?? string.Empty;
+            TileId = tileId;
+            TileIds = tileIds ?? Array.Empty<int>();
+            KanKind = kanKind;
+            AbortiveDraw = abortiveDraw;
+        }
+
+        public int Slot { get; }
+        public string Kind { get; }
+        public string OptionId { get; }
+        public int? TileId { get; }
+        public int[] TileIds { get; }
+        public string? KanKind { get; }
+        public string? AbortiveDraw { get; }
+    }
+
+    /// <summary>
+    /// Authoritative command/payload binding for an authorized seat submission.
+    /// Never contains opponent hidden hands, wall order, or seeds.
+    /// </summary>
+    public sealed class LocalAiDatasetActionEvidence
+    {
+        public LocalAiDatasetActionEvidence(
+            IReadOnlyList<LocalAiDatasetCandidateAction> frozenLegalActions,
+            string commandApi,
+            string commandAction,
+            int? commandTileId,
+            int[] commandMeldTileIds,
+            string payloadSha256,
+            string? abortiveDrawReason = null)
+        {
+            FrozenLegalActions = frozenLegalActions ?? Array.Empty<LocalAiDatasetCandidateAction>();
+            CommandApi = commandApi ?? string.Empty;
+            CommandAction = commandAction ?? string.Empty;
+            CommandTileId = commandTileId;
+            CommandMeldTileIds = commandMeldTileIds ?? Array.Empty<int>();
+            PayloadSha256 = payloadSha256 ?? string.Empty;
+            AbortiveDrawReason = abortiveDrawReason;
+        }
+
+        public IReadOnlyList<LocalAiDatasetCandidateAction> FrozenLegalActions { get; }
+        public string CommandApi { get; }
+        public string CommandAction { get; }
+        public int? CommandTileId { get; }
+        public int[] CommandMeldTileIds { get; }
+        public string PayloadSha256 { get; }
+        public string? AbortiveDrawReason { get; }
     }
 
     /// <summary>

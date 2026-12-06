@@ -500,6 +500,132 @@ namespace Mahjong.LocalHost.Tests
             }
         }
 
+        [Fact]
+        public async Task PpoModelSampling_AuthoritativeRejection_ClearsTelemetryAndPreservesConservation()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "m204-ppo-rej-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var clock = new ControllableMonotonicClock(1_000L);
+                var rejectedTcs = new TaskCompletionSource<LocalAiDatasetWindowTrace>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var observer = new RecordingDatasetObserver(w =>
+                {
+                    if (w.Seat == 0 && w.IsRejected)
+                    {
+                        rejectedTcs.TrySetResult(w);
+                    }
+                });
+
+                var env = new FixedDeterministicEnv(20261207UL).Create();
+                env.Clock = clock;
+
+                var seatProfiles = new[]
+                {
+                    CharacterAiProfile.CreateModel("s0-ppo-rej", seed: 101UL),
+                    CharacterAiProfile.CreateBasic("s1", seed: 202UL),
+                    CharacterAiProfile.CreateBasic("s2", seed: 303UL),
+                    CharacterAiProfile.CreateBasic("s3", seed: 404UL),
+                };
+
+                var options = new LocalTableHostOptions
+                {
+                    SaveDirectory = tempDir,
+                    RoomId = "m204-ppo-rej-room",
+                    RulesetVersion = 1,
+                    OwnerInstanceId = "m204-test",
+                    LeaseDuration = TimeSpan.FromMinutes(10),
+                    AutoFlushInterval = TimeSpan.FromMilliseconds(250),
+                    Environment = env,
+                    SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>()),
+                    Ai = new LocalAiOptions
+                    {
+                        Seed = 777UL,
+                        ModelSession = new StubModelSession(buf =>
+                        {
+                            int validCount = 0;
+                            int firstValid = -1;
+                            for (int i = 0; i < AiFeatureEncoder.OrdinaryMaxActions; i++)
+                            {
+                                if (buf.LegalActionMask[i] == 1.0f)
+                                {
+                                    if (firstValid < 0) firstValid = i;
+                                    validCount++;
+                                }
+                            }
+                            float lp = -MathF.Log(Math.Max(1, validCount));
+                            buf.Value[0] = 0.05f;
+                            return ModelInferenceOutcome.FromSampledSlot(firstValid, lp, 0.05f);
+                        }),
+                        SeatProfiles = seatProfiles,
+                    },
+                    AiDatasetObserver = observer,
+                    AiDatasetAuthorizedSeats = new[] { true, false, false, false },
+                };
+
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(45));
+                CancellationToken ct = timeoutCts.Token;
+                LocalRoundSummary? summary = null;
+                await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(options, ct))
+                {
+                    LocalTableRuntime rt = room.AuthorityForTest;
+                    TableActor actor = rt.ActorForTest;
+                    int submitSeq = 0;
+                    rt.DriverForTest.BeforeFrozenSubmitForTest = async bound =>
+                    {
+                        if (bound.Seat == 0 && Interlocked.Increment(ref submitSeq) == 3)
+                        {
+                            clock.Advance(25_000L);
+                            await actor.TickAsync(TableTickRequest.Empty, ct).ConfigureAwait(false);
+                        }
+                    };
+
+                    while (!ct.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            summary = await LocalTableHost.GetRoundSummaryAsync(tempDir, ct);
+                            if (summary.Finished) break;
+                        }
+                        catch (LocalTableException ex) when (ex.ErrorKind == LocalTableErrorKind.Unavailable)
+                        {
+                        }
+                        await Task.Delay(25, ct);
+                    }
+                }
+
+                Assert.NotNull(summary);
+                Assert.True(summary!.Finished);
+                Assert.True(summary.WallConserved);
+                Assert.Equal(136, summary.WallAssignedCount);
+                Assert.Equal(100_000L, summary.FinalScores.Sum() + summary.RemainingRiichiSticks * 1000L);
+
+                LocalAiDatasetWindowTrace rej = await rejectedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.True(rej.IsRejected);
+                Assert.False(rej.AuthoritativeAccepted);
+                Assert.Equal("rejected", rej.DecisionStatus);
+                Assert.False(rej.HasBehaviorLogProb);
+                Assert.False(rej.HasValueEstimate);
+
+                List<LocalAiDatasetWindowTrace> acceptedPpo = observer.Windows
+                    .Where(w => w.Seat == 0 && w.AuthoritativeAccepted && w.HasBehaviorLogProb)
+                    .ToList();
+                Assert.True(acceptedPpo.Count >= 2);
+                foreach (LocalAiDatasetWindowTrace w in acceptedPpo)
+                {
+                    Assert.NotNull(w.ActionEvidence);
+                    Assert.True(w.ActionEvidence!.FrozenLegalActions.Count > w.SelectedIndex);
+                    Assert.False(string.IsNullOrEmpty(w.ActionEvidence.PayloadSha256));
+                    Assert.False(string.IsNullOrEmpty(w.ActionEvidence.CommandApi));
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
         private static AiObservation CreateSampleOrdinaryObservation(long decisionDeadlineMillis = 61_000L)
         {
             var hand = new[]

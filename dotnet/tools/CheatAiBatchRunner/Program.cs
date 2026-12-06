@@ -46,6 +46,11 @@ internal static class Program
             return await ExportOrderCoordinator.RunSelfTestAsync().ConfigureAwait(false);
         }
 
+        if (args.Length == 1 && args[0] == "--self-test-ppo-sampling")
+        {
+            return await OnnxPpoSamplingInferenceSession.RunSelfTestAsync().ConfigureAwait(false);
+        }
+
         if (args.Length >= 1 && args[0] == "--preflight-onnx")
         {
             return await RunOnnxPreflightAsync(args).ConfigureAwait(false);
@@ -112,7 +117,7 @@ internal static class Program
             "  CheatAiBatchRunner --rounds N [--seed N] [--output DIR] [--round-timeout-seconds N] [--overall-timeout-minutes N] [--seat-profiles P0,P1,P2,P3] [--disable-ai-cheats]\n" +
             "  CheatAiBatchRunner --plan-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--output DIR]\n" +
             "  CheatAiBatchRunner --run-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--opponent-profile ID] [--character-ids C0,C1,C2,C3] [--ruleset-version V] [--max-spend-per-round M] [--reserve-points R] [--disable-ai-cheats] [--model-dir DIR | --model-manifest FILE] [--onnx-model FILE] [--contract-manifest FILE] [--onnx-intra-op-threads N] [--onnx-inter-op-threads N] [--round-timeout-seconds N | --round-timeout-ms MS] [--overall-timeout-minutes N | --overall-timeout-ms MS] [--preregistration-path FILE] [--preregistration-sha256 HEX] [--output DIR]\n" +
-            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1] [--export-workers N]\n" +
+            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1] [--export-workers N] [--ppo-sample-seed N --model-dir DIR|--model-manifest FILE [--ppo-truncation-mode MODE]]\n" +
             "  CheatAiBatchRunner --export-dataset --export-contract-samples FILE --output DIR\n" +
             "  CheatAiBatchRunner --export-dataset --export-ppo-fixture --output DIR [--seed N]\n" +
             "  CheatAiBatchRunner --preflight-onnx --output DIR [--model-dir DIR] [--samples-path FILE] [--iterations N]\n" +
@@ -259,8 +264,9 @@ internal static class Program
 
         if (options.SeatProfiles.Count > 0)
         {
+            bool allowModelProfiles = options.PpoSampleSeed.HasValue;
             string[] unavailable = options.SeatProfiles
-                .Where(profile => !LocalAiProfiles.IsKnown(profile) || UsesModelProfile(profile))
+                .Where(profile => !IsKnownRunnerProfile(profile) || (!allowModelProfiles && UsesModelProfile(profile)))
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();
             if (unavailable.Length > 0)
@@ -275,6 +281,21 @@ internal static class Program
                     "NOT_RUN: --seat-profiles=[" + string.Join(",", options.SeatProfiles) +
                     "]; four-seat LocalHost execution requires exactly 4 profiles.");
                 return 3;
+            }
+        }
+
+        if (options.PpoSampleSeed.HasValue)
+        {
+            if (!options.DisableAiCheats)
+            {
+                Console.Error.WriteLine("ERROR: --ppo-sample-seed requires --disable-ai-cheats (L1 no-cheat PPO contract).");
+                return 2;
+            }
+
+            if (options.SeatProfiles.Count != 4 || !options.SeatProfiles.Any(UsesModelProfile))
+            {
+                Console.Error.WriteLine("ERROR: --ppo-sample-seed requires --seat-profiles with at least one model profile ('onnx-cpu' or 'model-inference').");
+                return 2;
             }
         }
 
@@ -490,6 +511,15 @@ internal static class Program
                 options.DisableAiCheats ? LocalAiProfiles.Basic : DefaultProfile,
             };
 
+        (ValidatedOnnxSessionHandle? onnxHandle, int onnxErrorExit) = options.PpoSampleSeed.HasValue
+            ? await PrepareOnnxSessionIfNeededAsync(options, baseProfiles).ConfigureAwait(false)
+            : (null, 0);
+        if (onnxErrorExit != 0)
+        {
+            return onnxErrorExit;
+        }
+        using ValidatedOnnxSessionHandle? ownedOnnxHandle = onnxHandle;
+
         string rulesetVerStr = options.RulesetVersion == 1
             ? "v5-riichi-standard-1"
             : "v5-riichi-ruleset-" + options.RulesetVersion.ToString(CultureInfo.InvariantCulture);
@@ -499,8 +529,19 @@ internal static class Program
             profile_id = baseProfiles[s],
             cheat_enabled = !options.DisableAiCheats && !string.Equals(baseProfiles[s], LocalAiProfiles.Basic, StringComparison.Ordinal) && !string.Equals(baseProfiles[s], LocalAiProfiles.LegacyHeuristic, StringComparison.Ordinal),
             character_id = options.CharacterIds[s],
+            model_id = UsesModelProfile(baseProfiles[s]) ? ownedOnnxHandle?.Info.ModelId : null,
+            onnx_sha256 = UsesModelProfile(baseProfiles[s]) ? ownedOnnxHandle?.Info.OnnxSha256 : null,
+            ppo_sampling = UsesModelProfile(baseProfiles[s]) && options.PpoSampleSeed.HasValue,
+            ppo_sample_seed = UsesModelProfile(baseProfiles[s]) && options.PpoSampleSeed.HasValue
+                ? "0x" + options.PpoSampleSeed.Value.ToString("X16", CultureInfo.InvariantCulture)
+                : null,
         }).ToArray();
 
+        string exportMode = options.PpoSampleSeed.HasValue
+            ? (options.PairedRotations ? "ppo-rounds-rotated-localhost" : "ppo-rounds-localhost")
+            : (options.PairedRotations ? "rounds-rotated-localhost" : "rounds-localhost");
+
+        bool requirePpoSidecar = ownedOnnxHandle != null && options.PpoSampleSeed.HasValue;
         DatasetExporter exporter;
         try
         {
@@ -514,8 +555,9 @@ internal static class Program
                 ValRatio = options.ValRatio,
                 TestRatio = options.TestRatio,
                 AiCheatsEnabled = !options.DisableAiCheats,
-                ExportMode = options.PairedRotations ? "rounds-rotated-localhost" : "rounds-localhost",
+                ExportMode = exportMode,
                 SeatMetadata = seatMeta,
+                RequirePpoSidecar = requirePpoSidecar,
             });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
@@ -555,7 +597,9 @@ internal static class Program
                     TimeSpan.FromSeconds(30),
                     TimeSpan.FromSeconds(30));
 
-                async Task<(string EpisodeId, string GroupId, string PairId, int RotationIndex, string BaseSeedHex, string[] SeatSeedHexes, LocalRoundSummary Summary, DatasetEpisodeCollector Collector, bool[] AuthSeats)> RunOneRoundAsync(int jobIdx, CancellationToken ct)
+                var ppoSidecarEpisodes = new List<object>();
+
+                async Task<(string EpisodeId, string GroupId, string PairId, int RotationIndex, string BaseSeedHex, string[] SeatSeedHexes, LocalRoundSummary Summary, DatasetEpisodeCollector Collector, bool[] AuthSeats, object? SidecarEpisode)> RunOneRoundAsync(int jobIdx, CancellationToken ct)
                 {
                     int index = (jobIdx / rotationCount) + 1;
                     int rotation = jobIdx % rotationCount;
@@ -584,7 +628,8 @@ internal static class Program
                             seatSeeds[seat],
                             options.MaxSpendPerRound,
                             options.ReservePoints,
-                            options.DisableAiCheats);
+                            options.DisableAiCheats,
+                            ownedOnnxHandle?.Info);
                         charIds[seat] = options.CharacterIds[srcIdx];
                     }
 
@@ -594,6 +639,45 @@ internal static class Program
 
                     var collector = new DatasetEpisodeCollector();
                     var environment = new DeterministicEnvironment(shuffleSeed);
+                    LocalHostEnvironment localEnv = environment.Create();
+                    OnnxPpoSamplingInferenceSession? ppoSession = null;
+                    int? injectedFaultCall = null;
+                    string injectedFaultKind = string.Empty;
+                    int roundSampleOrdinal = 0;
+                    if (options.PpoSampleSeed.HasValue && ownedOnnxHandle != null)
+                    {
+                        roundSampleOrdinal = ((index - 1) * rotationCount) + rotation + 1;
+                        ulong roundSampleSeed = OnnxPpoSamplingInferenceSession.DeriveRoundSamplingSeed(
+                            options.PpoSampleSeed.Value,
+                            roundSampleOrdinal);
+                        PpoControllableMonotonicClock? clock = null;
+                        if (!string.IsNullOrEmpty(options.PpoTruncationMode) &&
+                            !string.Equals(options.PpoTruncationMode, "none", StringComparison.Ordinal))
+                        {
+                            injectedFaultCall = 4;
+                            injectedFaultKind = string.Equals(options.PpoTruncationMode, "mixed", StringComparison.Ordinal)
+                                ? (((index - 1) % 3) switch
+                                {
+                                    0 => "soft_timeout",
+                                    1 => "nan_output",
+                                    _ => "auth_timeout",
+                                })
+                                : options.PpoTruncationMode;
+                            if (injectedFaultKind is "soft_timeout" or "auth_timeout")
+                            {
+                                clock = new PpoControllableMonotonicClock();
+                                localEnv.Clock = clock;
+                            }
+                        }
+
+                        ppoSession = new OnnxPpoSamplingInferenceSession(
+                            ownedOnnxHandle.Session,
+                            roundSampleSeed,
+                            injectedFaultCall,
+                            injectedFaultKind,
+                            clock);
+                    }
+
                     var hostOptions = new LocalTableHostOptions
                     {
                         SaveDirectory = saveDir,
@@ -602,13 +686,14 @@ internal static class Program
                         OwnerInstanceId = "cheat-ai-dataset-exporter",
                         LeaseDuration = TimeSpan.FromMinutes(10),
                         AutoFlushInterval = TimeSpan.FromMilliseconds(250),
-                        Environment = environment.Create(),
+                        Environment = localEnv,
                         SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>()),
                         CharacterIds = charIds,
                         Ai = new LocalAiOptions
                         {
                             Seed = strategyBase,
                             SeatProfiles = seatProfiles,
+                            ModelSession = ppoSession,
                         },
                         AiDatasetObserver = collector,
                         AiDatasetAuthorizedSeats = authSeats,
@@ -617,11 +702,16 @@ internal static class Program
                     try
                     {
                         LocalRoundSummary? summary = null;
+                        LocalTableRecoveryCapture? recoveryCapture = null;
                         await using (LocalTableRoom room = await LocalTableHost.OpenRoomAsync(hostOptions, ct).ConfigureAwait(false))
                         {
                             using var roundTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                             roundTimeout.CancelAfter(options.EffectiveRoundTimeout);
                             summary = await WaitForTerminalAsync(saveDir, roundTimeout.Token).ConfigureAwait(false);
+                            if (ppoSession != null)
+                            {
+                                recoveryCapture = await LocalTableHost.CaptureRecoveryAsync(saveDir, roundTimeout.Token).ConfigureAwait(false);
+                            }
                         }
 
                         bool conserved = summary != null &&
@@ -637,7 +727,50 @@ internal static class Program
                             throw new InvalidOperationException($"round invariant failed on {roomId}; dataset was not published.");
                         }
 
+                        if (ppoSession != null)
+                        {
+                            if (injectedFaultCall.HasValue && ppoSession.FaultsTriggered == 0)
+                            {
+                                throw new InvalidOperationException(
+                                    $"controlled PPO truncation fault '{injectedFaultKind}' at call {injectedFaultCall.Value} did not trigger on {roomId} (calls={ppoSession.CallCount}).");
+                            }
+
+                            Console.WriteLine(
+                                "ppo_round_done room=" + roomId +
+                                " roundId=" + (summary!.RoundId ?? roomId) +
+                                " groupId=" + groupId +
+                                " sampleSeed=0x" + ppoSession.SamplingSeed.ToString("X16", CultureInfo.InvariantCulture) +
+                                " modelCalls=" + ppoSession.CallCount +
+                                " faultKind=" + (string.IsNullOrEmpty(injectedFaultKind) ? "none" : injectedFaultKind) +
+                                " faultsTriggered=" + ppoSession.FaultsTriggered +
+                                " outcome=" + summary.OutcomeCode +
+                                " wall=" + summary.WallAssignedCount +
+                                " scores=[" + string.Join(",", summary.FinalScores) + "]" +
+                                " riichiSticks=" + summary.RemainingRiichiSticks);
+                        }
+
                         string episodeId = !string.IsNullOrWhiteSpace(summary!.RoundId) ? summary.RoundId : roomId;
+                        object? sidecarEpisode = null;
+                        if (ppoSession != null)
+                        {
+                            if (recoveryCapture == null)
+                            {
+                                throw new InvalidOperationException($"Missing authoritative recovery capture on PPO round {roomId}.");
+                            }
+
+                            sidecarEpisode = BuildPpoSidecarEpisode(
+                                episodeId,
+                                groupId,
+                                roomId,
+                                rotation,
+                                roundSampleOrdinal,
+                                "0x" + roundBaseSeed.ToString("X16", CultureInfo.InvariantCulture),
+                                ppoSession,
+                                recoveryCapture,
+                                collector,
+                                authSeats);
+                        }
+
                         Interlocked.Increment(ref completedEpisodes);
                         return (
                             episodeId,
@@ -648,7 +781,8 @@ internal static class Program
                             seatSeeds.Select(s => "0x" + s.ToString("X16", CultureInfo.InvariantCulture)).ToArray(),
                             summary,
                             collector,
-                            authSeats);
+                            authSeats,
+                            sidecarEpisode);
                     }
                     finally
                     {
@@ -677,13 +811,39 @@ internal static class Program
                             conserved: true,
                             collector: res.Collector,
                             authorizedSeats: res.AuthSeats);
+                        if (res.SidecarEpisode != null)
+                        {
+                            ppoSidecarEpisodes.Add(res.SidecarEpisode);
+                        }
                     },
                     cancellationToken: cancellation.Token).ConfigureAwait(false);
 
                 heartbeat.Change(Timeout.Infinite, Timeout.Infinite);
                 cancellation.Token.ThrowIfCancellationRequested();
-                DatasetPublishResult published = exporter.CommitAndPublish(cancellation.Token);
-                PrintDatasetPublishSummary(options.PairedRotations ? "rounds-rotated-localhost" : "rounds-localhost", published);
+                Func<string, byte[]>? buildSidecarJson = requirePpoSidecar
+                    ? datasetManifestSha => BuildPpoSidecarBytes(
+                        datasetManifestSha,
+                        ownedOnnxHandle!.Info,
+                        options.PpoSampleSeed!.Value,
+                        options.PpoTruncationMode,
+                        options.PairedRotations,
+                        rotationCount,
+                        baseProfiles,
+                        ppoSidecarEpisodes)
+                    : null;
+                DatasetPublishResult published = exporter.CommitAndPublish(cancellation.Token, buildSidecarJson);
+                PrintDatasetPublishSummary(exportMode, published);
+                if (requirePpoSidecar && published.PpoSidecar != null)
+                {
+                    Console.WriteLine(
+                        "ppo_export_model modelId=" + ownedOnnxHandle!.Info.ModelId +
+                        " manifestSha256=" + ownedOnnxHandle.Info.ManifestSha256 +
+                        " onnxSha256=" + ownedOnnxHandle.Info.OnnxSha256 +
+                        " ppoSampleSeed=0x" + options.PpoSampleSeed!.Value.ToString("X16", CultureInfo.InvariantCulture) +
+                        " truncationMode=" + (string.IsNullOrEmpty(options.PpoTruncationMode) ? "none" : options.PpoTruncationMode));
+                    Console.WriteLine("ppo_sidecar=" + published.PpoSidecar.SidecarPath);
+                    Console.WriteLine("ppo_sidecar_sha256=" + published.PpoSidecar.SidecarSha256);
+                }
                 return 0;
             }
         }
@@ -703,6 +863,204 @@ internal static class Program
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+    }
+
+    private static object BuildPpoSidecarEpisode(
+        string episodeId,
+        string groupId,
+        string roomId,
+        int rotationIndex,
+        int roundSampleOrdinal,
+        string baseSeedHex,
+        OnnxPpoSamplingInferenceSession ppoSession,
+        LocalTableRecoveryCapture recoveryCapture,
+        DatasetEpisodeCollector collector,
+        bool[] authSeats)
+    {
+        var requestsById = new Dictionary<string, LocalTableRecoveryRequestFact>(StringComparer.Ordinal);
+        foreach (LocalTableRecoveryRequestFact req in recoveryCapture.Facts.Requests)
+        {
+            requestsById[req.RequestId] = req;
+        }
+
+        PpoSamplingCallTrace[] cleanCalls = ppoSession.SnapshotTraces()
+            .Where(t => string.IsNullOrEmpty(t.FaultInjected) &&
+                        t.SampledSlot.HasValue &&
+                        t.RngDrawIndex.HasValue &&
+                        t.BehaviorLogProb.HasValue &&
+                        t.ValueEstimate.HasValue)
+            .ToArray();
+        int cleanCursor = 0;
+
+        var traces = collector.Snapshot();
+        int[] seatStepCounter = new int[4];
+        var records = new List<object>();
+        for (int i = 0; i < traces.Count; i++)
+        {
+            var item = traces[i];
+            LocalAiDatasetWindowTrace t = item.Trace;
+            int seat = t.Seat;
+            if (seat < 0 || seat > 3) continue;
+            if (authSeats != null && !authSeats[seat]) continue;
+            int stepInSeat = seatStepCounter[seat]++;
+
+            if (string.Equals(t.PolicyKind, "model", StringComparison.Ordinal) &&
+                item.AuthoritativeAccepted &&
+                !t.IsFallback &&
+                !t.IsSoftTimeout &&
+                !t.IsAuthoritativeTimeout &&
+                !item.IsRejected &&
+                item.HasBehaviorLogProb &&
+                item.HasValueEstimate)
+            {
+                if (t.ActionEvidence == null)
+                {
+                    throw new InvalidOperationException(
+                        $"Accepted PPO model trace {episodeId}:s{seat}:step{stepInSeat} is missing ActionEvidence.");
+                }
+
+                if (!requestsById.TryGetValue(t.RequestId, out LocalTableRecoveryRequestFact? authFact) || !authFact.Confirmed)
+                {
+                    throw new InvalidOperationException(
+                        $"Accepted PPO model trace {episodeId}:s{seat}:step{stepInSeat} req={t.RequestId} missing confirmed authority request fact.");
+                }
+
+                if (!string.Equals(authFact.PayloadSha256, t.ActionEvidence.PayloadSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"PayloadSha256 mismatch on {episodeId}:s{seat}:step{stepInSeat} req={t.RequestId}: " +
+                        $"driver={t.ActionEvidence.PayloadSha256} vs authority={authFact.PayloadSha256}");
+                }
+
+                if (!string.Equals(authFact.EventSeq, item.EventSeq?.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal) ||
+                    !string.Equals(authFact.CommandVersion, item.StateVersionAfter?.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException(
+                        $"Receipt version/event mismatch on {episodeId}:s{seat}:step{stepInSeat} req={t.RequestId}");
+                }
+
+                PpoSamplingCallTrace? matchedCall = null;
+                while (cleanCursor < cleanCalls.Length)
+                {
+                    PpoSamplingCallTrace cand = cleanCalls[cleanCursor++];
+                    if (cand.SampledSlot == t.SelectedIndex &&
+                        cand.BehaviorLogProb == item.BehaviorLogProb &&
+                        cand.ValueEstimate == item.ValueEstimate)
+                    {
+                        matchedCall = cand;
+                        break;
+                    }
+                }
+
+                if (matchedCall == null)
+                {
+                    throw new InvalidOperationException(
+                        $"Could not match PPO sampling RNG trace for {episodeId}:s{seat}:step{stepInSeat} slot={t.SelectedIndex}");
+                }
+
+                records.Add(new
+                {
+                    seat,
+                    step_index_in_seat_episode = stepInSeat,
+                    round_id = t.RoundId,
+                    state_version = t.StateVersion,
+                    authoritative_state_version_after = item.StateVersionAfter,
+                    decision_id = t.DecisionId,
+                    request_id = t.RequestId,
+                    event_seq = item.EventSeq,
+                    receipt_status = item.ReceiptStatus,
+                    selected_index = t.SelectedIndex,
+                    sampled_slot = matchedCall.SampledSlot!.Value,
+                    rng_draw_index = matchedCall.RngDrawIndex!.Value,
+                    rng_unit_draw = matchedCall.RngUnitDraw!.Value,
+                    behavior_log_prob = item.BehaviorLogProb,
+                    value_estimate = item.ValueEstimate,
+                    frozen_legal_actions = t.ActionEvidence.FrozenLegalActions.Select(a => new
+                    {
+                        slot = a.Slot,
+                        kind = a.Kind,
+                        option_id = a.OptionId,
+                        tile_id = a.TileId,
+                        tile_ids = a.TileIds,
+                        kan_kind = a.KanKind,
+                        abortive_draw = a.AbortiveDraw,
+                    }).ToArray(),
+                    applied_action = new
+                    {
+                        command_api = t.ActionEvidence.CommandApi,
+                        command_action = t.ActionEvidence.CommandAction,
+                        command_tile_id = t.ActionEvidence.CommandTileId,
+                        command_meld_tile_ids = t.ActionEvidence.CommandMeldTileIds,
+                        payload_sha256 = t.ActionEvidence.PayloadSha256,
+                        abortive_draw_reason = t.ActionEvidence.AbortiveDrawReason,
+                    },
+                    authority_request_fact = new
+                    {
+                        account_id = authFact.AccountId,
+                        scope_id = authFact.ScopeId,
+                        request_id = authFact.RequestId,
+                        receipt_id = authFact.ReceiptId,
+                        confirmed = authFact.Confirmed,
+                        status = authFact.Status,
+                        payload_sha256 = authFact.PayloadSha256,
+                        evaluated_state_version = authFact.EvaluatedStateVersion,
+                        command_version = authFact.CommandVersion,
+                        event_seq = authFact.EventSeq,
+                    },
+                });
+            }
+        }
+
+        return new
+        {
+            episode_id = episodeId,
+            group_id = groupId,
+            room_id = roomId,
+            rotation_index = rotationIndex,
+            round_sample_ordinal = roundSampleOrdinal,
+            base_seed_hex = baseSeedHex,
+            round_sample_seed_hex = "0x" + ppoSession.SamplingSeed.ToString("X16", CultureInfo.InvariantCulture),
+            authority_save_sha256 = recoveryCapture.Facts.AuthoritySaveSha256,
+            authority_state_hash = recoveryCapture.Facts.StateHash,
+            authority_event_seq = recoveryCapture.Facts.EventSeq,
+            records,
+        };
+    }
+
+    private static byte[] BuildPpoSidecarBytes(
+        string datasetManifestSha,
+        ValidatedOnnxModelInfo modelInfo,
+        ulong masterSampleSeed,
+        string truncationMode,
+        bool pairedRotations,
+        int rotationCount,
+        string[] baseSeatProfiles,
+        List<object> episodes)
+    {
+        var doc = new
+        {
+            schema_version = "mahjong-ppo-action-sidecar-v1",
+            dataset_manifest_sha256 = datasetManifestSha,
+            model_binding = new
+            {
+                model_id = modelInfo.ModelId,
+                onnx_sha256 = modelInfo.OnnxSha256,
+                onnx_manifest_sha256 = modelInfo.ManifestSha256,
+                contract_manifest_sha256 = modelInfo.ContractManifestSha256,
+                master_ppo_sample_seed_hex = "0x" + masterSampleSeed.ToString("X16", CultureInfo.InvariantCulture),
+                truncation_mode = string.IsNullOrEmpty(truncationMode) ? "none" : truncationMode,
+                paired_rotations = pairedRotations,
+                rotation_count = rotationCount,
+                base_seat_profiles = baseSeatProfiles,
+            },
+            episodes,
+        };
+
+        return JsonSerializer.SerializeToUtf8Bytes(doc, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        });
     }
 
     private static bool TryParseAuthorizedSeats(
@@ -2871,6 +3229,8 @@ internal static class Program
         public string ContractManifestPath { get; private set; } = string.Empty;
         public int OnnxIntraOpThreads { get; private set; } = 1;
         public int OnnxInterOpThreads { get; private set; } = 1;
+        public ulong? PpoSampleSeed { get; private set; }
+        public string PpoTruncationMode { get; private set; } = string.Empty;
         private bool HasOnnxThreadsOption { get; set; }
         public bool HasAnyOnnxOption =>
             !string.IsNullOrEmpty(ModelDir) ||
@@ -3112,6 +3472,16 @@ internal static class Program
                         options.OnnxInterOpThreads = interThreads;
                         options.HasOnnxThreadsOption = true;
                         break;
+                    case "--ppo-sample-seed":
+                        if (!TryParseUInt64Seed(value, out ulong ppoSeed))
+                            return null;
+                        options.PpoSampleSeed = ppoSeed;
+                        break;
+                    case "--ppo-truncation-mode":
+                        if (value is not ("none" or "mixed" or "soft_timeout" or "nan_output" or "backend_fault" or "auth_timeout" or "missing_telemetry"))
+                            return null;
+                        options.PpoTruncationMode = value;
+                        break;
                     default:
                         return null;
                 }
@@ -3138,7 +3508,23 @@ internal static class Program
                 return null;
             }
 
-            if (options.HasAnyOnnxOption && (options.ExportDataset || options.RunPairs == 0))
+            bool ppoDatasetExport = options.ExportDataset &&
+                                   options.PpoSampleSeed.HasValue &&
+                                   options.RunPairs == 0 &&
+                                   !options.ExportPpoFixture &&
+                                   string.IsNullOrEmpty(options.ExportContractSamplesPath);
+            if ((options.PpoSampleSeed.HasValue || !string.IsNullOrEmpty(options.PpoTruncationMode)) && !ppoDatasetExport)
+            {
+                return null;
+            }
+
+            if (!string.IsNullOrEmpty(options.PpoTruncationMode) && !options.PpoSampleSeed.HasValue)
+            {
+                return null;
+            }
+
+            if (options.HasAnyOnnxOption &&
+                ((options.ExportDataset && !ppoDatasetExport) || (!options.ExportDataset && options.RunPairs == 0)))
             {
                 return null;
             }
@@ -3191,6 +3577,16 @@ internal static class Program
             }
 
             return options;
+        }
+
+        private static bool TryParseUInt64Seed(string raw, out ulong value)
+        {
+            if (raw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return ulong.TryParse(raw.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            }
+
+            return ulong.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
         }
     }
 

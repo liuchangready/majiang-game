@@ -268,6 +268,7 @@ internal sealed class DatasetExportOptions
     public required string ExportMode { get; init; }
     public required IReadOnlyList<object> SeatMetadata { get; init; }
     public string? OverrideSplit { get; init; }
+    public bool RequirePpoSidecar { get; init; }
 }
 
 internal sealed class DatasetExporter : IDisposable
@@ -475,6 +476,28 @@ internal sealed class DatasetExporter : IDisposable
         {
             _zeroSampleEpisodes.Add(new { episode_id = episodeId, group_id = groupId, split });
             return;
+        }
+
+        int episodeAuthorizedRows = 0;
+        for (int i = 0; i < traces.Count; i++)
+        {
+            int seat = traces[i].Trace.Seat;
+            if (seat < 0 || seat > 3) continue;
+            if (authorizedSeats != null && !authorizedSeats[seat]) continue;
+            episodeAuthorizedRows++;
+        }
+
+        if (episodeAuthorizedRows > _options.ShardMaxSamples)
+        {
+            throw new InvalidOperationException(
+                $"Episode '{episodeId}' produced {episodeAuthorizedRows} authorized sample rows, " +
+                $"exceeding hard shard cap --shard-max-samples={_options.ShardMaxSamples}; " +
+                "cannot keep single episode intact within shard cap.");
+        }
+
+        if (splitBuf.Rows.Count > 0 && splitBuf.Rows.Count + episodeAuthorizedRows > _options.ShardMaxSamples)
+        {
+            FlushSplitShard(splitBuf);
         }
 
         bool hasTerminalSettlement = summary != null &&
@@ -774,10 +797,15 @@ internal sealed class DatasetExporter : IDisposable
         }
     }
 
-    public DatasetPublishResult CommitAndPublish(CancellationToken cancellationToken = default)
+    public DatasetPublishResult CommitAndPublish(
+        CancellationToken cancellationToken = default,
+        Func<string, byte[]>? buildPpoSidecarJson = null,
+        Action<string>? commitFaultHookForTest = null)
     {
         if (_finalized)
             throw new InvalidOperationException("DatasetExporter has already committed.");
+        if (_options.RequirePpoSidecar && buildPpoSidecarJson == null)
+            throw new InvalidOperationException("RequirePpoSidecar is enabled but no sidecar builder was provided.");
 
         cancellationToken.ThrowIfCancellationRequested();
         foreach (SplitBuffer buf in _splits.Values)
@@ -875,14 +903,44 @@ internal sealed class DatasetExporter : IDisposable
 
         string manifestPath = Path.Combine(_stagingDir, "dataset_manifest.json");
         string manifestTmp = manifestPath + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+        byte[] manifestBytes = JsonSerializer.SerializeToUtf8Bytes(manifestObj, PrettyJson);
         using (var fs = new FileStream(manifestTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
         {
-            byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(manifestObj, PrettyJson);
-            fs.Write(bytes, 0, bytes.Length);
+            fs.Write(manifestBytes, 0, manifestBytes.Length);
             fs.Flush(flushToDisk: true);
         }
         cancellationToken.ThrowIfCancellationRequested();
         File.Move(manifestTmp, manifestPath, overwrite: false);
+
+        PpoSidecarPublishArtifact? publishedSidecar = null;
+        string? sidecarSha = null;
+        if (buildPpoSidecarJson != null)
+        {
+            string datasetManifestSha = Convert.ToHexString(SHA256.HashData(manifestBytes)).ToLowerInvariant();
+            byte[] sidecarJsonBytes = buildPpoSidecarJson(datasetManifestSha);
+            sidecarSha = Convert.ToHexString(SHA256.HashData(sidecarJsonBytes)).ToLowerInvariant();
+
+            string stagedSidecarPath = Path.Combine(_stagingDir, "ppo_sidecar.json");
+            string stagedSidecarTmp = stagedSidecarPath + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+            using (var fs = new FileStream(stagedSidecarTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024))
+            {
+                fs.Write(sidecarJsonBytes, 0, sidecarJsonBytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(stagedSidecarTmp, stagedSidecarPath, overwrite: false);
+
+            string stagedSidecarShaPath = Path.Combine(_stagingDir, "ppo_sidecar.sha256");
+            string stagedSidecarShaTmp = stagedSidecarShaPath + ".tmp-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture);
+            byte[] sidecarShaBytes = new UTF8Encoding(false).GetBytes(sidecarSha + "  ppo_sidecar.json\n");
+            using (var fs = new FileStream(stagedSidecarShaTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096))
+            {
+                fs.Write(sidecarShaBytes, 0, sidecarShaBytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(stagedSidecarShaTmp, stagedSidecarShaPath, overwrite: false);
+        }
 
         string shaPath = Path.Combine(_stagingDir, "sha256.txt");
         string shaContent = BuildSha256Manifest(_stagingDir, shaPath);
@@ -897,8 +955,19 @@ internal sealed class DatasetExporter : IDisposable
         File.Move(shaTmp, shaPath, overwrite: false);
 
         cancellationToken.ThrowIfCancellationRequested();
+        commitFaultHookForTest?.Invoke("before_output_move");
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Directory.Exists(_fullOutput) || File.Exists(_fullOutput))
+            throw new IOException("Dataset output directory became occupied before commit: " + _fullOutput);
         Directory.Move(_stagingDir, _fullOutput);
         _finalized = true;
+
+        if (sidecarSha != null)
+        {
+            publishedSidecar = new PpoSidecarPublishArtifact(
+                Path.Combine(_fullOutput, "ppo_sidecar.json"),
+                sidecarSha);
+        }
 
         return new DatasetPublishResult(
             OutputDirectory: _fullOutput,
@@ -913,12 +982,18 @@ internal sealed class DatasetExporter : IDisposable
             SoftTimeoutSamples: _softTimeoutSamples,
             AuthoritativeTimeoutSamples: _authoritativeTimeoutSamples,
             ReplayedDeduplicatedCount: _replayedDeduplicatedCount,
-            ShardCount: _writtenShards.Count);
+            ShardCount: _writtenShards.Count,
+            PpoSidecar: publishedSidecar);
     }
 
     private void FlushSplitShard(SplitBuffer buf)
     {
         if (buf.Rows.Count == 0) return;
+        if (buf.Rows.Count > _options.ShardMaxSamples)
+        {
+            throw new InvalidOperationException(
+                $"Split '{buf.SplitName}' buffer holds {buf.Rows.Count} rows, exceeding hard shard cap {_options.ShardMaxSamples}.");
+        }
 
         int shardIdx = buf.NextShardIndex++;
         string shardId = buf.SplitName + "-" + shardIdx.ToString("D5", CultureInfo.InvariantCulture);
@@ -1145,6 +1220,10 @@ internal sealed class DatasetExporter : IDisposable
     }
 }
 
+internal sealed record PpoSidecarPublishArtifact(
+    string SidecarPath,
+    string SidecarSha256);
+
 internal sealed record DatasetPublishResult(
     string OutputDirectory,
     string ManifestPath,
@@ -1158,4 +1237,5 @@ internal sealed record DatasetPublishResult(
     int SoftTimeoutSamples,
     int AuthoritativeTimeoutSamples,
     int ReplayedDeduplicatedCount,
-    int ShardCount);
+    int ShardCount,
+    PpoSidecarPublishArtifact? PpoSidecar = null);

@@ -159,13 +159,300 @@ internal static class ContractSamplesAndPpoFixtureExporter
                 return 1;
             }
 
-            Console.WriteLine("PASS dataset self-test: samples=8 bcEligible=1 ppoValid=0 replayedDedup=3 rejected=3 softTimeout=2 authTimeout=1");
+            if (!VerifyAtomicPpoSidecarCommitBoundary(tempDir))
+            {
+                return 1;
+            }
+
+            // 7. Hard --shard-max-samples boundary: flush prior shard BEFORE adding an episode that would exceed the cap,
+            //    keeping single episodes intact, preserving exact boundary (3 + 2 == 5), and preserving PPO indices.
+            string hardCapDir = Path.Combine(tempDir, "hard-cap-pos");
+            using (var capExporter = DatasetExporter.CreateExclusive(new DatasetExportOptions
+            {
+                OutputDirectory = hardCapDir,
+                RulesetVersion = "v5-riichi-standard-1",
+                RulesetVersionNumber = 1,
+                ShardMaxSamples = 5,
+                TrainRatio = 1.0,
+                ValRatio = 0.0,
+                TestRatio = 0.0,
+                AiCheatsEnabled = false,
+                ExportMode = "self-test-hard-cap",
+                SeatMetadata = seatMeta,
+                OverrideSplit = "train",
+            }))
+            {
+                static DatasetEpisodeCollector MakeTeacherEpisode(string roundId, int count)
+                {
+                    var z = new AiEncodedInputsSnapshot(
+                        new float[AiFeatureEncoder.BoardLength],
+                        new float[AiFeatureEncoder.LegalActionFeaturesLength],
+                        new float[AiFeatureEncoder.LegalActionMaskLength],
+                        new float[AiFeatureEncoder.CheatContextDim],
+                        new float[AiFeatureEncoder.StyleDim],
+                        new float[AiFeatureEncoder.CheatOptionFeaturesLength],
+                        new float[AiFeatureEncoder.CheatOptionMaskLength]);
+                    z.LegalActionMask[0] = 1.0f;
+                    var c = new DatasetEpisodeCollector();
+                    for (int k = 0; k < count; k++)
+                    {
+                        c.OnWindowEvaluated(new LocalAiDatasetWindowTrace(
+                            "room-cap", roundId, k % 4, "Discard", AiEncodingWindowKind.Ordinary, "ordinary",
+                            10L + k, 11L + k, 1L + k, 1L, 0L, $"dec-{roundId}-{k}", "", "", $"req-{roundId}-{k}",
+                            $"ORD|room-cap|{roundId}|{k % 4}|{10L + k}",
+                            LocalAiProfiles.Basic, LocalAiProfiles.Basic, "teacher", "baseline-basic@heuristic-v1",
+                            1, 0, "discard-0", "mahjong", 0,
+                            "accepted", true, "Accepted", false, "", "", false, false, false, false, false,
+                            false, 0.0f, false, 0.0f, true, z));
+                    }
+                    return c;
+                }
+
+                // Ep1: 3 rows; Ep2: 2 rows -> 3+2=5 (exact boundary, fits in shard 0 and flushes)
+                capExporter.AddEpisode("ep-1", "base-0x0000000000000011", "self-test", "", 0, "self-test", "0x0000000000000011",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-1", 3));
+                capExporter.AddEpisode("ep-2", "base-0x0000000000000012", "self-test", "", 0, "self-test", "0x0000000000000012",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-2", 2));
+                // Ep3: 3 rows -> shard 1 has 3; Ep4: 3 rows -> 3+3=6 > 5 -> must flush shard 1 first, Ep4 goes to shard 2!
+                capExporter.AddEpisode("ep-3", "base-0x0000000000000013", "self-test", "", 0, "self-test", "0x0000000000000013",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-3", 3));
+                capExporter.AddEpisode("ep-4", "base-0x0000000000000014", "self-test", "", 0, "self-test", "0x0000000000000014",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-4", 3));
+
+                DatasetPublishResult capPub = capExporter.CommitAndPublish();
+                if (capPub.TotalEpisodes != 4 || capPub.TotalSamples != 11 || capPub.BcEligibleSamples != 11 || capPub.ShardCount != 3)
+                {
+                    Console.Error.WriteLine($"FAIL hard-cap positive counts: episodes={capPub.TotalEpisodes} samples={capPub.TotalSamples} shards={capPub.ShardCount}");
+                    return 1;
+                }
+
+                using JsonDocument capManifest = JsonDocument.Parse(File.ReadAllBytes(capPub.ManifestPath));
+                int[] counts = capManifest.RootElement.GetProperty("shards").EnumerateArray()
+                    .Select(s => s.GetProperty("sample_count").GetInt32()).ToArray();
+                if (!counts.SequenceEqual(new[] { 5, 3, 3 }) || counts.Any(c => c > 5))
+                {
+                    Console.Error.WriteLine("FAIL hard-cap shard counts mismatch: " + string.Join(",", counts));
+                    return 1;
+                }
+            }
+
+            // 8. Negative hard-cap: single episode exceeding ShardMaxSamples must fail-closed without publishing output.
+            string negCapDir = Path.Combine(tempDir, "hard-cap-neg");
+            bool threwHardCap = false;
+            using (var negExporter = DatasetExporter.CreateExclusive(new DatasetExportOptions
+            {
+                OutputDirectory = negCapDir,
+                RulesetVersion = "v5-riichi-standard-1",
+                RulesetVersionNumber = 1,
+                ShardMaxSamples = 2,
+                TrainRatio = 1.0,
+                ValRatio = 0.0,
+                TestRatio = 0.0,
+                AiCheatsEnabled = false,
+                ExportMode = "self-test-hard-cap-neg",
+                SeatMetadata = seatMeta,
+                OverrideSplit = "train",
+            }))
+            {
+                var zNeg = new AiEncodedInputsSnapshot(
+                    new float[AiFeatureEncoder.BoardLength],
+                    new float[AiFeatureEncoder.LegalActionFeaturesLength],
+                    new float[AiFeatureEncoder.LegalActionMaskLength],
+                    new float[AiFeatureEncoder.CheatContextDim],
+                    new float[AiFeatureEncoder.StyleDim],
+                    new float[AiFeatureEncoder.CheatOptionFeaturesLength],
+                    new float[AiFeatureEncoder.CheatOptionMaskLength]);
+                zNeg.LegalActionMask[0] = 1.0f;
+                var negCol = new DatasetEpisodeCollector();
+                for (int k = 0; k < 3; k++)
+                {
+                    negCol.OnWindowEvaluated(new LocalAiDatasetWindowTrace(
+                        "room-neg", "ep-neg", k, "Discard", AiEncodingWindowKind.Ordinary, "ordinary",
+                        10L + k, 11L + k, 1L + k, 1L, 0L, $"dec-neg-{k}", "", "", $"req-neg-{k}",
+                        $"ORD|room-neg|ep-neg|{k}|{10L + k}",
+                        LocalAiProfiles.Basic, LocalAiProfiles.Basic, "teacher", "baseline-basic@heuristic-v1",
+                        1, 0, "discard-0", "mahjong", 0,
+                        "accepted", true, "Accepted", false, "", "", false, false, false, false, false,
+                        false, 0.0f, false, 0.0f, true, zNeg));
+                }
+
+                try
+                {
+                    negExporter.AddEpisode("ep-neg", "base-0x0000000000000021", "self-test", "", 0, "self-test", "0x0000000000000021",
+                        new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, negCol);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("exceeding hard shard cap", StringComparison.Ordinal))
+                {
+                    threwHardCap = true;
+                }
+            }
+            if (!threwHardCap || Directory.Exists(negCapDir))
+            {
+                Console.Error.WriteLine($"FAIL hard-cap negative: threw={threwHardCap}, dirExists={Directory.Exists(negCapDir)}");
+                return 1;
+            }
+
+            Console.WriteLine("PASS dataset self-test: samples=8 bcEligible=1 ppoValid=0 replayedDedup=3 rejected=3 softTimeout=2 authTimeout=1 atomicSidecarCommit=pass hardCapPos=[5,3,3] hardCapNeg=rejected");
             return 0;
         }
         finally
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    private static bool VerifyAtomicPpoSidecarCommitBoundary(string tempDir)
+    {
+        var seatMeta = Enumerable.Range(0, 4).Select(s => (object)new { seat = s, profile_id = "onnx-cpu" }).ToArray();
+        DatasetExportOptions MakeOpts(string outPath) => new()
+        {
+            OutputDirectory = outPath,
+            RulesetVersion = "v5-riichi-standard-1",
+            RulesetVersionNumber = 1,
+            ShardMaxSamples = 100,
+            TrainRatio = 0.8,
+            ValRatio = 0.1,
+            TestRatio = 0.1,
+            AiCheatsEnabled = false,
+            ExportMode = "ppo-rounds-localhost",
+            SeatMetadata = seatMeta,
+            RequirePpoSidecar = true,
+        };
+
+        void AssertNoFinalOutput(string outPath)
+        {
+            if (Directory.Exists(outPath) || File.Exists(outPath))
+                throw new InvalidOperationException($"Half-published output exists: {outPath}");
+            if (File.Exists(outPath + ".ppo_sidecar.json") || File.Exists(outPath + ".ppo_sidecar.sha256"))
+                throw new InvalidOperationException($"Unexpected sibling sidecar file exists for {outPath}");
+        }
+
+        // 1. Occupied destination (existing directory or existing file) rejects upfront and preserves sentinel.
+        string outOccDir = Path.Combine(tempDir, "occ-dir");
+        Directory.CreateDirectory(outOccDir);
+        File.WriteAllText(Path.Combine(outOccDir, "keep.txt"), "SENTINEL_DIR");
+        bool threw = false;
+        try { using var _ = DatasetExporter.CreateExclusive(MakeOpts(outOccDir)); }
+        catch (IOException) { threw = true; }
+        if (!threw || File.ReadAllText(Path.Combine(outOccDir, "keep.txt")) != "SENTINEL_DIR")
+        {
+            Console.Error.WriteLine("FAIL occupied output dir did not reject/preserve sentinel.");
+            return false;
+        }
+
+        string outOccFile = Path.Combine(tempDir, "occ-file");
+        File.WriteAllText(outOccFile, "SENTINEL_FILE");
+        threw = false;
+        try { using var _ = DatasetExporter.CreateExclusive(MakeOpts(outOccFile)); }
+        catch (IOException) { threw = true; }
+        if (!threw || File.ReadAllText(outOccFile) != "SENTINEL_FILE")
+        {
+            Console.Error.WriteLine("FAIL occupied output file did not reject/preserve sentinel.");
+            return false;
+        }
+
+        // 2. Real Windows FileShare.Read handle held on staged ppo_sidecar.json + commit failure at before_output_move:
+        //    no final path becomes readable before commit; after closing handle, same-path retry succeeds cleanly.
+        string outReadLock = Path.Combine(tempDir, "read-handle-repro");
+        string leafReadLock = Path.GetFileName(outReadLock);
+        FileStream? readHandle = null;
+        threw = false;
+        try
+        {
+            using (var exp = DatasetExporter.CreateExclusive(MakeOpts(outReadLock)))
+            {
+                try
+                {
+                    exp.CommitAndPublish(
+                        CancellationToken.None,
+                        manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"dataset_manifest_sha256\":\"" + manifestSha + "\"}"),
+                        stage =>
+                        {
+                            if (stage != "before_output_move") return;
+                            AssertNoFinalOutput(outReadLock);
+                            string staged = Directory.GetDirectories(tempDir, leafReadLock + ".staging-*").Single();
+                            readHandle = new FileStream(
+                                Path.Combine(staged, "ppo_sidecar.json"),
+                                FileMode.Open,
+                                FileAccess.Read,
+                                FileShare.Read);
+                            throw new IOException("Injected final publication failure while read handle is open.");
+                        });
+                }
+                catch (IOException) { threw = true; }
+            }
+            if (!threw)
+            {
+                Console.Error.WriteLine("FAIL read-handle failure did not throw.");
+                return false;
+            }
+            AssertNoFinalOutput(outReadLock);
+        }
+        finally
+        {
+            readHandle?.Dispose();
+        }
+        AssertNoFinalOutput(outReadLock);
+
+        // Same-path retry immediately after handle close MUST succeed without manual cleanup!
+        using (var retry = DatasetExporter.CreateExclusive(MakeOpts(outReadLock)))
+        {
+            DatasetPublishResult res = retry.CommitAndPublish(
+                CancellationToken.None,
+                manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"dataset_manifest_sha256\":\"" + manifestSha + "\"}"));
+            if (res.PpoSidecar == null ||
+                !File.Exists(res.ManifestPath) ||
+                !File.Exists(Path.Combine(outReadLock, "ppo_sidecar.json")) ||
+                !File.Exists(Path.Combine(outReadLock, "ppo_sidecar.sha256")))
+            {
+                Console.Error.WriteLine("FAIL same-path retry after read-handle close failed.");
+                return false;
+            }
+            string shaTxt = File.ReadAllText(res.Sha256ManifestPath);
+            if (!shaTxt.Contains("  ppo_sidecar.json\n", StringComparison.Ordinal) ||
+                !shaTxt.Contains("  ppo_sidecar.sha256\n", StringComparison.Ordinal))
+            {
+                Console.Error.WriteLine("FAIL sha256.txt missing co-located sidecar entries.");
+                return false;
+            }
+        }
+
+        // 3. Cancellation / normal failure removes staging dir too and allows same-path retry.
+        string outCancel = Path.Combine(tempDir, "cancel-commit");
+        string leafCancel = Path.GetFileName(outCancel);
+        using var cts = new CancellationTokenSource();
+        threw = false;
+        using (var exp = DatasetExporter.CreateExclusive(MakeOpts(outCancel)))
+        {
+            try
+            {
+                exp.CommitAndPublish(
+                    cts.Token,
+                    manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"manifest\":\"" + manifestSha + "\"}"),
+                    stage => { if (stage == "before_output_move") cts.Cancel(); });
+            }
+            catch (OperationCanceledException) { threw = true; }
+        }
+        if (!threw) { Console.Error.WriteLine("FAIL cancel-commit did not throw."); return false; }
+        AssertNoFinalOutput(outCancel);
+        if (Directory.GetFileSystemEntries(tempDir, leafCancel + ".*").Length > 0)
+        {
+            Console.Error.WriteLine("FAIL cancel-commit left staging/lock artifacts.");
+            return false;
+        }
+
+        using (var retryCancel = DatasetExporter.CreateExclusive(MakeOpts(outCancel)))
+        {
+            DatasetPublishResult res2 = retryCancel.CommitAndPublish(
+                CancellationToken.None,
+                manifestSha => System.Text.Encoding.UTF8.GetBytes("{\"dataset_manifest_sha256\":\"" + manifestSha + "\"}"));
+            if (res2.PpoSidecar == null || !File.Exists(res2.PpoSidecar.SidecarPath))
+            {
+                Console.Error.WriteLine("FAIL retry after cancel did not publish cleanly.");
+                return false;
+            }
+        }
+        return true;
     }
 
     public static DatasetPublishResult ExportContractSamples(string samplesPath, string outputDirectory)
