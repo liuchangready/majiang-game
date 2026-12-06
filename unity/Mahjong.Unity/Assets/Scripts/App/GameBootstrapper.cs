@@ -2,17 +2,21 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using UnityEngine;
-using UnityEngine.EventSystems;
-using UnityEngine.UI;
 using Mahjong.Client;
 using Mahjong.Contracts;
+using Mahjong.Unity.AiPreflight;
 using Mahjong.Unity.Table;
 using Mahjong.Unity.UI;
 using Mahjong.Unity.UI.Session;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.UI;
 
 namespace Mahjong.Unity.App
 {
@@ -79,7 +83,7 @@ namespace Mahjong.Unity.App
             // real menu route instead of the window manager.
             for (int i = 0; i < args.Length; i++)
             {
-                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle")
+                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle" || args[i] == "-local-lite-l1-verify")
                 {
                     Application.runInBackground = true;
                     _smokeInputOverride = true;
@@ -87,6 +91,8 @@ namespace Mahjong.Unity.App
                     break;
                 }
             }
+
+            ApplyLocalLiteCommandLineOverrides(args, _config);
 
             AppRoot.EnsureInitialized(_config, _theme,
                 string.IsNullOrWhiteSpace(persistentDataPath) ? _config.localLiteDataRoot : persistentDataPath);
@@ -129,6 +135,14 @@ namespace Mahjong.Unity.App
                     if (args[i] == "-g2-local-lite-lifecycle")
                     {
                         StartCoroutine(RunLocalLiteLifecycleSequence());
+                        break;
+                    }
+
+                    if (args[i] == "-local-lite-l1-verify" && i + 1 < args.Length)
+                    {
+                        string dir = args[i + 1];
+                        int rounds = ParseIntArg(args, "-local-lite-l1-rounds", 1);
+                        StartCoroutine(RunLocalLiteL1VerifySequence(dir, rounds));
                         break;
                     }
                 }
@@ -940,6 +954,691 @@ namespace Mahjong.Unity.App
                 }
             }
             Application.Quit(evidence.status == "PASS" && evidence.roomClosed ? 0 : 1);
+        }
+
+        private static void ApplyLocalLiteCommandLineOverrides(string[] args, AppConfig config)
+        {
+            bool isVerifyEntrypoint = TryGetArg(args, "-local-lite-l1-verify", out string? verifyDir) &&
+                                      !string.IsNullOrWhiteSpace(verifyDir);
+            config.localLiteValidationMode = isVerifyEntrypoint;
+
+            if (HasArg(args, "-local-lite-l1"))
+            {
+                config.enableLocalLiteL1 = true;
+                if (isVerifyEntrypoint) config.localLiteCaptureTelemetry = true;
+            }
+            if (TryGetArg(args, "-local-lite-l1-dir", out string? l1Dir) && !string.IsNullOrWhiteSpace(l1Dir))
+            {
+                config.localLiteL1ModelDir = l1Dir;
+            }
+            if (TryGetArg(args, "-local-lite-l1-version", out string? l1Version) && !string.IsNullOrWhiteSpace(l1Version))
+            {
+                config.localLiteL1ExpectedModelVersion = l1Version;
+            }
+            if (TryGetArg(args, "-local-lite-l1-soft-budget-ms", out string? budgetStr) &&
+                double.TryParse(budgetStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double budget) &&
+                budget > 0.0)
+            {
+                config.localLiteL1MaxSoftBudgetMs = budget;
+            }
+            if (TryGetArg(args, "-local-lite-l1-submit-reserve-ms", out string? reserveStr) &&
+                double.TryParse(reserveStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double reserve) &&
+                reserve >= 0.0)
+            {
+                config.localLiteL1SubmitReserveMs = reserve;
+            }
+
+            if (!isVerifyEntrypoint)
+            {
+                if (HasArg(args, "-local-lite-seed") ||
+                    HasArg(args, "-local-lite-l1-inject-timeout-count") ||
+                    HasArg(args, "-local-lite-l1-inject-timeout-delay-ms"))
+                {
+                    Debug.LogWarning("LOCAL_LITE_VERIFY_ONLY_FLAGS_IGNORED: validation seed/fault flags require explicit -local-lite-l1-verify entrypoint.");
+                }
+                return;
+            }
+
+            if (HasArg(args, "-local-lite-telemetry"))
+            {
+                config.localLiteCaptureTelemetry = true;
+            }
+            if (TryGetArg(args, "-local-lite-seed", out string? seedStr) &&
+                ulong.TryParse(seedStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong seed))
+            {
+                config.hasLocalLiteSeed = true;
+                config.localLiteSeed = seed;
+            }
+            if (TryGetArg(args, "-local-lite-l1-inject-timeout-count", out string? timeoutCountStr) &&
+                int.TryParse(timeoutCountStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int timeoutCount) &&
+                timeoutCount >= 0)
+            {
+                config.localLiteL1InjectTimeoutCount = timeoutCount;
+            }
+            if (TryGetArg(args, "-local-lite-l1-inject-timeout-delay-ms", out string? timeoutDelayStr) &&
+                int.TryParse(timeoutDelayStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out int timeoutDelay) &&
+                timeoutDelay >= 0)
+            {
+                config.localLiteL1InjectTimeoutDelayMs = timeoutDelay;
+            }
+        }
+
+        private static bool HasArg(string[] args, string key)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], key, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
+        private static bool TryGetArg(string[] args, string key, out string? value)
+        {
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], key, StringComparison.Ordinal))
+                {
+                    value = args[i + 1];
+                    return true;
+                }
+            }
+            value = null;
+            return false;
+        }
+
+        private static int ParseIntArg(string[] args, string key, int defaultValue)
+        {
+            if (TryGetArg(args, key, out string? raw) &&
+                int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            {
+                return parsed;
+            }
+            return defaultValue;
+        }
+
+        private sealed class L1VerifyRoundRecord
+        {
+            public int RoundIndex;
+            public string RoomId = string.Empty;
+            public string RoundId = string.Empty;
+            public string ScopeId = string.Empty;
+            public string OpeningFactsDigest = string.Empty;
+            public long SessionGeneration;
+            public double RoomOpenToReadyMs;
+            public int HumanActionsSubmitted;
+            public int HumanActionsAccepted;
+            public int HumanActionsRejected;
+            public bool RoomClosedCleanly;
+            public bool SessionDisposed;
+            public LocalLiteL1ConservationSnapshot Conservation = new LocalLiteL1ConservationSnapshot();
+            public LocalLiteL1RoomDiagnosticsSnapshot Diagnostics = new LocalLiteL1RoomDiagnosticsSnapshot();
+        }
+
+        private IEnumerator RunLocalLiteL1VerifySequence(string outDir, int requestedRounds)
+        {
+            int rounds = Math.Max(1, requestedRounds);
+            string fullOutDir;
+            try
+            {
+                if (string.IsNullOrWhiteSpace(outDir)) throw new ArgumentException("Verify output directory is required.");
+                fullOutDir = Path.GetFullPath(outDir);
+                if (Directory.Exists(fullOutDir) && Directory.GetFileSystemEntries(fullOutDir).Length > 0)
+                {
+                    Debug.LogError("LOCAL_LITE_L1_VERIFY_REFUSED_NONEMPTY_DIR: " + fullOutDir);
+                    Application.Quit(2);
+                    yield break;
+                }
+                Directory.CreateDirectory(fullOutDir);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("LOCAL_LITE_L1_VERIFY_DIR_FAILED: " + ex.GetType().Name + ": " + ex.Message);
+                Application.Quit(2);
+                yield break;
+            }
+
+            AppRoot? app = AppRoot.Instance;
+            LocalTableChannelFactory? factory = app?.Composition.ChannelFactory as LocalTableChannelFactory;
+            string failure = app == null || factory == null || !app.Composition.Config.localLiteMode
+                ? "LITE_PLAYER_CONTEXT_UNAVAILABLE"
+                : string.Empty;
+
+            var roundRecords = new List<L1VerifyRoundRecord>();
+            var allTimingSamples = new List<LocalLiteL1TimingSample>();
+            var frameMsList = new List<double>();
+            int gcGen0Before = GC.CollectionCount(0);
+            int gcGen1Before = GC.CollectionCount(1);
+            int gcGen2Before = GC.CollectionCount(2);
+            long memBeforeBytes = GC.GetTotalMemory(false);
+
+            for (int r = 0; r < rounds && failure.Length == 0; r++)
+            {
+                var roundRecord = new L1VerifyRoundRecord { RoundIndex = r + 1 };
+                float openStart = Time.realtimeSinceStartup;
+                Task<LocalGameStartResult> start = app!.Router.StartLocalGameAsync(null, "player");
+                float deadline = Time.realtimeSinceStartup + 60f;
+                while (!start.IsCompleted && Time.realtimeSinceStartup < deadline) yield return null;
+                if (!start.IsCompleted || start.IsFaulted || start.Result.Status != LocalGameStartStatus.Started)
+                {
+                    failure = "LITE_L1_START_FAILED_R" + (r + 1);
+                    break;
+                }
+
+                SessionCoordinator? coordinator = app.Composition.SessionCoordinator;
+                while ((coordinator == null || coordinator.Current.State != TableConnectionState.Ready ||
+                        coordinator.Current.PlayerSnapshot == null || coordinator.Current.Binding == null) &&
+                       Time.realtimeSinceStartup < deadline)
+                {
+                    yield return null;
+                    coordinator = app.Composition.SessionCoordinator;
+                }
+
+                if (coordinator?.Current.PlayerSnapshot == null || coordinator.Current.Binding == null)
+                {
+                    failure = "LITE_L1_SESSION_NOT_READY_R" + (r + 1);
+                    break;
+                }
+
+                roundRecord.RoomOpenToReadyMs = (Time.realtimeSinceStartup - openStart) * 1000.0;
+                roundRecord.RoomId = factory!.RoomId;
+                roundRecord.RoundId = coordinator.Current.PlayerSnapshot.RoundId;
+                roundRecord.ScopeId = coordinator.Current.Binding.ScopeId;
+                roundRecord.SessionGeneration = coordinator.Generation;
+
+                var mapper = new PlayerTableProjectionMapper(new SystemTableClientClock());
+                var intentFactory = new TableCommandIntentFactory(new SystemTableClientClock());
+                PlayerTableViewState openingView = mapper.Project(coordinator.Current);
+                roundRecord.OpeningFactsDigest = ComputeOpeningFactsDigest(openingView);
+                string? lastSubmittedDecisionKey = null;
+                float roundDeadline = Time.realtimeSinceStartup + 120f;
+                bool roundEnded = false;
+
+                while (!roundEnded && Time.realtimeSinceStartup < roundDeadline)
+                {
+                    frameMsList.Add(Time.unscaledDeltaTime * 1000.0);
+                    PlayerTableViewState view = mapper.Project(coordinator.Current);
+                    if (view.Board.Phase == PlayerGamePhase.RoundEnd)
+                    {
+                        roundEnded = true;
+                        break;
+                    }
+
+                    if (view.Own?.Decision != null && view.Own.Decision.Candidates.Count > 0)
+                    {
+                        string decisionKey = view.Identity.RoundId + "|" + view.Own.Decision.DecisionId + "|" + view.Identity.StateVersion;
+                        if (!string.Equals(decisionKey, lastSubmittedDecisionKey, StringComparison.Ordinal))
+                        {
+                            lastSubmittedDecisionKey = decisionKey;
+                            PlayerLegalActionState chosen = SelectSafeVerifyAction(view.Own.Decision.Candidates);
+                            string reqId = "l1-verify-r" + (r + 1) + "-" + roundRecord.HumanActionsSubmitted + "-" + Guid.NewGuid().ToString("N");
+                            var owner = new TableCommandOwnerContext(
+                                new RequestId(reqId),
+                                new RequestScopeId(view.Identity.ScopeId),
+                                new StateVersion(view.Identity.StateVersion),
+                                new OwnerEpoch(view.Identity.OwnerEpoch));
+                            TableCommandIntent intent = intentFactory.CreateSubmitAction(view, chosen, owner);
+
+                            ReceiptStatus? resolvedReceipt = null;
+                            void OnReceipt(object? s, TableReceiptResolvedEventArgs e)
+                            {
+                                if (string.Equals(e.Command.RequestId, reqId, StringComparison.Ordinal))
+                                {
+                                    resolvedReceipt = e.Resolution.ReceiptStatus;
+                                }
+                            }
+                            coordinator.ReceiptResolved += OnReceipt;
+                            try
+                            {
+                                ulong verBefore = coordinator.Current.PlayerSnapshot?.StateVersion ?? 0UL;
+                                Task<CommandSubmission> submit = coordinator.SubmitAsync(intent.Command, CancellationToken.None);
+                                float subDeadline = Time.realtimeSinceStartup + 10f;
+                                while (!submit.IsCompleted && Time.realtimeSinceStartup < subDeadline)
+                                {
+                                    frameMsList.Add(Time.unscaledDeltaTime * 1000.0);
+                                    yield return null;
+                                }
+                                if (!submit.IsCompleted || submit.IsFaulted || !submit.Result.Sent)
+                                {
+                                    failure = "LITE_L1_HUMAN_SUBMIT_FAILED_R" + (r + 1);
+                                    break;
+                                }
+                                roundRecord.HumanActionsSubmitted++;
+
+                                float ackDeadline = Time.realtimeSinceStartup + 15f;
+                                while (resolvedReceipt == null &&
+                                       Time.realtimeSinceStartup < ackDeadline)
+                                {
+                                    ulong verNow = coordinator.Current.PlayerSnapshot?.StateVersion ?? 0UL;
+                                    PlayerTableViewState curView = mapper.Project(coordinator.Current);
+                                    if (curView.Board.Phase == PlayerGamePhase.RoundEnd || verNow > verBefore)
+                                    {
+                                        break;
+                                    }
+                                    frameMsList.Add(Time.unscaledDeltaTime * 1000.0);
+                                    yield return null;
+                                }
+                                if (resolvedReceipt == ReceiptStatus.Rejected)
+                                {
+                                    roundRecord.HumanActionsRejected++;
+                                }
+                                else if (resolvedReceipt == ReceiptStatus.Applied)
+                                {
+                                    roundRecord.HumanActionsAccepted++;
+                                }
+                            }
+                            finally
+                            {
+                                coordinator.ReceiptResolved -= OnReceipt;
+                            }
+                            if (failure.Length > 0) break;
+                            continue;
+                        }
+                    }
+
+                    yield return null;
+                }
+
+                if (failure.Length == 0 && !roundEnded)
+                {
+                    failure = "LITE_L1_ROUND_TIMEOUT_R" + (r + 1);
+                }
+
+                if (failure.Length == 0)
+                {
+                    using var consCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    Task<LocalLiteL1ConservationSnapshot> consTask = factory.CaptureRoundConservationAsync(consCts.Token);
+                    float consDeadline = Time.realtimeSinceStartup + 12f;
+                    while (!consTask.IsCompleted && Time.realtimeSinceStartup < consDeadline) yield return null;
+                    if (!consTask.IsCompleted || consTask.IsFaulted)
+                    {
+                        failure = "LITE_L1_CONSERVATION_CAPTURE_FAILED_R" + (r + 1);
+                    }
+                    else
+                    {
+                        roundRecord.Conservation = consTask.Result;
+                        if (!roundRecord.Conservation.Passed)
+                        {
+                            failure = "LITE_L1_CONSERVATION_FAILED_R" + (r + 1) + ":" + roundRecord.Conservation.Error;
+                        }
+                    }
+                }
+
+                LocalLiteL1RoomDiagnosticsSnapshot openSnap = factory.GetActiveOrLastL1Diagnostics();
+                LocalLiteL1TimingSample[] roundSamples = factory.GetActiveOrLastL1TimingSamples();
+                allTimingSamples.AddRange(roundSamples);
+
+                Task<bool> close = app.Router.ReturnToMenuLiteAsync();
+                float closeDeadline = Time.realtimeSinceStartup + 15f;
+                while (!close.IsCompleted && Time.realtimeSinceStartup < closeDeadline) yield return null;
+                roundRecord.RoomClosedCleanly = close.IsCompleted && !close.IsFaulted && close.Result &&
+                                                !factory.IsRoomOpen && app.Composition.SessionCoordinator == null;
+                LocalLiteL1RoomDiagnosticsSnapshot postCloseSnap = factory.GetActiveOrLastL1Diagnostics();
+                roundRecord.SessionDisposed = postCloseSnap.SessionDisposed;
+                roundRecord.Diagnostics = openSnap;
+                roundRecords.Add(roundRecord);
+
+                if (failure.Length == 0 &&
+                    !IsValidOpaqueIdentity(roundRecord.RoomId, roundRecord.RoundId, roundRecord.ScopeId))
+                {
+                    failure = "LITE_L1_INVALID_OPAQUE_IDENTITY_R" + (r + 1);
+                }
+
+                if (failure.Length == 0 && !roundRecord.RoomClosedCleanly)
+                {
+                    failure = "LITE_L1_CLOSE_FAILED_R" + (r + 1);
+                }
+                if (failure.Length == 0 && openSnap.L1Loaded && !roundRecord.SessionDisposed)
+                {
+                    failure = "LITE_L1_SESSION_NOT_DISPOSED_R" + (r + 1);
+                }
+            }
+
+            int gcGen0Delta = GC.CollectionCount(0) - gcGen0Before;
+            int gcGen1Delta = GC.CollectionCount(1) - gcGen1Before;
+            int gcGen2Delta = GC.CollectionCount(2) - gcGen2Before;
+            long memDeltaBytes = GC.GetTotalMemory(false) - memBeforeBytes;
+
+            if (app != null)
+            {
+                Task<ShutdownResult> shutdown = app.Composition.ShutdownAsync("APP_QUIT");
+                float shutdownDeadline = Time.realtimeSinceStartup + 10f;
+                while (!shutdown.IsCompleted && Time.realtimeSinceStartup < shutdownDeadline) yield return null;
+                if (factory != null && factory.IsRoomOpen && failure.Length == 0)
+                {
+                    failure = "LITE_L1_QUIT_CLOSE_FAILED";
+                }
+            }
+
+            string verifyJsonPath = Path.Combine(fullOutDir, "local-lite-l1-verify.json");
+            string timingsPath = Path.Combine(fullOutDir, "local-lite-l1-timings.jsonl");
+            string statusPath = Path.Combine(fullOutDir, "status.txt");
+            string shaPath = Path.Combine(fullOutDir, "sha256.txt");
+
+            var timingsSb = new StringBuilder();
+            for (int i = 0; i < allTimingSamples.Count; i++)
+            {
+                timingsSb.AppendLine(LocalLiteL1Json.SerializeTimingSample(allTimingSamples[i]));
+            }
+            File.WriteAllText(timingsPath, timingsSb.ToString(), new UTF8Encoding(false));
+
+            string jsonBody = BuildLocalLiteL1VerifyJson(
+                failure,
+                rounds,
+                app?.Composition.Config ?? _config,
+                roundRecords,
+                allTimingSamples,
+                frameMsList,
+                gcGen0Delta,
+                gcGen1Delta,
+                gcGen2Delta,
+                memDeltaBytes);
+            File.WriteAllText(verifyJsonPath, jsonBody + "\n", new UTF8Encoding(false));
+
+            string finalStatus = failure.Length == 0 ? "PASS" : "FAIL";
+            File.WriteAllText(
+                statusPath,
+                $"status={finalStatus}\nfailure={failure}\nroundsCompleted={roundRecords.Count}\ntimingSamples={allTimingSamples.Count}\n",
+                new UTF8Encoding(false));
+
+            string shaText =
+                $"{ComputeFileSha256(verifyJsonPath)} *local-lite-l1-verify.json\n" +
+                $"{ComputeFileSha256(timingsPath)} *local-lite-l1-timings.jsonl\n" +
+                $"{ComputeFileSha256(statusPath)} *status.txt\n";
+            File.WriteAllText(shaPath, shaText, new UTF8Encoding(false));
+
+            if (failure.Length == 0) Debug.Log("LOCAL_LITE_L1_VERIFY_PASS: out=" + fullOutDir + " rounds=" + roundRecords.Count + " samples=" + allTimingSamples.Count);
+            else Debug.LogError("LOCAL_LITE_L1_VERIFY_FAILED: " + failure + " out=" + fullOutDir);
+
+            Application.Quit(failure.Length == 0 ? 0 : 1);
+        }
+
+        private static PlayerLegalActionState SelectSafeVerifyAction(IReadOnlyList<PlayerLegalActionState> candidates)
+        {
+            for (int i = 0; i < candidates.Count; i++)
+                if (candidates[i].Action == PlayerActionKind.DeclareTsumo || candidates[i].Action == PlayerActionKind.DeclareRon)
+                    return candidates[i];
+            for (int i = 0; i < candidates.Count; i++)
+                if (candidates[i].Action == PlayerActionKind.Pass)
+                    return candidates[i];
+            for (int i = 0; i < candidates.Count; i++)
+                if (candidates[i].Action == PlayerActionKind.DrawTile)
+                    return candidates[i];
+            for (int i = 0; i < candidates.Count; i++)
+                if (candidates[i].Action == PlayerActionKind.DiscardTile)
+                    return candidates[i];
+            return candidates[0];
+        }
+
+        private static string BuildLocalLiteL1VerifyJson(
+            string failure,
+            int requestedRounds,
+            AppConfig config,
+            IReadOnlyList<L1VerifyRoundRecord> rounds,
+            IReadOnlyList<LocalLiteL1TimingSample> allSamples,
+            IReadOnlyList<double> frameMsList,
+            int gcGen0Delta,
+            int gcGen1Delta,
+            int gcGen2Delta,
+            long memDeltaBytes)
+        {
+            var frozenModelAll = new List<double>();
+            var frozenModelSteadyPostFirst = new List<double>();
+            var sentisFwdAll = new List<double>();
+            var dispatchWaitAll = new List<double>();
+            var encodeAll = new List<double>();
+            var decodeAll = new List<double>();
+            var captureAll = new List<double>();
+            var prePersistAll = new List<double>();
+            var revalidateAll = new List<double>();
+            var authSubmitAll = new List<double>();
+            var postPersistAll = new List<double>();
+            var totalWallAll = new List<double>();
+
+            long totalModelSelected = 0;
+            long totalModelAccepted = 0;
+            long totalFallback = 0;
+            long totalFallbackAccepted = 0;
+            long totalBasic = 0;
+            long totalBasicAccepted = 0;
+            long totalRejected = 0;
+            long totalSchedReq = 0;
+            long totalSchedSucceeded = 0;
+            long totalSchedSoftTimeout = 0;
+            long totalSchedLateDiscarded = 0;
+            long totalSchedInvalidatedDiscarded = 0;
+            long totalSchedAuthDeadline = 0;
+            long totalSchedStaleRejected = 0;
+            long totalSchedEncFallback = 0;
+            long totalSchedBackendFallback = 0;
+            long totalSchedInvalidOutputFallback = 0;
+            long totalSchedBudgetSkipped = 0;
+            long totalSchedBreakerTrips = 0;
+            long totalFaultLateObserved = 0;
+            long totalTickTimeoutDefaults = 0;
+            long totalStrategyFallbackEvents = 0;
+
+            for (int i = 0; i < allSamples.Count; i++)
+            {
+                LocalLiteL1TimingSample s = allSamples[i];
+                captureAll.Add(s.TableActorCaptureMs);
+                totalWallAll.Add(s.TotalWindowWallMs);
+                if (string.Equals(s.PolicyKind, "model", StringComparison.Ordinal))
+                {
+                    totalModelSelected++;
+                    if (s.AuthoritativeAccepted) totalModelAccepted++;
+                    else totalRejected++;
+                    frozenModelAll.Add(s.FrozenToSelectedCandidateMs);
+                    if (frozenModelAll.Count > 1) frozenModelSteadyPostFirst.Add(s.FrozenToSelectedCandidateMs);
+                    sentisFwdAll.Add(s.SentisExecuteWithUploadReadbackMs);
+                    dispatchWaitAll.Add(s.SyncDispatchWaitMs);
+                    encodeAll.Add(s.EncodeMs);
+                    decodeAll.Add(s.DecodeAndResolveMs);
+                    prePersistAll.Add(s.PreSubmitPersistMs);
+                    revalidateAll.Add(s.RevalidateMs);
+                    authSubmitAll.Add(s.AuthoritativeSubmitMs);
+                    postPersistAll.Add(s.PostSubmitPersistMs);
+                }
+                else if (string.Equals(s.PolicyKind, "fallback", StringComparison.Ordinal))
+                {
+                    totalFallback++;
+                    if (s.AuthoritativeAccepted) totalFallbackAccepted++;
+                    else if (!s.IsAuthoritativeTimeout) totalRejected++;
+                    prePersistAll.Add(s.PreSubmitPersistMs);
+                    revalidateAll.Add(s.RevalidateMs);
+                    authSubmitAll.Add(s.AuthoritativeSubmitMs);
+                    postPersistAll.Add(s.PostSubmitPersistMs);
+                }
+                else
+                {
+                    totalBasic++;
+                    if (s.AuthoritativeAccepted) totalBasicAccepted++;
+                    else totalRejected++;
+                    authSubmitAll.Add(s.AuthoritativeSubmitMs);
+                }
+            }
+
+            for (int i = 0; i < rounds.Count; i++)
+            {
+                LocalLiteL1RoomDiagnosticsSnapshot d = rounds[i].Diagnostics;
+                totalSchedReq += d.SchedulerTotalRequests;
+                totalSchedSucceeded += d.SchedulerModelSucceededCount;
+                totalSchedSoftTimeout += d.SchedulerSoftTimeoutCount;
+                totalSchedLateDiscarded += d.SchedulerLateResultDiscardedCount;
+                totalSchedInvalidatedDiscarded += d.SchedulerInvalidatedResultDiscardedCount;
+                totalSchedAuthDeadline += d.SchedulerAuthoritativeDeadlineReachedCount;
+                totalSchedStaleRejected += d.SchedulerStaleWindowRejectedCount;
+                totalSchedEncFallback += d.SchedulerEncodingFallbackCount;
+                totalSchedBackendFallback += d.SchedulerBackendErrorFallbackCount;
+                totalSchedInvalidOutputFallback += d.SchedulerInvalidOutputFallbackCount;
+                totalSchedBudgetSkipped += d.SchedulerBudgetSkippedCount;
+                totalSchedBreakerTrips += d.SchedulerCircuitBreakerTripsCount;
+                totalFaultLateObserved += d.FaultInjectedLateCompletionsObserved;
+                totalTickTimeoutDefaults += d.TelemetryTickTimeoutDefaults;
+                totalStrategyFallbackEvents += d.TelemetryStrategyFallbackEvents;
+            }
+
+            double aiWindows = totalModelSelected + totalFallback + totalBasic;
+            double fallbackRate = aiWindows > 0 ? totalFallback / aiWindows : 0.0;
+
+            var sb = new StringBuilder(8192);
+            sb.Append("{\"status\":"); LocalLiteL1Json.AppendQuoted(sb, failure.Length == 0 ? "PASS" : "FAIL");
+            sb.Append(",\"failure\":"); LocalLiteL1Json.AppendQuoted(sb, failure);
+            sb.Append(",\"requestedRounds\":").Append(requestedRounds);
+            sb.Append(",\"completedRounds\":").Append(rounds.Count);
+            sb.Append(",\"config\":{\"localLiteMode\":"); LocalLiteL1Json.AppendBool(sb, config.localLiteMode);
+            sb.Append(",\"enableLocalLiteL1\":"); LocalLiteL1Json.AppendBool(sb, config.enableLocalLiteL1);
+            sb.Append(",\"localLiteL1ModelDir\":"); LocalLiteL1Json.AppendQuoted(sb, config.localLiteL1ModelDir);
+            sb.Append(",\"expectedModelVersion\":"); LocalLiteL1Json.AppendQuoted(sb, config.localLiteL1ExpectedModelVersion);
+            sb.Append(",\"maxSoftBudgetMs\":"); LocalLiteL1Json.AppendDouble(sb, config.localLiteL1MaxSoftBudgetMs);
+            sb.Append(",\"submitReserveMs\":"); LocalLiteL1Json.AppendDouble(sb, config.localLiteL1SubmitReserveMs);
+            sb.Append(",\"hasLocalLiteSeed\":"); LocalLiteL1Json.AppendBool(sb, config.hasLocalLiteSeed);
+            sb.Append(",\"localLiteSeed\":").Append(config.localLiteSeed);
+            sb.Append(",\"injectTimeoutCount\":").Append(config.localLiteL1InjectTimeoutCount);
+            sb.Append(",\"injectTimeoutDelayMs\":").Append(config.localLiteL1InjectTimeoutDelayMs);
+            sb.Append('}');
+            sb.Append(",\"aggregate\":{\"totalTimingSamples\":").Append(allSamples.Count);
+            sb.Append(",\"modelSelectedCount\":").Append(totalModelSelected);
+            sb.Append(",\"modelAuthoritativeAcceptedCount\":").Append(totalModelAccepted);
+            sb.Append(",\"fallbackCount\":").Append(totalFallback);
+            sb.Append(",\"fallbackAcceptedCount\":").Append(totalFallbackAccepted);
+            sb.Append(",\"basicCount\":").Append(totalBasic);
+            sb.Append(",\"basicAcceptedCount\":").Append(totalBasicAccepted);
+            sb.Append(",\"rejectedCount\":").Append(totalRejected);
+            sb.Append(",\"fallbackRate\":"); LocalLiteL1Json.AppendDouble(sb, fallbackRate);
+            sb.Append(",\"schedulerTotalRequests\":").Append(totalSchedReq);
+            sb.Append(",\"schedulerModelSucceededCount\":").Append(totalSchedSucceeded);
+            sb.Append(",\"schedulerSoftTimeoutCount\":").Append(totalSchedSoftTimeout);
+            sb.Append(",\"schedulerLateResultDiscardedCount\":").Append(totalSchedLateDiscarded);
+            sb.Append(",\"schedulerInvalidatedResultDiscardedCount\":").Append(totalSchedInvalidatedDiscarded);
+            sb.Append(",\"schedulerAuthoritativeDeadlineReachedCount\":").Append(totalSchedAuthDeadline);
+            sb.Append(",\"schedulerStaleWindowRejectedCount\":").Append(totalSchedStaleRejected);
+            sb.Append(",\"schedulerEncodingFallbackCount\":").Append(totalSchedEncFallback);
+            sb.Append(",\"schedulerBackendErrorFallbackCount\":").Append(totalSchedBackendFallback);
+            sb.Append(",\"schedulerInvalidOutputFallbackCount\":").Append(totalSchedInvalidOutputFallback);
+            sb.Append(",\"schedulerBudgetSkippedCount\":").Append(totalSchedBudgetSkipped);
+            sb.Append(",\"schedulerCircuitBreakerTripsCount\":").Append(totalSchedBreakerTrips);
+            sb.Append(",\"faultInjectedLateCompletionsObserved\":").Append(totalFaultLateObserved);
+            sb.Append(",\"telemetryStrategyFallbackEvents\":").Append(totalStrategyFallbackEvents);
+            sb.Append(",\"telemetryTickTimeoutDefaults\":").Append(totalTickTimeoutDefaults);
+            sb.Append(",\"frozenToCandidateModelAllStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenModelAll));
+            sb.Append(",\"frozenToCandidateModelPostFirstStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenModelSteadyPostFirst));
+            sb.Append(",\"sentisExecuteWithUploadReadbackStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(sentisFwdAll));
+            sb.Append(",\"syncDispatchWaitStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(dispatchWaitAll));
+            sb.Append(",\"encodeStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(encodeAll));
+            sb.Append(",\"decodeStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(decodeAll));
+            sb.Append(",\"tableActorCaptureStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(captureAll));
+            sb.Append(",\"preSubmitPersistStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(prePersistAll));
+            sb.Append(",\"revalidateStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(revalidateAll));
+            sb.Append(",\"authoritativeSubmitStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(authSubmitAll));
+            sb.Append(",\"postSubmitPersistStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(postPersistAll));
+            sb.Append(",\"totalWindowWallStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(totalWallAll));
+            sb.Append(",\"frameMsStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frameMsList));
+            sb.Append(",\"gcGen0Delta\":").Append(gcGen0Delta);
+            sb.Append(",\"gcGen1Delta\":").Append(gcGen1Delta);
+            sb.Append(",\"gcGen2Delta\":").Append(gcGen2Delta);
+            sb.Append(",\"managedMemoryDeltaBytes\":").Append(memDeltaBytes);
+            sb.Append('}');
+            sb.Append(",\"rounds\":[");
+            for (int i = 0; i < rounds.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                L1VerifyRoundRecord rr = rounds[i];
+                sb.Append("{\"roundIndex\":").Append(rr.RoundIndex);
+                sb.Append(",\"roomId\":"); LocalLiteL1Json.AppendQuoted(sb, rr.RoomId);
+                sb.Append(",\"roundId\":"); LocalLiteL1Json.AppendQuoted(sb, rr.RoundId);
+                sb.Append(",\"scopeId\":"); LocalLiteL1Json.AppendQuoted(sb, rr.ScopeId);
+                sb.Append(",\"openingFactsDigest\":"); LocalLiteL1Json.AppendQuoted(sb, rr.OpeningFactsDigest);
+                sb.Append(",\"sessionGeneration\":").Append(rr.SessionGeneration);
+                sb.Append(",\"roomOpenToReadyMs\":"); LocalLiteL1Json.AppendDouble(sb, rr.RoomOpenToReadyMs);
+                sb.Append(",\"humanActionsSubmitted\":").Append(rr.HumanActionsSubmitted);
+                sb.Append(",\"humanActionsAccepted\":").Append(rr.HumanActionsAccepted);
+                sb.Append(",\"humanActionsRejected\":").Append(rr.HumanActionsRejected);
+                sb.Append(",\"roomClosedCleanly\":"); LocalLiteL1Json.AppendBool(sb, rr.RoomClosedCleanly);
+                sb.Append(",\"sessionDisposed\":"); LocalLiteL1Json.AppendBool(sb, rr.SessionDisposed);
+                sb.Append(",\"conservation\":"); LocalLiteL1Json.AppendConservation(sb, rr.Conservation);
+                sb.Append(",\"diagnostics\":"); LocalLiteL1Json.AppendRoomDiagnostics(sb, rr.Diagnostics);
+                sb.Append('}');
+            }
+            sb.Append("]}");
+            return sb.ToString();
+        }
+
+        private static string ComputeOpeningFactsDigest(PlayerTableViewState view)
+        {
+            var sb = new StringBuilder();
+            sb.Append(view.Board.DealerSeat.ToString(CultureInfo.InvariantCulture));
+            sb.Append('|');
+            for (int i = 0; i < view.Board.DoraIndicators.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(view.Board.DoraIndicators[i].ToString(CultureInfo.InvariantCulture));
+            }
+            sb.Append('|');
+            if (view.Own != null)
+            {
+                for (int i = 0; i < view.Own.ClosedTiles.Count; i++)
+                {
+                    if (i > 0) sb.Append(',');
+                    sb.Append(view.Own.ClosedTiles[i].ToString(CultureInfo.InvariantCulture));
+                }
+            }
+
+            using var sha = SHA256.Create();
+            byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(sb.ToString()));
+            var hex = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) hex.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            return hex.ToString();
+        }
+
+        private static bool IsValidOpaqueIdentity(string roomId, string roundId, string scopeId)
+        {
+            const string prefix = "local-lite-";
+            if (string.IsNullOrEmpty(roomId) ||
+                !roomId.StartsWith(prefix, StringComparison.Ordinal) ||
+                roomId.Length != prefix.Length + 32 ||
+                !IsLowerHex(roomId, prefix.Length, 32))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(roundId) ||
+                !roundId.StartsWith(roomId + "-r", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(scopeId) ||
+                scopeId.IndexOf("seeded-", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                scopeId.Length != 32 ||
+                !IsLowerHex(scopeId, 0, 32))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool IsLowerHex(string value, int start, int length)
+        {
+            for (int i = 0; i < length; i++)
+            {
+                char c = value[start + i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static string ComputeFileSha256(string path)
+        {
+            using var sha = SHA256.Create();
+            using FileStream fs = File.OpenRead(path);
+            byte[] hash = sha.ComputeHash(fs);
+            var sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
         }
 
         private IEnumerator WaitForScene(SceneId scene, float timeoutSeconds)

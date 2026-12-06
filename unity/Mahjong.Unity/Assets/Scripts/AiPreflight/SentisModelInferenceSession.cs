@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Ai;
@@ -55,6 +59,10 @@ namespace Mahjong.Unity.AiPreflight
         private readonly Tensor<float> _characterStyleTensor;
         private readonly Tensor<float> _cheatOptionFeaturesTensor;
         private readonly Tensor<float> _cheatOptionMaskTensor;
+        private readonly object _timingGate = new object();
+        private double _lastExecuteWithUploadReadbackMs;
+        private double _lastDispatchWaitMs;
+        private bool _nativeDisposed;
         private bool _disposed;
 
         public SentisModelInferenceSession(
@@ -100,18 +108,28 @@ namespace Mahjong.Unity.AiPreflight
             }
 
             ValidateModelContract(_model);
+            ModelFingerprintSha256 = ComputeModelFingerprint(modelAsset);
 
             long t2 = Stopwatch.GetTimestamp();
-            _worker = new Worker(_model, BackendType.CPU);
-            _boardFeaturesTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.BoardChannels, AiFeatureEncoder.TileTypes), clearOnInit: true);
-            _legalActionFeaturesTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.OrdinaryMaxActions, AiFeatureEncoder.OrdinaryFeatureDim), clearOnInit: true);
-            _legalActionMaskTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.OrdinaryMaxActions), clearOnInit: true);
-            _cheatContextTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.CheatContextDim), clearOnInit: true);
-            _characterStyleTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.StyleDim), clearOnInit: true);
-            _cheatOptionFeaturesTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.CheatTotalSlots, AiFeatureEncoder.CheatFeatureDim), clearOnInit: true);
-            _cheatOptionMaskTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.CheatTotalSlots), clearOnInit: true);
-            long t3 = Stopwatch.GetTimestamp();
-            double workerMs = (t3 - t2) * 1000.0 / Stopwatch.Frequency;
+            double workerMs;
+            try
+            {
+                _worker = new Worker(_model, BackendType.CPU);
+                _boardFeaturesTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.BoardChannels, AiFeatureEncoder.TileTypes), clearOnInit: true);
+                _legalActionFeaturesTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.OrdinaryMaxActions, AiFeatureEncoder.OrdinaryFeatureDim), clearOnInit: true);
+                _legalActionMaskTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.OrdinaryMaxActions), clearOnInit: true);
+                _cheatContextTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.CheatContextDim), clearOnInit: true);
+                _characterStyleTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.StyleDim), clearOnInit: true);
+                _cheatOptionFeaturesTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.CheatTotalSlots, AiFeatureEncoder.CheatFeatureDim), clearOnInit: true);
+                _cheatOptionMaskTensor = new Tensor<float>(new TensorShape(1, AiFeatureEncoder.CheatTotalSlots), clearOnInit: true);
+                long t3 = Stopwatch.GetTimestamp();
+                workerMs = (t3 - t2) * 1000.0 / Stopwatch.Frequency;
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
 
             Inspection = new SentisModelInspection(
                 _model.layers.Count,
@@ -124,8 +142,53 @@ namespace Mahjong.Unity.AiPreflight
         }
 
         public string ModelVersion { get; }
+        public string ModelFingerprintSha256 { get; }
         public AiTensorContractVersion ContractVersion { get; }
         public SentisModelInspection Inspection { get; }
+
+        public bool IsDisposed
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _disposed;
+                }
+            }
+        }
+
+        public bool AreNativeResourcesDisposed
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _nativeDisposed;
+                }
+            }
+        }
+
+        public double LastExecuteWithUploadReadbackMs
+        {
+            get
+            {
+                lock (_timingGate)
+                {
+                    return _lastExecuteWithUploadReadbackMs;
+                }
+            }
+        }
+
+        public double LastDispatchWaitMs
+        {
+            get
+            {
+                lock (_timingGate)
+                {
+                    return _lastDispatchWaitMs;
+                }
+            }
+        }
 
         public IModelInferenceCancelHandle CreateCancelHandle()
         {
@@ -147,12 +210,22 @@ namespace Mahjong.Unity.AiPreflight
 
             if (Thread.CurrentThread.ManagedThreadId == _ownerThreadId || _ownerSyncContext == null)
             {
+                lock (_timingGate)
+                {
+                    _lastDispatchWaitMs = 0.0;
+                }
                 return Task.FromResult(ExecuteSynchronously(buffers, cancelHandle, cancellationToken));
             }
 
+            long postStart = Stopwatch.GetTimestamp();
             var tcs = new TaskCompletionSource<ModelInferenceOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
             _ownerSyncContext.Post(_ =>
             {
+                double dispatchWaitMs = (Stopwatch.GetTimestamp() - postStart) * 1000.0 / Stopwatch.Frequency;
+                lock (_timingGate)
+                {
+                    _lastDispatchWaitMs = dispatchWaitMs;
+                }
                 try
                 {
                     tcs.TrySetResult(ExecuteSynchronously(buffers, cancelHandle, cancellationToken));
@@ -181,6 +254,7 @@ namespace Mahjong.Unity.AiPreflight
 
                 try
                 {
+                    long fwdStart = Stopwatch.GetTimestamp();
                     _boardFeaturesTensor.Upload(buffers.BoardFeatures);
                     _legalActionFeaturesTensor.Upload(buffers.LegalActionFeatures);
                     _legalActionMaskTensor.Upload(buffers.LegalActionMask);
@@ -202,6 +276,11 @@ namespace Mahjong.Unity.AiPreflight
                     CopyOutput(_worker.PeekOutput("ordinary_logits") as Tensor<float>, buffers.OrdinaryLogits, ExpectedOrdOutShape, "ordinary_logits");
                     CopyOutput(_worker.PeekOutput("cheat_logits") as Tensor<float>, buffers.CheatLogits, ExpectedCheatOutShape, "cheat_logits");
                     CopyOutput(_worker.PeekOutput("value") as Tensor<float>, buffers.Value, ExpectedValOutShape, "value");
+                    double execMs = (Stopwatch.GetTimestamp() - fwdStart) * 1000.0 / Stopwatch.Frequency;
+                    lock (_timingGate)
+                    {
+                        _lastExecuteWithUploadReadbackMs = execMs;
+                    }
 
                     if ((cancelHandle != null && cancelHandle.IsTerminationRequested) || cancellationToken.IsCancellationRequested)
                     {
@@ -294,21 +373,176 @@ namespace Mahjong.Unity.AiPreflight
             }
         }
 
+        private sealed class Sha256WriteStream : Stream
+        {
+            private readonly IncrementalHash _hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() { }
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                if (count > 0)
+                {
+                    _hasher.AppendData(buffer, offset, count);
+                }
+            }
+
+            public string FinishHex()
+            {
+                byte[] hash = _hasher.GetHashAndReset();
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                return sb.ToString();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    _hasher.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        public static string ComputeModelFingerprint(ModelAsset modelAsset)
+        {
+            if (modelAsset == null) throw new ArgumentNullException(nameof(modelAsset));
+
+            using var hashStream = new Sha256WriteStream();
+            ModelWriter.Save(hashStream, modelAsset);
+            return hashStream.FinishHex();
+        }
+
+        public static string ComputeModelFingerprint(Model model)
+        {
+            if (model == null) throw new ArgumentNullException(nameof(model));
+
+            using var hashStream = new Sha256WriteStream();
+            ModelWriter.Save(hashStream, model);
+            return hashStream.FinishHex();
+        }
+
+        public static void CompareDenseFusedActivationFingerprintsForTest(
+            out string layerToStringNone,
+            out string layerToStringRelu,
+            out string fingerprintNone,
+            out string fingerprintRelu)
+        {
+            float[] weights = { 0.5f, -0.25f, 1.0f, 0.125f, -0.75f, 0.25f };
+            float[] bias = { 0.1f, -0.2f };
+
+            Model CompileDenseVariant(bool withRelu)
+            {
+                var graph = new FunctionalGraph();
+                FunctionalTensor x = graph.AddInput<float>(new TensorShape(1, 3), "x");
+                FunctionalTensor w = Functional.Constant(new TensorShape(3, 2), weights);
+                FunctionalTensor b = Functional.Constant(new TensorShape(2), bias);
+                FunctionalTensor dense = Functional.AddBMM(x, w, b);
+                FunctionalTensor y = withRelu ? Functional.Relu(dense) : dense;
+                return graph.Compile(y);
+            }
+
+            Model modelNone = CompileDenseVariant(withRelu: false);
+            Model modelRelu = CompileDenseVariant(withRelu: true);
+            if (modelNone.layers.Count != 1 || modelRelu.layers.Count != 1)
+                throw new InvalidOperationException("Expected single fused Dense layer.");
+
+            layerToStringNone = modelNone.layers[0].ToString();
+            layerToStringRelu = modelRelu.layers[0].ToString();
+            fingerprintNone = ComputeModelFingerprint(modelNone);
+            fingerprintRelu = ComputeModelFingerprint(modelRelu);
+        }
+
+        public static bool TryInspectMultiOutputAndModelAssetFingerprintForTest(
+            string resourcePath,
+            out string singleOutFp,
+            out string multiOutFp,
+            out string writerSavedAssetSha,
+            out string computedAssetFp)
+        {
+            var graph = new FunctionalGraph();
+            FunctionalTensor x = graph.AddInput<float>(new TensorShape(1, 2), "x");
+            FunctionalTensor w = Functional.Constant(new TensorShape(2, 2), new[] { 1f, 0f, 0f, 1f });
+            FunctionalTensor b = Functional.Constant(new TensorShape(2), new[] { 0.5f, -0.5f });
+            FunctionalTensor y = Functional.AddBMM(x, w, b);
+            Model singleOut = graph.Compile(y);
+
+            singleOutFp = ComputeModelFingerprint(singleOut);
+            singleOut.AddOutput("extra_out", singleOut.layers[0].outputs[0]);
+            multiOutFp = ComputeModelFingerprint(singleOut);
+
+            ModelAsset? asset = UnityEngine.Resources.Load<ModelAsset>(resourcePath);
+            if (asset == null)
+            {
+                writerSavedAssetSha = string.Empty;
+                computedAssetFp = string.Empty;
+                return false;
+            }
+
+            using var ms = new MemoryStream();
+            ModelWriter.Save(ms, asset);
+            byte[] saved = ms.ToArray();
+            using var sha = SHA256.Create();
+            byte[] hash = sha.ComputeHash(saved);
+            var sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            writerSavedAssetSha = sb.ToString();
+            computedAssetFp = ComputeModelFingerprint(asset);
+            return true;
+        }
+
         public void Dispose()
         {
+            bool runInline;
             lock (_gate)
             {
                 if (_disposed) return;
                 _disposed = true;
-                _boardFeaturesTensor?.Dispose();
-                _legalActionFeaturesTensor?.Dispose();
-                _legalActionMaskTensor?.Dispose();
-                _cheatContextTensor?.Dispose();
-                _characterStyleTensor?.Dispose();
-                _cheatOptionFeaturesTensor?.Dispose();
-                _cheatOptionMaskTensor?.Dispose();
-                _worker?.Dispose();
+                runInline = Thread.CurrentThread.ManagedThreadId == _ownerThreadId || _ownerSyncContext == null;
+                if (runInline)
+                {
+                    DisposeNativeLocked();
+                }
             }
+
+            if (!runInline && _ownerSyncContext != null)
+            {
+                _ownerSyncContext.Post(_ =>
+                {
+                    lock (_gate)
+                    {
+                        DisposeNativeLocked();
+                    }
+                }, null);
+            }
+        }
+
+        private void DisposeNativeLocked()
+        {
+            if (_nativeDisposed) return;
+            _nativeDisposed = true;
+            _boardFeaturesTensor?.Dispose();
+            _legalActionFeaturesTensor?.Dispose();
+            _legalActionMaskTensor?.Dispose();
+            _cheatContextTensor?.Dispose();
+            _characterStyleTensor?.Dispose();
+            _cheatOptionFeaturesTensor?.Dispose();
+            _cheatOptionMaskTensor?.Dispose();
+            _worker?.Dispose();
         }
     }
 }
