@@ -72,6 +72,9 @@ namespace Mahjong.LocalHost
         /// <summary>Optional sanitized decision sink (validation/evidence only).</summary>
         public ILocalAiDecisionObserver? AiDecisionObserver { get; set; }
 
+        /// <summary>Optional sanitized per-window latency sink (validation/evidence only).</summary>
+        public ILocalAiTimingObserver? AiTimingObserver { get; set; }
+
         /// <summary>
         /// Optional opt-in sink receiving authorized per-window frozen tensor snapshots
         /// and authoritative receipt outcomes for offline dataset export (M2-04).
@@ -312,6 +315,61 @@ namespace Mahjong.LocalHost
         public Func<string>? NewId { get; set; }
 
         public static LocalHostEnvironment System { get; } = new LocalHostEnvironment();
+
+        /// <summary>
+        /// Creates a deterministic, thread-safe environment seeded via SplitMix64 for
+        /// reproducible validation runs. Never used by default launches.
+        /// </summary>
+        public static LocalHostEnvironment CreateSeeded(ulong seed) =>
+            CreateSeeded(seed, null);
+
+        /// <summary>
+        /// Deterministic seeded environment with custom monotonic clock for tests.
+        /// Validation seeds control shuffle/RNG inputs only; opaque identities remain
+        /// independent via <see cref="ResolveId"/>.
+        /// </summary>
+        public static LocalHostEnvironment CreateSeeded(ulong seed, ITableClock? clock)
+        {
+            var gate = new object();
+            ulong state = seed == 0UL ? 0x9E3779B97F4A7C15UL : seed;
+
+            ulong NextUInt64()
+            {
+                lock (gate)
+                {
+                    state += 0x9E3779B97F4A7C15UL;
+                    ulong z = state;
+                    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
+                    z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
+                    return z ^ (z >> 31);
+                }
+            }
+
+            return new LocalHostEnvironment
+            {
+                Clock = clock,
+                NextInt = bound =>
+                {
+                    if (bound <= 0)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(bound));
+                    }
+
+                    ulong range = (ulong)bound;
+                    ulong limit = ulong.MaxValue - (ulong.MaxValue % range);
+                    ulong value;
+                    do
+                    {
+                        value = NextUInt64();
+                    }
+                    while (value >= limit);
+
+                    return (int)(value % range);
+                },
+                NextDouble = () => (NextUInt64() >> 11) * (1.0 / (1UL << 53)),
+                NewId = null
+            };
+        }
 
         internal ITableClock ResolveClock() => Clock ?? SystemTableClock.Instance;
 

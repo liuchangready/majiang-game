@@ -52,7 +52,8 @@
         "Mahjong.Unity.UI",
         "Mahjong.Unity.Table",
         "Mahjong.Unity.Spectator",
-        "Mahjong.Unity.Platform"
+        "Mahjong.Unity.Platform",
+        "Mahjong.Unity.AiPreflight"
       ],
       "precompiledReferences": [
         "Mahjong.Client.dll",
