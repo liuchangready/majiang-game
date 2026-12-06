@@ -284,7 +284,10 @@ namespace Mahjong.LocalHost
             int? selectedSlot = null,
             float? behaviorLogProb = null,
             float? valueEstimate = null,
-            AiEncodedInputsSnapshot? capturedInputs = null)
+            AiEncodedInputsSnapshot? capturedInputs = null,
+            double encodeMs = 0.0,
+            double inferenceRunMs = 0.0,
+            double decodeAndResolveMs = 0.0)
         {
             Kind = kind;
             Option = option;
@@ -295,6 +298,9 @@ namespace Mahjong.LocalHost
             BehaviorLogProb = behaviorLogProb;
             ValueEstimate = valueEstimate;
             CapturedInputs = capturedInputs;
+            EncodeMs = encodeMs;
+            InferenceRunMs = inferenceRunMs;
+            DecodeAndResolveMs = decodeAndResolveMs;
         }
 
         public AiScheduledDecisionKind Kind { get; }
@@ -313,7 +319,28 @@ namespace Mahjong.LocalHost
 
         public float? ValueEstimate { get; }
 
+        public double EncodeMs { get; }
+
+        public double InferenceRunMs { get; }
+
+        public double DecodeAndResolveMs { get; }
+
         internal AiEncodedInputsSnapshot? CapturedInputs { get; }
+
+        internal AiScheduledOrdinaryOutcome WithTimings(double encodeMs, double inferenceRunMs, double decodeAndResolveMs) =>
+            new AiScheduledOrdinaryOutcome(
+                Kind,
+                Option,
+                ReasonCode,
+                Detail,
+                IsFallback,
+                SelectedSlot,
+                BehaviorLogProb,
+                ValueEstimate,
+                CapturedInputs,
+                encodeMs,
+                inferenceRunMs,
+                decodeAndResolveMs);
 
         public static AiScheduledOrdinaryOutcome ModelSelected(
             LegalActionOption option,
@@ -1150,7 +1177,7 @@ namespace Mahjong.LocalHost
                     return AiScheduledOrdinaryOutcome.Fallback(
                         fb,
                         encodeResult.ReasonCode,
-                        "Encoder requested staged ordinary fallback: " + encodeResult.ReasonCode);
+                        "Encoder requested staged ordinary fallback: " + encodeResult.ReasonCode).WithTimings(encodeMs, 0.0, 0.0);
                 }
 
                 AiEncodedInputsSnapshot? capturedInputs = captureEncodedInputs
@@ -1158,6 +1185,7 @@ namespace Mahjong.LocalHost
                     : null;
 
                 // Run bounded inference outside actor.
+                long infCallStart = Stopwatch.GetTimestamp();
                 InferenceRunResult run = await ExecuteBoundedInferenceAsync(
                     slot,
                     leaseId,
@@ -1165,6 +1193,7 @@ namespace Mahjong.LocalHost
                     postSlot.SoftDeadlineMillis,
                     postSlot.HasDeadline,
                     inFlight).ConfigureAwait(false);
+                double inferenceRunMs = ElapsedMillis(infCallStart);
 
                 // Note: If run.SlotOwnershipTransferredToLateExit == true, slot is now CancelledPendingExit
                 // and MUST NOT be released or cleared here!
@@ -1175,7 +1204,8 @@ namespace Mahjong.LocalHost
 
                 if (run.Status == RunOutcomeStatus.Invalidated)
                 {
-                    return AiScheduledOrdinaryOutcome.Invalidated(run.ReasonCode, run.Detail, capturedInputs);
+                    return AiScheduledOrdinaryOutcome.Invalidated(run.ReasonCode, run.Detail, capturedInputs)
+                        .WithTimings(encodeMs, inferenceRunMs, 0.0);
                 }
 
                 if (run.Status == RunOutcomeStatus.AuthoritativeDeadline)
@@ -1187,7 +1217,8 @@ namespace Mahjong.LocalHost
                     }
 
                     ResetSoftTimeoutStreak(binding.Seat, binding.RoundId);
-                    return AiScheduledOrdinaryOutcome.DeadlineReached(run.Detail, capturedInputs);
+                    return AiScheduledOrdinaryOutcome.DeadlineReached(run.Detail, capturedInputs)
+                        .WithTimings(encodeMs, inferenceRunMs, 0.0);
                 }
 
                 if (run.Status == RunOutcomeStatus.SoftTimeout)
@@ -1206,11 +1237,13 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached at soft timeout.", capturedInputs);
+                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached at soft timeout.", capturedInputs)
+                            .WithTimings(encodeMs, inferenceRunMs, 0.0);
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
-                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", run.Detail, capturedInputs);
+                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", run.Detail, capturedInputs)
+                        .WithTimings(encodeMs, inferenceRunMs, 0.0);
                 }
 
                 if (run.Status == RunOutcomeStatus.Error || run.Status == RunOutcomeStatus.Cancelled)
@@ -1225,14 +1258,17 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached after backend failure.", capturedInputs);
+                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached after backend failure.", capturedInputs)
+                            .WithTimings(encodeMs, inferenceRunMs, 0.0);
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
-                    return AiScheduledOrdinaryOutcome.Fallback(fb, run.ReasonCode, run.Detail, capturedInputs);
+                    return AiScheduledOrdinaryOutcome.Fallback(fb, run.ReasonCode, run.Detail, capturedInputs)
+                        .WithTimings(encodeMs, inferenceRunMs, 0.0);
                 }
 
                 // Decode logits BEFORE releasing slot!
+                long decodeStart = Stopwatch.GetTimestamp();
                 bool decoded = AiLogitDecoder.TrySelectOrdinaryIndex(
                     slot!.Buffers.OrdinaryLogits,
                     slot.Buffers.LegalActionMask,
@@ -1264,6 +1300,7 @@ namespace Mahjong.LocalHost
                     decoded = false;
                     decodeError = ppoError;
                 }
+                double decodeMs = ElapsedMillis(decodeStart);
 
                 ReleaseSlotImmediate(slot, leaseId);
                 slot = null;
@@ -1285,7 +1322,8 @@ namespace Mahjong.LocalHost
                             _authoritativeDeadlineReachedCount++;
                         }
 
-                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached on invalid model output.", capturedInputs);
+                        return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached on invalid model output.", capturedInputs)
+                            .WithTimings(encodeMs, inferenceRunMs, decodeMs);
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
@@ -1293,7 +1331,7 @@ namespace Mahjong.LocalHost
                         fb,
                         decodeError,
                         "Model ordinary output failed contract validation: " + decodeError,
-                        capturedInputs);
+                        capturedInputs).WithTimings(encodeMs, inferenceRunMs, decodeMs);
                 }
 
                 if (IsPastAuthoritativeDeadline(binding))
@@ -1304,7 +1342,8 @@ namespace Mahjong.LocalHost
                         _lateResultDiscardedCount++;
                     }
 
-                    return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached before model submission.", capturedInputs);
+                    return AiScheduledOrdinaryOutcome.DeadlineReached("Authoritative deadline reached before model submission.", capturedInputs)
+                        .WithTimings(encodeMs, inferenceRunMs, decodeMs);
                 }
 
                 if (_clock.MonotonicMillis >= postSlot.SoftDeadlineMillis)
@@ -1317,7 +1356,8 @@ namespace Mahjong.LocalHost
                     }
 
                     LegalActionOption fb = fallbackSelector(observation);
-                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", "Soft budget elapsed before model result could be delivered.", capturedInputs);
+                    return AiScheduledOrdinaryOutcome.Fallback(fb, "SOFT_TIMEOUT", "Soft budget elapsed before model result could be delivered.", capturedInputs)
+                        .WithTimings(encodeMs, inferenceRunMs, decodeMs);
                 }
 
                 lock (_gate)
@@ -1330,7 +1370,7 @@ namespace Mahjong.LocalHost
                     selectedIndex,
                     behaviorLogProb,
                     valueEstimate,
-                    capturedInputs);
+                    capturedInputs).WithTimings(encodeMs, inferenceRunMs, decodeMs);
             }
             finally
             {
