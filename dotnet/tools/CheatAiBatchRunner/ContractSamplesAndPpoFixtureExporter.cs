@@ -164,7 +164,135 @@ internal static class ContractSamplesAndPpoFixtureExporter
                 return 1;
             }
 
-            Console.WriteLine("PASS dataset self-test: samples=8 bcEligible=1 ppoValid=0 replayedDedup=3 rejected=3 softTimeout=2 authTimeout=1 atomicSidecarCommit=pass");
+            // 7. Hard --shard-max-samples boundary: flush prior shard BEFORE adding an episode that would exceed the cap,
+            //    keeping single episodes intact, preserving exact boundary (3 + 2 == 5), and preserving PPO indices.
+            string hardCapDir = Path.Combine(tempDir, "hard-cap-pos");
+            using (var capExporter = DatasetExporter.CreateExclusive(new DatasetExportOptions
+            {
+                OutputDirectory = hardCapDir,
+                RulesetVersion = "v5-riichi-standard-1",
+                RulesetVersionNumber = 1,
+                ShardMaxSamples = 5,
+                TrainRatio = 1.0,
+                ValRatio = 0.0,
+                TestRatio = 0.0,
+                AiCheatsEnabled = false,
+                ExportMode = "self-test-hard-cap",
+                SeatMetadata = seatMeta,
+                OverrideSplit = "train",
+            }))
+            {
+                static DatasetEpisodeCollector MakeTeacherEpisode(string roundId, int count)
+                {
+                    var z = new AiEncodedInputsSnapshot(
+                        new float[AiFeatureEncoder.BoardLength],
+                        new float[AiFeatureEncoder.LegalActionFeaturesLength],
+                        new float[AiFeatureEncoder.LegalActionMaskLength],
+                        new float[AiFeatureEncoder.CheatContextDim],
+                        new float[AiFeatureEncoder.StyleDim],
+                        new float[AiFeatureEncoder.CheatOptionFeaturesLength],
+                        new float[AiFeatureEncoder.CheatOptionMaskLength]);
+                    z.LegalActionMask[0] = 1.0f;
+                    var c = new DatasetEpisodeCollector();
+                    for (int k = 0; k < count; k++)
+                    {
+                        c.OnWindowEvaluated(new LocalAiDatasetWindowTrace(
+                            "room-cap", roundId, k % 4, "Discard", AiEncodingWindowKind.Ordinary, "ordinary",
+                            10L + k, 11L + k, 1L + k, 1L, 0L, $"dec-{roundId}-{k}", "", "", $"req-{roundId}-{k}",
+                            $"ORD|room-cap|{roundId}|{k % 4}|{10L + k}",
+                            LocalAiProfiles.Basic, LocalAiProfiles.Basic, "teacher", "baseline-basic@heuristic-v1",
+                            1, 0, "discard-0", "mahjong", 0,
+                            "accepted", true, "Accepted", false, "", "", false, false, false, false, false,
+                            false, 0.0f, false, 0.0f, true, z));
+                    }
+                    return c;
+                }
+
+                // Ep1: 3 rows; Ep2: 2 rows -> 3+2=5 (exact boundary, fits in shard 0 and flushes)
+                capExporter.AddEpisode("ep-1", "base-0x0000000000000011", "self-test", "", 0, "self-test", "0x0000000000000011",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-1", 3));
+                capExporter.AddEpisode("ep-2", "base-0x0000000000000012", "self-test", "", 0, "self-test", "0x0000000000000012",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-2", 2));
+                // Ep3: 3 rows -> shard 1 has 3; Ep4: 3 rows -> 3+3=6 > 5 -> must flush shard 1 first, Ep4 goes to shard 2!
+                capExporter.AddEpisode("ep-3", "base-0x0000000000000013", "self-test", "", 0, "self-test", "0x0000000000000013",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-3", 3));
+                capExporter.AddEpisode("ep-4", "base-0x0000000000000014", "self-test", "", 0, "self-test", "0x0000000000000014",
+                    new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, MakeTeacherEpisode("ep-4", 3));
+
+                DatasetPublishResult capPub = capExporter.CommitAndPublish();
+                if (capPub.TotalEpisodes != 4 || capPub.TotalSamples != 11 || capPub.BcEligibleSamples != 11 || capPub.ShardCount != 3)
+                {
+                    Console.Error.WriteLine($"FAIL hard-cap positive counts: episodes={capPub.TotalEpisodes} samples={capPub.TotalSamples} shards={capPub.ShardCount}");
+                    return 1;
+                }
+
+                using JsonDocument capManifest = JsonDocument.Parse(File.ReadAllBytes(capPub.ManifestPath));
+                int[] counts = capManifest.RootElement.GetProperty("shards").EnumerateArray()
+                    .Select(s => s.GetProperty("sample_count").GetInt32()).ToArray();
+                if (!counts.SequenceEqual(new[] { 5, 3, 3 }) || counts.Any(c => c > 5))
+                {
+                    Console.Error.WriteLine("FAIL hard-cap shard counts mismatch: " + string.Join(",", counts));
+                    return 1;
+                }
+            }
+
+            // 8. Negative hard-cap: single episode exceeding ShardMaxSamples must fail-closed without publishing output.
+            string negCapDir = Path.Combine(tempDir, "hard-cap-neg");
+            bool threwHardCap = false;
+            using (var negExporter = DatasetExporter.CreateExclusive(new DatasetExportOptions
+            {
+                OutputDirectory = negCapDir,
+                RulesetVersion = "v5-riichi-standard-1",
+                RulesetVersionNumber = 1,
+                ShardMaxSamples = 2,
+                TrainRatio = 1.0,
+                ValRatio = 0.0,
+                TestRatio = 0.0,
+                AiCheatsEnabled = false,
+                ExportMode = "self-test-hard-cap-neg",
+                SeatMetadata = seatMeta,
+                OverrideSplit = "train",
+            }))
+            {
+                var zNeg = new AiEncodedInputsSnapshot(
+                    new float[AiFeatureEncoder.BoardLength],
+                    new float[AiFeatureEncoder.LegalActionFeaturesLength],
+                    new float[AiFeatureEncoder.LegalActionMaskLength],
+                    new float[AiFeatureEncoder.CheatContextDim],
+                    new float[AiFeatureEncoder.StyleDim],
+                    new float[AiFeatureEncoder.CheatOptionFeaturesLength],
+                    new float[AiFeatureEncoder.CheatOptionMaskLength]);
+                zNeg.LegalActionMask[0] = 1.0f;
+                var negCol = new DatasetEpisodeCollector();
+                for (int k = 0; k < 3; k++)
+                {
+                    negCol.OnWindowEvaluated(new LocalAiDatasetWindowTrace(
+                        "room-neg", "ep-neg", k, "Discard", AiEncodingWindowKind.Ordinary, "ordinary",
+                        10L + k, 11L + k, 1L + k, 1L, 0L, $"dec-neg-{k}", "", "", $"req-neg-{k}",
+                        $"ORD|room-neg|ep-neg|{k}|{10L + k}",
+                        LocalAiProfiles.Basic, LocalAiProfiles.Basic, "teacher", "baseline-basic@heuristic-v1",
+                        1, 0, "discard-0", "mahjong", 0,
+                        "accepted", true, "Accepted", false, "", "", false, false, false, false, false,
+                        false, 0.0f, false, 0.0f, true, zNeg));
+                }
+
+                try
+                {
+                    negExporter.AddEpisode("ep-neg", "base-0x0000000000000021", "self-test", "", 0, "self-test", "0x0000000000000021",
+                        new[] { "0x01", "0x02", "0x03", "0x04" }, null, true, negCol);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("exceeding hard shard cap", StringComparison.Ordinal))
+                {
+                    threwHardCap = true;
+                }
+            }
+            if (!threwHardCap || Directory.Exists(negCapDir))
+            {
+                Console.Error.WriteLine($"FAIL hard-cap negative: threw={threwHardCap}, dirExists={Directory.Exists(negCapDir)}");
+                return 1;
+            }
+
+            Console.WriteLine("PASS dataset self-test: samples=8 bcEligible=1 ppoValid=0 replayedDedup=3 rejected=3 softTimeout=2 authTimeout=1 atomicSidecarCommit=pass hardCapPos=[5,3,3] hardCapNeg=rejected");
             return 0;
         }
         finally

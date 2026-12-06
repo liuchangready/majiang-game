@@ -127,6 +127,112 @@ def _validate_checkpoint_for_export(
         )
 
 
+DEFAULT_EXPORT_PURPOSE = "l1_no_cheat_bc_short_train_cpu"
+FORMAL_EXPORT_PURPOSE = "l1_no_cheat_bc_formal_cpu"
+ALLOWED_EXPORT_PURPOSES = frozenset({DEFAULT_EXPORT_PURPOSE, FORMAL_EXPORT_PURPOSE})
+FORMAL_MIN_BC_SAMPLES = 1_000_000
+DEFAULT_SHORT_DISCLAIMER = (
+    "Short CPU L1 no-cheat BC trained checkpoint export for pipeline/parity verification; "
+    "not formal full-scale training or playing-strength/G2 acceptance."
+)
+DEFAULT_FORMAL_DISCLAIMER = (
+    "Formal CPU L1 no-cheat BC trained checkpoint export (>=1M Basic teacher samples; "
+    "held-out evaluation and .NET ORT alignment only; PPO, 1000-round playing strength, "
+    "Unity Player, Android, and G2 acceptance are separate and NOT_RUN)."
+)
+
+
+def _is_non_neg_int(val: Any) -> bool:
+    return type(val) is int and val >= 0
+
+
+def _validate_formal_export_eligibility(ckpt: Dict[str, Any]) -> int:
+    ds_id = ckpt.get("dataset_identity")
+    if not isinstance(ds_id, dict):
+        raise L1BcValidationError("FORMAL_EXPORT_DATASET_INELIGIBLE", "Checkpoint dataset_identity must be a dict.")
+
+    ds_manifest_sha = ds_id.get("dataset_manifest_sha256")
+    if not isinstance(ds_manifest_sha, str) or len(ds_manifest_sha) != 64:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            "Checkpoint dataset_identity.dataset_manifest_sha256 must be a 64-char hex string.",
+        )
+    try:
+        int(ds_manifest_sha, 16)
+    except ValueError as exc:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            f"Invalid dataset_manifest_sha256 hex: {ds_manifest_sha!r}",
+        ) from exc
+
+    shard_shas = ds_id.get("shard_sha256s")
+    if not isinstance(shard_shas, dict) or len(shard_shas) < 1:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            "Checkpoint dataset_identity.shard_sha256s must be a non-empty dict.",
+        )
+
+    split_acc = ds_id.get("split_accounting")
+    if not isinstance(split_acc, dict) or set(split_acc.keys()) != {"train", "val", "test"}:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            f"Checkpoint dataset_identity.split_accounting must have exact splits {{'train','val','test'}}, got {sorted(split_acc.keys()) if isinstance(split_acc, dict) else type(split_acc).__name__}.",
+        )
+
+    total_bc_eligible = 0
+    for split_name in ("train", "val", "test"):
+        entry = split_acc[split_name]
+        if not isinstance(entry, dict):
+            raise L1BcValidationError(
+                "FORMAL_EXPORT_DATASET_INELIGIBLE",
+                f"split_accounting[{split_name!r}] must be a dict.",
+            )
+        for field in ("groups", "episodes", "total_samples", "bc_eligible_ordinary_samples", "excluded_total"):
+            if not _is_non_neg_int(entry.get(field)):
+                raise L1BcValidationError(
+                    "FORMAL_EXPORT_DATASET_INELIGIBLE",
+                    f"split_accounting[{split_name!r}].{field} must be a non-negative int, got {entry.get(field)!r}.",
+                )
+        s_total = entry["total_samples"]
+        s_bc = entry["bc_eligible_ordinary_samples"]
+        s_excl = entry["excluded_total"]
+        if s_bc > s_total or (s_total - s_bc) != s_excl:
+            raise L1BcValidationError(
+                "FORMAL_EXPORT_DATASET_INELIGIBLE",
+                f"split_accounting[{split_name!r}] inconsistent counts: total={s_total}, bc_eligible={s_bc}, excluded={s_excl}.",
+            )
+        if s_bc <= 0 or entry["episodes"] <= 0 or entry["groups"] <= 0:
+            raise L1BcValidationError(
+                "FORMAL_EXPORT_DATASET_INELIGIBLE",
+                f"split_accounting[{split_name!r}] must be non-empty for formal export (groups={entry['groups']}, episodes={entry['episodes']}, bc_eligible={s_bc}).",
+            )
+        total_bc_eligible += s_bc
+
+    if total_bc_eligible < FORMAL_MIN_BC_SAMPLES:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            f"Formal export requires at least {FORMAL_MIN_BC_SAMPLES} verified bc_eligible_ordinary_samples "
+            f"across train/val/test, but checkpoint dataset_identity records only {total_bc_eligible} "
+            f"(train={split_acc['train']['bc_eligible_ordinary_samples']}, "
+            f"val={split_acc['val']['bc_eligible_ordinary_samples']}, "
+            f"test={split_acc['test']['bc_eligible_ordinary_samples']}).",
+        )
+
+    prog = ckpt.get("progress")
+    if not isinstance(prog, dict) or not _is_non_neg_int(prog.get("global_step")) or prog["global_step"] < 1:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            f"Checkpoint progress.global_step must be >= 1 for formal export, got {prog.get('global_step') if isinstance(prog, dict) else None!r}.",
+        )
+    if not _is_non_neg_int(prog.get("samples_seen")) or prog["samples_seen"] < 1:
+        raise L1BcValidationError(
+            "FORMAL_EXPORT_DATASET_INELIGIBLE",
+            f"Checkpoint progress.samples_seen must be >= 1 for formal export, got {prog.get('samples_seen')!r}.",
+        )
+
+    return total_bc_eligible
+
+
 def export_checkpoint_to_onnx(
     *,
     checkpoint_path: Path,
@@ -137,6 +243,8 @@ def export_checkpoint_to_onnx(
     expected_model_id: str | None = None,
     expected_checkpoint_sha256: str | None = None,
     opset: int = DEFAULT_OPSET,
+    purpose: str = DEFAULT_EXPORT_PURPOSE,
+    disclaimer: str | None = None,
 ) -> Dict[str, Any]:
     ckpt_path = checkpoint_path.resolve()
     if not ckpt_path.is_file():
@@ -153,6 +261,22 @@ def export_checkpoint_to_onnx(
 
     if Path(onnx_filename).name != onnx_filename or not onnx_filename.endswith(".onnx"):
         raise L1BcValidationError("INVALID_ONNX_FILENAME", f"Unsafe or invalid onnx filename: {onnx_filename!r}")
+    resolved_purpose = purpose.strip()
+    if resolved_purpose not in ALLOWED_EXPORT_PURPOSES:
+        raise L1BcValidationError(
+            "INVALID_EXPORT_PURPOSE",
+            f"Unsupported export purpose {resolved_purpose!r}; allowed={sorted(ALLOWED_EXPORT_PURPOSES)}.",
+        )
+    if resolved_purpose == FORMAL_EXPORT_PURPOSE:
+        _validate_formal_export_eligibility(ckpt)
+    if disclaimer is not None:
+        resolved_disclaimer = disclaimer.strip()
+        if not resolved_disclaimer:
+            raise L1BcValidationError("INVALID_EXPORT_DISCLAIMER", "Export manifest disclaimer must be non-empty when specified.")
+    elif resolved_purpose == DEFAULT_EXPORT_PURPOSE:
+        resolved_disclaimer = DEFAULT_SHORT_DISCLAIMER
+    else:
+        resolved_disclaimer = DEFAULT_FORMAL_DISCLAIMER
 
     _check_exclusive_empty_dir(output_dir)
 
@@ -390,8 +514,8 @@ def export_checkpoint_to_onnx(
     manifest_doc = {
         "schema_version": "ai-model-manifest-v1",
         "model_id": model_id,
-        "purpose": "l1_no_cheat_bc_short_train_cpu",
-        "disclaimer": "Short CPU L1 no-cheat BC trained checkpoint export for pipeline/parity verification; not formal full-scale training or playing-strength/G2 acceptance.",
+        "purpose": resolved_purpose,
+        "disclaimer": resolved_disclaimer,
         "contract": {
             "schema_version": contract_manifest["schema_version"],
             "layout_version": contract_manifest["layout_version"],
@@ -515,6 +639,8 @@ def main() -> int:
     parser.add_argument("--expected-model-id", type=str, default=None)
     parser.add_argument("--expected-checkpoint-sha256", type=str, default=None)
     parser.add_argument("--opset", type=int, default=DEFAULT_OPSET)
+    parser.add_argument("--purpose", type=str, default=DEFAULT_EXPORT_PURPOSE)
+    parser.add_argument("--disclaimer", type=str, default=None)
     args = parser.parse_args()
 
     try:
@@ -527,6 +653,8 @@ def main() -> int:
             expected_model_id=args.expected_model_id,
             expected_checkpoint_sha256=args.expected_checkpoint_sha256,
             opset=args.opset,
+            purpose=args.purpose,
+            disclaimer=args.disclaimer,
         )
         return 0
     except L1BcValidationError as exc:
