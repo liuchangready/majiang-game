@@ -477,6 +477,28 @@ internal sealed class DatasetExporter : IDisposable
             return;
         }
 
+        int episodeAuthorizedRows = 0;
+        for (int i = 0; i < traces.Count; i++)
+        {
+            int seat = traces[i].Trace.Seat;
+            if (seat < 0 || seat > 3) continue;
+            if (authorizedSeats != null && !authorizedSeats[seat]) continue;
+            episodeAuthorizedRows++;
+        }
+
+        if (episodeAuthorizedRows > _options.ShardMaxSamples)
+        {
+            throw new InvalidOperationException(
+                $"Episode '{episodeId}' produced {episodeAuthorizedRows} authorized sample rows, " +
+                $"exceeding hard shard cap --shard-max-samples={_options.ShardMaxSamples}; " +
+                "cannot keep single episode intact within shard cap.");
+        }
+
+        if (splitBuf.Rows.Count > 0 && splitBuf.Rows.Count + episodeAuthorizedRows > _options.ShardMaxSamples)
+        {
+            FlushSplitShard(splitBuf);
+        }
+
         bool hasTerminalSettlement = summary != null &&
                                      summary.Finished &&
                                      conserved &&
@@ -919,6 +941,11 @@ internal sealed class DatasetExporter : IDisposable
     private void FlushSplitShard(SplitBuffer buf)
     {
         if (buf.Rows.Count == 0) return;
+        if (buf.Rows.Count > _options.ShardMaxSamples)
+        {
+            throw new InvalidOperationException(
+                $"Split '{buf.SplitName}' buffer holds {buf.Rows.Count} rows, exceeding hard shard cap {_options.ShardMaxSamples}.");
+        }
 
         int shardIdx = buf.NextShardIndex++;
         string shardId = buf.SplitName + "-" + shardIdx.ToString("D5", CultureInfo.InvariantCulture);
