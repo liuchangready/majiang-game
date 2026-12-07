@@ -975,6 +975,10 @@ namespace Mahjong.Unity.App
             {
                 config.localLiteL1ExpectedModelVersion = l1Version;
             }
+            if (TryGetArg(args, "-local-lite-l1-backend", out string? l1Backend) && !string.IsNullOrWhiteSpace(l1Backend))
+            {
+                config.localLiteL1Backend = l1Backend;
+            }
             if (TryGetArg(args, "-local-lite-l1-soft-budget-ms", out string? budgetStr) &&
                 double.TryParse(budgetStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double budget) &&
                 budget > 0.0)
@@ -1056,7 +1060,7 @@ namespace Mahjong.Unity.App
             return defaultValue;
         }
 
-        private sealed class L1VerifyRoundRecord
+        public sealed class L1VerifyRoundRecord
         {
             public int RoundIndex;
             public string RoomId = string.Empty;
@@ -1369,7 +1373,7 @@ namespace Mahjong.Unity.App
             return candidates[0];
         }
 
-        private static string BuildLocalLiteL1VerifyJson(
+        public static string BuildLocalLiteL1VerifyJson(
             string failure,
             int requestedRounds,
             AppConfig config,
@@ -1383,6 +1387,9 @@ namespace Mahjong.Unity.App
         {
             var frozenModelAll = new List<double>();
             var frozenModelSteadyPostFirst = new List<double>();
+            var frozenFallbackAll = new List<double>();
+            var frozenCombinedAll = new List<double>();
+            var frozenCombinedPostFirst = new List<double>();
             var sentisFwdAll = new List<double>();
             var dispatchWaitAll = new List<double>();
             var encodeAll = new List<double>();
@@ -1393,6 +1400,17 @@ namespace Mahjong.Unity.App
             var authSubmitAll = new List<double>();
             var postPersistAll = new List<double>();
             var totalWallAll = new List<double>();
+            var commitMarginAll = new List<double>();
+            var acceptMarginAllAccepted = new List<double>();
+            var commitMarginModelAccepted = new List<double>();
+            var acceptMarginModelAccepted = new List<double>();
+            var attemptMarginRejected = new List<double>();
+            var roomOpenToReadyAll = new List<double>();
+            var coldTotalAll = new List<double>();
+            var warmup5All = new List<double>();
+            LocalLiteL1TimingSample? firstWindowSample = allSamples.Count > 0 ? allSamples[0] : null;
+            double? req1FrozenToCandidateMs = firstWindowSample?.FrozenToSelectedCandidateMs;
+            double? req1TotalWindowWallMs = firstWindowSample?.TotalWindowWallMs;
 
             long totalModelSelected = 0;
             long totalModelAccepted = 0;
@@ -1400,7 +1418,17 @@ namespace Mahjong.Unity.App
             long totalFallbackAccepted = 0;
             long totalBasic = 0;
             long totalBasicAccepted = 0;
-            long totalRejected = 0;
+            long totalOtherPolicy = 0;
+            long totalPreSubmitInvalidated = 0;
+            long totalSubmittedRejected = 0;
+            long deadlineApplicableCount = 0;
+            long noDeadlineCount = 0;
+            long deadlineInvalidatedCount = 0;
+            long deadlineFallbackCount = 0;
+            long deadlineModelAcceptedCount = 0;
+            long deadlineAllCommittedCount = 0;
+            long deadlineAllAcceptedCount = 0;
+            long deadlineAttemptRejectedCount = 0;
             long totalSchedReq = 0;
             long totalSchedSucceeded = 0;
             long totalSchedSoftTimeout = 0;
@@ -1422,13 +1450,68 @@ namespace Mahjong.Unity.App
                 LocalLiteL1TimingSample s = allSamples[i];
                 captureAll.Add(s.TableActorCaptureMs);
                 totalWallAll.Add(s.TotalWindowWallMs);
+                bool submittedToActor = s.SubmittedToActor || s.SubmitStartClockMs.HasValue;
+                bool isPreSubmitInvalidated = !submittedToActor && !s.AuthoritativeAccepted;
+                bool isSubmittedRejected = submittedToActor && !s.AuthoritativeAccepted;
+                if (isPreSubmitInvalidated) totalPreSubmitInvalidated++;
+                if (isSubmittedRejected) totalSubmittedRejected++;
+
+                bool hasDeadline = s.HasEffectiveDeadline && s.EffectiveDeadlineMillis.HasValue;
+                if (hasDeadline)
+                {
+                    deadlineApplicableCount++;
+                    if (isPreSubmitInvalidated ||
+                        string.Equals(s.PolicyKind, "invalidated", StringComparison.Ordinal) ||
+                        s.IsAuthoritativeTimeout)
+                    {
+                        deadlineInvalidatedCount++;
+                    }
+                    if (s.IsFallback)
+                    {
+                        deadlineFallbackCount++;
+                    }
+                    if (submittedToActor && s.CommitDeadlineMarginMs.HasValue)
+                    {
+                        deadlineAllCommittedCount++;
+                        commitMarginAll.Add(s.CommitDeadlineMarginMs.Value);
+                    }
+                    if (s.AuthoritativeAccepted && s.AcceptDeadlineMarginMs.HasValue)
+                    {
+                        deadlineAllAcceptedCount++;
+                        acceptMarginAllAccepted.Add(s.AcceptDeadlineMarginMs.Value);
+                    }
+                    else if (isSubmittedRejected && s.AcceptDeadlineMarginMs.HasValue)
+                    {
+                        deadlineAttemptRejectedCount++;
+                        attemptMarginRejected.Add(s.AcceptDeadlineMarginMs.Value);
+                    }
+
+                    if (string.Equals(s.PolicyKind, "model", StringComparison.Ordinal) &&
+                        s.AuthoritativeAccepted)
+                    {
+                        deadlineModelAcceptedCount++;
+                        if (s.CommitDeadlineMarginMs.HasValue)
+                            commitMarginModelAccepted.Add(s.CommitDeadlineMarginMs.Value);
+                        if (s.AcceptDeadlineMarginMs.HasValue)
+                            acceptMarginModelAccepted.Add(s.AcceptDeadlineMarginMs.Value);
+                    }
+                }
+                else
+                {
+                    noDeadlineCount++;
+                }
+
                 if (string.Equals(s.PolicyKind, "model", StringComparison.Ordinal))
                 {
                     totalModelSelected++;
                     if (s.AuthoritativeAccepted) totalModelAccepted++;
-                    else totalRejected++;
                     frozenModelAll.Add(s.FrozenToSelectedCandidateMs);
-                    if (frozenModelAll.Count > 1) frozenModelSteadyPostFirst.Add(s.FrozenToSelectedCandidateMs);
+                    frozenCombinedAll.Add(s.FrozenToSelectedCandidateMs);
+                    if (i > 0)
+                    {
+                        frozenModelSteadyPostFirst.Add(s.FrozenToSelectedCandidateMs);
+                        frozenCombinedPostFirst.Add(s.FrozenToSelectedCandidateMs);
+                    }
                     sentisFwdAll.Add(s.SentisExecuteWithUploadReadbackMs);
                     dispatchWaitAll.Add(s.SyncDispatchWaitMs);
                     encodeAll.Add(s.EncodeMs);
@@ -1442,24 +1525,38 @@ namespace Mahjong.Unity.App
                 {
                     totalFallback++;
                     if (s.AuthoritativeAccepted) totalFallbackAccepted++;
-                    else if (!s.IsAuthoritativeTimeout) totalRejected++;
+                    frozenFallbackAll.Add(s.FrozenToSelectedCandidateMs);
+                    frozenCombinedAll.Add(s.FrozenToSelectedCandidateMs);
+                    if (i > 0) frozenCombinedPostFirst.Add(s.FrozenToSelectedCandidateMs);
                     prePersistAll.Add(s.PreSubmitPersistMs);
                     revalidateAll.Add(s.RevalidateMs);
                     authSubmitAll.Add(s.AuthoritativeSubmitMs);
                     postPersistAll.Add(s.PostSubmitPersistMs);
                 }
-                else
+                else if (string.Equals(s.PolicyKind, "basic", StringComparison.Ordinal) ||
+                         string.Equals(s.PolicyKind, "degraded_basic", StringComparison.Ordinal))
                 {
                     totalBasic++;
                     if (s.AuthoritativeAccepted) totalBasicAccepted++;
-                    else totalRejected++;
+                    authSubmitAll.Add(s.AuthoritativeSubmitMs);
+                }
+                else
+                {
+                    totalOtherPolicy++;
                     authSubmitAll.Add(s.AuthoritativeSubmitMs);
                 }
             }
 
             for (int i = 0; i < rounds.Count; i++)
             {
-                LocalLiteL1RoomDiagnosticsSnapshot d = rounds[i].Diagnostics;
+                L1VerifyRoundRecord rr = rounds[i];
+                roomOpenToReadyAll.Add(rr.RoomOpenToReadyMs);
+                LocalLiteL1RoomDiagnosticsSnapshot d = rr.Diagnostics;
+                if (d.L1Loaded)
+                {
+                    coldTotalAll.Add(d.ColdTotalMs);
+                    warmup5All.Add(d.Warmup5SamplesMs);
+                }
                 totalSchedReq += d.SchedulerTotalRequests;
                 totalSchedSucceeded += d.SchedulerModelSucceededCount;
                 totalSchedSoftTimeout += d.SchedulerSoftTimeoutCount;
@@ -1477,8 +1574,9 @@ namespace Mahjong.Unity.App
                 totalStrategyFallbackEvents += d.TelemetryStrategyFallbackEvents;
             }
 
-            double aiWindows = totalModelSelected + totalFallback + totalBasic;
+            double aiWindows = totalModelSelected + totalFallback + totalBasic + totalOtherPolicy;
             double fallbackRate = aiWindows > 0 ? totalFallback / aiWindows : 0.0;
+            long totalNonAccepted = totalPreSubmitInvalidated + totalSubmittedRejected;
 
             var sb = new StringBuilder(8192);
             sb.Append("{\"status\":"); LocalLiteL1Json.AppendQuoted(sb, failure.Length == 0 ? "PASS" : "FAIL");
@@ -1503,7 +1601,11 @@ namespace Mahjong.Unity.App
             sb.Append(",\"fallbackAcceptedCount\":").Append(totalFallbackAccepted);
             sb.Append(",\"basicCount\":").Append(totalBasic);
             sb.Append(",\"basicAcceptedCount\":").Append(totalBasicAccepted);
-            sb.Append(",\"rejectedCount\":").Append(totalRejected);
+            sb.Append(",\"otherPolicyCount\":").Append(totalOtherPolicy);
+            sb.Append(",\"preSubmitInvalidatedCount\":").Append(totalPreSubmitInvalidated);
+            sb.Append(",\"submittedRejectedCount\":").Append(totalSubmittedRejected);
+            sb.Append(",\"rejectedCount\":").Append(totalSubmittedRejected);
+            sb.Append(",\"nonAcceptedCount\":").Append(totalNonAccepted);
             sb.Append(",\"fallbackRate\":"); LocalLiteL1Json.AppendDouble(sb, fallbackRate);
             sb.Append(",\"schedulerTotalRequests\":").Append(totalSchedReq);
             sb.Append(",\"schedulerModelSucceededCount\":").Append(totalSchedSucceeded);
@@ -1522,6 +1624,9 @@ namespace Mahjong.Unity.App
             sb.Append(",\"telemetryTickTimeoutDefaults\":").Append(totalTickTimeoutDefaults);
             sb.Append(",\"frozenToCandidateModelAllStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenModelAll));
             sb.Append(",\"frozenToCandidateModelPostFirstStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenModelSteadyPostFirst));
+            sb.Append(",\"frozenToCandidateFallbackStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenFallbackAll));
+            sb.Append(",\"frozenToCandidateAllWindowsStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenCombinedAll));
+            sb.Append(",\"frozenToCandidateAllWindowsPostFirstStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frozenCombinedPostFirst));
             sb.Append(",\"sentisExecuteWithUploadReadbackStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(sentisFwdAll));
             sb.Append(",\"syncDispatchWaitStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(dispatchWaitAll));
             sb.Append(",\"encodeStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(encodeAll));
@@ -1532,6 +1637,59 @@ namespace Mahjong.Unity.App
             sb.Append(",\"authoritativeSubmitStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(authSubmitAll));
             sb.Append(",\"postSubmitPersistStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(postPersistAll));
             sb.Append(",\"totalWindowWallStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(totalWallAll));
+            sb.Append(",\"coldStartBreakdown\":{");
+            sb.Append("\"roomOpenToReadyStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(roomOpenToReadyAll));
+            sb.Append(",\"coldLoadAndSessionStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(coldTotalAll));
+            sb.Append(",\"warmup5SamplesStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(warmup5All));
+            sb.Append(",\"req1FrozenToCandidateMs\":");
+            if (req1FrozenToCandidateMs.HasValue) LocalLiteL1Json.AppendDouble(sb, req1FrozenToCandidateMs.Value);
+            else sb.Append("null");
+            sb.Append(",\"req1TotalWindowWallMs\":");
+            if (req1TotalWindowWallMs.HasValue) LocalLiteL1Json.AppendDouble(sb, req1TotalWindowWallMs.Value);
+            else sb.Append("null");
+            sb.Append(",\"firstWindow\":");
+            if (firstWindowSample != null)
+            {
+                sb.Append('{');
+                sb.Append("\"roundId\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.RoundId);
+                sb.Append(",\"seat\":").Append(firstWindowSample.Seat);
+                sb.Append(",\"phase\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.Phase);
+                sb.Append(",\"stateVersion\":").Append(firstWindowSample.StateVersion);
+                sb.Append(",\"decisionId\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.DecisionId);
+                sb.Append(",\"requestId\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.RequestId);
+                sb.Append(",\"policyKind\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.PolicyKind);
+                sb.Append(",\"isFallback\":"); LocalLiteL1Json.AppendBool(sb, firstWindowSample.IsFallback);
+                sb.Append(",\"isSoftTimeout\":"); LocalLiteL1Json.AppendBool(sb, firstWindowSample.IsSoftTimeout);
+                sb.Append(",\"reasonCode\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.ReasonCode);
+                sb.Append(",\"authoritativeAccepted\":"); LocalLiteL1Json.AppendBool(sb, firstWindowSample.AuthoritativeAccepted);
+                sb.Append(",\"receiptStatus\":"); LocalLiteL1Json.AppendQuoted(sb, firstWindowSample.ReceiptStatus);
+                sb.Append(",\"submittedToActor\":"); LocalLiteL1Json.AppendBool(sb, firstWindowSample.SubmittedToActor || firstWindowSample.SubmitStartClockMs.HasValue);
+                sb.Append(",\"frozenToCandidateMs\":"); LocalLiteL1Json.AppendDouble(sb, firstWindowSample.FrozenToSelectedCandidateMs);
+                sb.Append(",\"schedulerEvaluateMs\":"); LocalLiteL1Json.AppendDouble(sb, firstWindowSample.SchedulerEvaluateMs);
+                sb.Append(",\"encodeMs\":"); LocalLiteL1Json.AppendDouble(sb, firstWindowSample.EncodeMs);
+                sb.Append(",\"inferenceRunMs\":"); LocalLiteL1Json.AppendDouble(sb, firstWindowSample.InferenceRunMs);
+                sb.Append(",\"totalWindowWallMs\":"); LocalLiteL1Json.AppendDouble(sb, firstWindowSample.TotalWindowWallMs);
+                sb.Append('}');
+            }
+            else sb.Append("null");
+            sb.Append('}');
+            sb.Append(",\"deadlineAccounting\":{");
+            sb.Append("\"clockSource\":\"TableClock.MonotonicMillis\"");
+            sb.Append(",\"totalWindows\":").Append(allSamples.Count);
+            sb.Append(",\"deadlineApplicableCount\":").Append(deadlineApplicableCount);
+            sb.Append(",\"noDeadlineCount\":").Append(noDeadlineCount);
+            sb.Append(",\"deadlineInvalidatedCount\":").Append(deadlineInvalidatedCount);
+            sb.Append(",\"deadlineFallbackCount\":").Append(deadlineFallbackCount);
+            sb.Append(",\"deadlineAllCommittedCount\":").Append(deadlineAllCommittedCount);
+            sb.Append(",\"deadlineAllAcceptedCount\":").Append(deadlineAllAcceptedCount);
+            sb.Append(",\"deadlineModelAcceptedCount\":").Append(deadlineModelAcceptedCount);
+            sb.Append(",\"deadlineAttemptRejectedCount\":").Append(deadlineAttemptRejectedCount);
+            sb.Append(",\"commitDeadlineMarginAllStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(commitMarginAll));
+            sb.Append(",\"acceptDeadlineMarginAllStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(acceptMarginAllAccepted));
+            sb.Append(",\"commitDeadlineMarginModelAcceptedStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(commitMarginModelAccepted));
+            sb.Append(",\"acceptDeadlineMarginModelAcceptedStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(acceptMarginModelAccepted));
+            sb.Append(",\"attemptDeadlineMarginRejectedStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(attemptMarginRejected));
+            sb.Append('}');
             sb.Append(",\"frameMsStats\":"); LocalLiteL1Json.AppendPercentiles(sb, LocalLiteL1Runtime.ComputePercentiles(frameMsList));
             sb.Append(",\"gcGen0Delta\":").Append(gcGen0Delta);
             sb.Append(",\"gcGen1Delta\":").Append(gcGen1Delta);

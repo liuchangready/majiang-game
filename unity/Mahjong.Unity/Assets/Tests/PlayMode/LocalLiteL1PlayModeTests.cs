@@ -495,6 +495,49 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.IsNull(_activeApp.Composition.SessionCoordinator);
         }
 
+        [UnityTest]
+        [UnityPlatform(RuntimePlatform.WindowsEditor)]
+        public IEnumerator OrtSession_MainThreadDisposeWithHungNativeRun_DoesNotBlockFramesAndReleasesOnce()
+        {
+            string onnxPath = Path.GetFullPath(Path.Combine(Application.dataPath, "Resources", "M205Preflight", "mahjong_preflight_v1.onnx"));
+            Assert.IsTrue(File.Exists(onnxPath), "Missing M205Preflight onnx fixture: " + onnxPath);
+            byte[] onnxBytes = File.ReadAllBytes(onnxPath);
+
+            using var harness = new OrtModelInferenceSession.BlockedDisposeTestHarness(onnxBytes, "mahjong-preflight-v1");
+            Assert.AreEqual("Succeeded", harness.WarmupStatus);
+            harness.StartBlockedRun();
+            yield return WaitUntil(() => harness.EnteredRun, 5f, "blocked ORT native Run entry");
+
+            // Dispose directly on Unity main thread while native Run is still held.
+            double disposeElapsedMs = harness.DisposeSessionOnCallerThread();
+            Assert.Less(disposeElapsedMs, 100.0, $"Main-thread ORT Dispose blocked for {disposeElapsedMs:0.0} ms.");
+            Assert.IsTrue(harness.IsSessionDisposed);
+            Assert.IsFalse(harness.AreNativeResourcesDisposed);
+            Assert.IsTrue(harness.CancelRequested);
+            Assert.AreEqual(0, harness.ReleaseSessionCount);
+
+            // Prove Unity frame loop advances cleanly on the main thread while native Run stays blocked.
+            for (int i = 0; i < 4; i++)
+            {
+                yield return null;
+                Assert.IsFalse(harness.BlockedRunTask!.IsCompleted);
+                Assert.IsFalse(harness.AreNativeResourcesDisposed);
+            }
+
+            harness.ReleaseBlockedRun();
+            yield return WaitUntil(() => harness.BlockedRunTask!.IsCompleted, 10f, "blocked ORT Run completion");
+            Task<bool> drainTask = harness.WaitForNativeDrainAsync(TimeSpan.FromSeconds(5));
+            yield return WaitUntil(() => drainTask.IsCompleted, 5f, "native drain completion");
+
+            Assert.IsTrue(drainTask.Result);
+            Assert.AreEqual("Cancelled", harness.BlockedRunStatus);
+            Assert.IsTrue(harness.AreNativeResourcesDisposed);
+            Assert.AreEqual(1, harness.ReleaseSessionCount);
+            (string status, string reasonCode) = harness.RunPostDisposeProbe();
+            Assert.AreEqual("Failed", status);
+            Assert.AreEqual("SESSION_DISPOSED", reasonCode);
+        }
+
         private static PlayerLegalActionState PickSafeAction(IReadOnlyList<PlayerLegalActionState> candidates)
         {
             for (int i = 0; i < candidates.Count; i++)

@@ -19,6 +19,7 @@ namespace Mahjong.Unity.App
         public bool enableLocalLiteL1;
         public string? localLiteL1ModelDir;
         public string? localLiteL1ExpectedModelVersion;
+        public string? localLiteL1Backend;
         public double localLiteL1MaxSoftBudgetMs = 30.0;
         public double localLiteL1SubmitReserveMs = 22.0;
         public long localLiteL1MinRemainingMs = 15L;

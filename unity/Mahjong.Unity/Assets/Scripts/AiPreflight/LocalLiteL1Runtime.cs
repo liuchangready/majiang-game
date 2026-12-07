@@ -42,6 +42,7 @@ namespace Mahjong.Unity.AiPreflight
         public bool AllowFaultInjection { get; set; }
         public int InjectTimeoutCount { get; set; }
         public int InjectTimeoutDelayMs { get; set; }
+        public string BackendPreference { get; set; } = string.Empty;
         public bool RequireTrustedBinding { get; set; }
         public LocalLiteL1TrustedBinding? TrustedBindingOverride { get; set; }
         public string? StreamingAssetsRootOverrideForTest { get; set; }
@@ -64,6 +65,7 @@ namespace Mahjong.Unity.AiPreflight
     public sealed class LocalLiteL1LatencyPercentiles
     {
         public int Count { get; set; }
+        public double MinMs { get; set; }
         public double P50Ms { get; set; }
         public double P95Ms { get; set; }
         public double P99Ms { get; set; }
@@ -99,6 +101,14 @@ namespace Mahjong.Unity.AiPreflight
         public double AuthoritativeSubmitMs { get; set; }
         public double PostSubmitPersistMs { get; set; }
         public double TotalWindowWallMs { get; set; }
+        public bool HasEffectiveDeadline { get; set; }
+        public long? EffectiveDeadlineMillis { get; set; }
+        public long? SubmitStartClockMs { get; set; }
+        public long? SubmitCompleteClockMs { get; set; }
+        public long? CommitDeadlineMarginMs { get; set; }
+        public long? AcceptDeadlineMarginMs { get; set; }
+        public bool SubmittedToActor { get; set; }
+        public bool PreSubmitInvalidated { get; set; }
     }
 
     public sealed class LocalLiteL1ConservationSnapshot
@@ -186,7 +196,7 @@ namespace Mahjong.Unity.AiPreflight
 
     public sealed class LocalLiteL1LoadResult : IDisposable
     {
-        private readonly SentisModelInferenceSession? _sentisSession;
+        private readonly ITimedModelInferenceSession? _timedSession;
         private readonly FaultInjectingTimeoutSession? _faultWrapper;
         private readonly IModelInferenceSession? _session;
         private readonly LocalLiteL1Config _config;
@@ -198,7 +208,7 @@ namespace Mahjong.Unity.AiPreflight
             string status,
             string fallbackReason,
             string detail,
-            SentisModelInferenceSession? sentisSession,
+            ITimedModelInferenceSession? timedSession,
             FaultInjectingTimeoutSession? faultWrapper,
             IModelInferenceSession? session)
         {
@@ -207,7 +217,7 @@ namespace Mahjong.Unity.AiPreflight
             Status = status;
             FallbackReason = fallbackReason;
             Detail = detail;
-            _sentisSession = sentisSession;
+            _timedSession = timedSession;
             _faultWrapper = faultWrapper;
             _session = session;
         }
@@ -236,11 +246,28 @@ namespace Mahjong.Unity.AiPreflight
         public double Warmup5SamplesMs { get; internal set; }
 
         public bool IsSessionDisposed =>
-            _sentisSession == null
+            _timedSession == null
                 ? Volatile.Read(ref _disposed) != 0
-                : _sentisSession.IsDisposed && _sentisSession.AreNativeResourcesDisposed;
+                : _timedSession.IsDisposed && _timedSession.AreNativeResourcesDisposed;
 
-        internal SentisModelInferenceSession? SentisSession => _sentisSession;
+        public Task<bool> WaitForNativeDrainAsync(TimeSpan timeout)
+        {
+            if (IsSessionDisposed)
+            {
+                return Task.FromResult(true);
+            }
+
+            if (_timedSession is OrtModelInferenceSession ortSession)
+            {
+                return ortSession.WaitForNativeDrainAsync(timeout);
+            }
+
+            return Task.FromResult(IsSessionDisposed);
+        }
+
+        internal ITimedModelInferenceSession? TimedSession => _timedSession;
+        internal SentisModelInferenceSession? SentisSession => _timedSession as SentisModelInferenceSession;
+        internal OrtModelInferenceSession? OrtSession => _timedSession as OrtModelInferenceSession;
         internal FaultInjectingTimeoutSession? FaultWrapper => _faultWrapper;
 
         public void ConfigureHostOptions(
@@ -259,7 +286,7 @@ namespace Mahjong.Unity.AiPreflight
 
             if (collector != null)
             {
-                collector.AttachSentisSession(_sentisSession);
+                collector.AttachTimedSession(_timedSession);
                 hostOptions.AiDecisionObserver = collector;
                 hostOptions.AiTimingObserver = collector;
             }
@@ -338,7 +365,7 @@ namespace Mahjong.Unity.AiPreflight
                 return;
             }
 
-            _sentisSession?.Dispose();
+            _timedSession?.Dispose();
         }
     }
 
@@ -403,15 +430,17 @@ namespace Mahjong.Unity.AiPreflight
         private readonly object _gate = new object();
         private readonly List<LocalLiteL1TimingSample> _timings = new List<LocalLiteL1TimingSample>();
         private readonly List<LocalAiDecisionRecord> _decisions = new List<LocalAiDecisionRecord>();
-        private SentisModelInferenceSession? _sentisSession;
+        private ITimedModelInferenceSession? _timedSession;
 
-        internal void AttachSentisSession(SentisModelInferenceSession? session)
+        internal void AttachTimedSession(ITimedModelInferenceSession? session)
         {
             lock (_gate)
             {
-                _sentisSession = session;
+                _timedSession = session;
             }
         }
+
+        internal void AttachSentisSession(SentisModelInferenceSession? session) => AttachTimedSession(session);
 
         public void OnDecision(LocalAiDecisionRecord record)
         {
@@ -429,10 +458,10 @@ namespace Mahjong.Unity.AiPreflight
             double dispatchWaitMs = 0.0;
             lock (_gate)
             {
-                if (_sentisSession != null && string.Equals(record.PolicyKind, "model", StringComparison.Ordinal))
+                if (_timedSession != null && string.Equals(record.PolicyKind, "model", StringComparison.Ordinal))
                 {
-                    execMs = _sentisSession.LastExecuteWithUploadReadbackMs;
-                    dispatchWaitMs = _sentisSession.LastDispatchWaitMs;
+                    execMs = _timedSession.LastExecuteWithUploadReadbackMs;
+                    dispatchWaitMs = _timedSession.LastDispatchWaitMs;
                 }
 
                 _timings.Add(new LocalLiteL1TimingSample
@@ -462,7 +491,15 @@ namespace Mahjong.Unity.AiPreflight
                     RevalidateMs = record.RevalidateMs,
                     AuthoritativeSubmitMs = record.AuthoritativeSubmitMs,
                     PostSubmitPersistMs = record.PostSubmitPersistMs,
-                    TotalWindowWallMs = record.TotalWindowWallMs
+                    TotalWindowWallMs = record.TotalWindowWallMs,
+                    HasEffectiveDeadline = record.HasEffectiveDeadline,
+                    EffectiveDeadlineMillis = record.EffectiveDeadlineMillis,
+                    SubmitStartClockMs = record.SubmitStartClockMs,
+                    SubmitCompleteClockMs = record.SubmitCompleteClockMs,
+                    CommitDeadlineMarginMs = record.CommitDeadlineMarginMs,
+                    AcceptDeadlineMarginMs = record.AcceptDeadlineMarginMs,
+                    SubmittedToActor = record.SubmittedToActor,
+                    PreSubmitInvalidated = !record.SubmittedToActor && !record.AuthoritativeAccepted
                 });
             }
         }
@@ -505,7 +542,7 @@ namespace Mahjong.Unity.AiPreflight
                     status: "DISABLED",
                     fallbackReason: string.Empty,
                     detail: "L1 inference disabled by explicit configuration; Basic AI active.",
-                    sentisSession: null,
+                    timedSession: null,
                     faultWrapper: null,
                     session: null)
                 {
@@ -757,10 +794,14 @@ namespace Mahjong.Unity.AiPreflight
             }
             double onnxVerifyMs = ElapsedMs(tVerify0);
 
-            SentisModelInferenceSession? session = null;
+            string normalizedBackend = NormalizeBackendPreference(config.BackendPreference);
+            bool useOrt = string.Equals(normalizedBackend, "ort", StringComparison.Ordinal) ||
+                          (string.Equals(normalizedBackend, "auto", StringComparison.Ordinal) &&
+                           OrtModelInferenceSession.IsNativeSupportedOnCurrentPlatform());
+
+            string? preCheckFingerprint = null;
             if (trusted != null && !string.IsNullOrWhiteSpace(trusted.CompiledModelFingerprintSha256))
             {
-                string preCheckFingerprint;
                 try
                 {
                     preCheckFingerprint = SentisModelInferenceSession.ComputeModelFingerprint(modelAsset);
@@ -789,10 +830,52 @@ namespace Mahjong.Unity.AiPreflight
                         manifestSha: manifestSha);
                 }
             }
+            else if (useOrt)
+            {
+                try
+                {
+                    preCheckFingerprint = SentisModelInferenceSession.ComputeModelFingerprint(modelAsset);
+                }
+                catch (Exception ex)
+                {
+                    return Degraded(
+                        config,
+                        normalizedDir,
+                        "COMPILED_MODEL_MISMATCH",
+                        $"Failed to compute compiled Sentis ModelAsset fingerprint: {ex.GetType().Name}: {ex.Message}",
+                        modelId: modelId,
+                        onnxFile: onnxFileName,
+                        manifestSha: manifestSha);
+                }
+            }
+
+            ITimedModelInferenceSession? session = null;
+            double modelLoadMs = 0.0;
+            double workerCreateMs = 0.0;
+            string backendLabel;
+            string detailMessage;
 
             try
             {
-                session = new SentisModelInferenceSession(modelAsset, modelId);
+                if (useOrt)
+                {
+                    long tOrt0 = Stopwatch.GetTimestamp();
+                    var ortSession = new OrtModelInferenceSession(onnxBytes, modelId, preCheckFingerprint);
+                    modelLoadMs = ElapsedMs(tOrt0);
+                    workerCreateMs = 0.0;
+                    backendLabel = $"Microsoft.ML.OnnxRuntime {ortSession.RuntimeVersion} CPUExecutionProvider (IntraOp=1)";
+                    detailMessage = "ONNX Runtime CPU L1 model loaded off-main-thread, verified, and warmed up.";
+                    session = ortSession;
+                }
+                else
+                {
+                    var sentisSession = new SentisModelInferenceSession(modelAsset, modelId);
+                    modelLoadMs = sentisSession.Inspection.ModelLoadMs;
+                    workerCreateMs = sentisSession.Inspection.WorkerCreateMs;
+                    backendLabel = "Unity.InferenceEngine (Sentis 2.4.1) BackendType.CPU";
+                    detailMessage = "Sentis CPU L1 model loaded, verified, and warmed up.";
+                    session = sentisSession;
+                }
             }
             catch (Exception ex)
             {
@@ -826,6 +909,10 @@ namespace Mahjong.Unity.AiPreflight
             double warmupMs;
             try
             {
+                System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(AiFeatureEncoder).TypeHandle);
+                System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(AiLogitDecoder).TypeHandle);
+                System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(AiInferenceScheduler).TypeHandle);
+
                 var warmupBuffers = new AiEncodedBuffers();
                 warmupBuffers.LegalActionMask[0] = 1.0f;
                 long tWarm0 = Stopwatch.GetTimestamp();
@@ -861,15 +948,13 @@ namespace Mahjong.Unity.AiPreflight
                 : null;
             IModelInferenceSession effectiveSession = faultWrapper != null ? (IModelInferenceSession)faultWrapper : session;
 
-            double modelLoadMs = session.Inspection.ModelLoadMs;
-            double workerCreateMs = session.Inspection.WorkerCreateMs;
             return new LocalLiteL1LoadResult(
                 config,
                 loaded: true,
                 status: "LOADED",
                 fallbackReason: string.Empty,
-                detail: "Sentis CPU L1 model loaded, verified, and warmed up.",
-                sentisSession: session,
+                detail: detailMessage,
+                timedSession: session,
                 faultWrapper: faultWrapper,
                 session: effectiveSession)
             {
@@ -882,6 +967,7 @@ namespace Mahjong.Unity.AiPreflight
                 ManifestSha256 = manifestSha,
                 CompiledModelFingerprintSha256 = session.ModelFingerprintSha256,
                 TrustedBindingVerified = trusted != null,
+                BackendName = backendLabel,
                 ColdManifestLoadAndVerifyMs = manifestVerifyMs,
                 ColdModelAssetResourcesLoadMs = resLoadMs,
                 ColdOnnxBytesVerifyMs = onnxVerifyMs,
@@ -1138,6 +1224,7 @@ namespace Mahjong.Unity.AiPreflight
             return new LocalLiteL1LatencyPercentiles
             {
                 Count = arr.Length,
+                MinMs = arr[0],
                 P50Ms = Percentile(arr, 0.50),
                 P95Ms = Percentile(arr, 0.95),
                 P99Ms = Percentile(arr, 0.99),
@@ -1153,6 +1240,23 @@ namespace Mahjong.Unity.AiPreflight
             if (idx < 0) idx = 0;
             if (idx >= sorted.Length) idx = sorted.Length - 1;
             return sorted[idx];
+        }
+
+        private static string NormalizeBackendPreference(string? preference)
+        {
+            if (string.IsNullOrWhiteSpace(preference) || string.Equals(preference, "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                return "auto";
+            }
+            if (string.Equals(preference, "ort", StringComparison.OrdinalIgnoreCase))
+            {
+                return "ort";
+            }
+            if (string.Equals(preference, "sentis", StringComparison.OrdinalIgnoreCase))
+            {
+                return "sentis";
+            }
+            return "auto";
         }
 
         private static LocalLiteL1LoadResult Degraded(
@@ -1171,7 +1275,7 @@ namespace Mahjong.Unity.AiPreflight
                 status: "DEGRADED_TO_BASIC",
                 fallbackReason: reason,
                 detail: detail,
-                sentisSession: null,
+                timedSession: null,
                 faultWrapper: null,
                 session: null)
             {
@@ -1425,10 +1529,17 @@ namespace Mahjong.Unity.AiPreflight
 
         public static void AppendBool(StringBuilder sb, bool value) => sb.Append(value ? "true" : "false");
 
+        public static void AppendNullableLong(StringBuilder sb, long? value)
+        {
+            if (value.HasValue) sb.Append(value.Value.ToString(CultureInfo.InvariantCulture));
+            else sb.Append("null");
+        }
+
         public static void AppendPercentiles(StringBuilder sb, LocalLiteL1LatencyPercentiles stats)
         {
             sb.Append("{\"count\":").Append(stats.Count)
-              .Append(",\"p50Ms\":"); AppendDouble(sb, stats.P50Ms);
+              .Append(",\"minMs\":"); AppendDouble(sb, stats.MinMs);
+            sb.Append(",\"p50Ms\":"); AppendDouble(sb, stats.P50Ms);
             sb.Append(",\"p95Ms\":"); AppendDouble(sb, stats.P95Ms);
             sb.Append(",\"p99Ms\":"); AppendDouble(sb, stats.P99Ms);
             sb.Append(",\"meanMs\":"); AppendDouble(sb, stats.MeanMs);
@@ -1465,6 +1576,14 @@ namespace Mahjong.Unity.AiPreflight
             sb.Append(",\"authoritativeSubmitMs\":"); AppendDouble(sb, s.AuthoritativeSubmitMs);
             sb.Append(",\"postSubmitPersistMs\":"); AppendDouble(sb, s.PostSubmitPersistMs);
             sb.Append(",\"totalWindowWallMs\":"); AppendDouble(sb, s.TotalWindowWallMs);
+            sb.Append(",\"hasEffectiveDeadline\":"); AppendBool(sb, s.HasEffectiveDeadline);
+            sb.Append(",\"effectiveDeadlineMillis\":"); AppendNullableLong(sb, s.EffectiveDeadlineMillis);
+            sb.Append(",\"submitStartClockMs\":"); AppendNullableLong(sb, s.SubmitStartClockMs);
+            sb.Append(",\"submitCompleteClockMs\":"); AppendNullableLong(sb, s.SubmitCompleteClockMs);
+            sb.Append(",\"commitDeadlineMarginMs\":"); AppendNullableLong(sb, s.CommitDeadlineMarginMs);
+            sb.Append(",\"acceptDeadlineMarginMs\":"); AppendNullableLong(sb, s.AcceptDeadlineMarginMs);
+            sb.Append(",\"submittedToActor\":"); AppendBool(sb, s.SubmittedToActor);
+            sb.Append(",\"preSubmitInvalidated\":"); AppendBool(sb, s.PreSubmitInvalidated);
             sb.Append('}');
             return sb.ToString();
         }
