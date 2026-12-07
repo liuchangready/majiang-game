@@ -2009,8 +2009,14 @@ namespace Mahjong.LocalHost
             SeatAiBinding binding = GetActiveBinding(seat);
             string observedProfileId = binding.Profile.ProfileId;
             string observedStrategyId = StrategyForTest?.AlgorithmId ?? binding.EffectiveStrategyId;
+            AiWindowBinding ordinaryBinding = AiWindowBinding.FromObservation(captured);
             WindowTimingCapture? timingCapture = _timingObserver != null
-                ? new WindowTimingCapture(windowStart, captureMs, observedProfileId, observedStrategyId)
+                ? new WindowTimingCapture(
+                    windowStart,
+                    captureMs,
+                    observedProfileId,
+                    observedStrategyId,
+                    ordinaryBinding.EffectiveDeadlineMillis)
                 : null;
             bool captureDataset = IsDatasetSeatAuthorized(seat);
             bool datasetIsFallback = binding.IsDegradedFallback;
@@ -2021,12 +2027,12 @@ namespace Mahjong.LocalHost
             float? datasetValueEstimate = null;
             AiEncodedInputsSnapshot? datasetInputs = null;
             bool datasetInputsOverflow = false;
-            string ordinaryWindowKey = AiWindowBinding.FromObservation(captured).WindowKey;
+            string ordinaryWindowKey = ordinaryBinding.WindowKey;
 
             AiWindowBinding? modelWindowBinding = null;
             if (StrategyForTest == null && binding.UsesModelInference && _scheduler != null)
             {
-                modelWindowBinding = AiWindowBinding.FromObservation(captured);
+                modelWindowBinding = ordinaryBinding;
                 (bool blockedOrHandled, FrozenAiSubmission? retryOrdinaryFrozen) = await ReconcileSeatPendingForOrdinaryAsync(
                     seat,
                     modelWindowBinding,
@@ -2768,11 +2774,15 @@ namespace Mahjong.LocalHost
                 }
             }
 
+            long submitStartClockMs = _clock.MonotonicMillis;
             long submitStart = Stopwatch.GetTimestamp();
             TableOperationResult result = await _actor.SubmitAsync(envelope, _stop.Token).ConfigureAwait(false);
+            long submitCompleteClockMs = _clock.MonotonicMillis;
             double submitMs = (Stopwatch.GetTimestamp() - submitStart) * 1000.0 / Stopwatch.Frequency;
             if (timingCapture != null)
             {
+                timingCapture.SubmitStartClockMs = submitStartClockMs;
+                timingCapture.SubmitCompleteClockMs = submitCompleteClockMs;
                 timingCapture.SubmitMs = submitMs;
             }
             if (bound != null)
@@ -2817,11 +2827,15 @@ namespace Mahjong.LocalHost
                 }
             }
 
+            long submitStartClockMs = _clock.MonotonicMillis;
             long submitStart = Stopwatch.GetTimestamp();
             TableOperationResult result = await _actor.SubmitSettlementAsync(request, _stop.Token).ConfigureAwait(false);
+            long submitCompleteClockMs = _clock.MonotonicMillis;
             double submitMs = (Stopwatch.GetTimestamp() - submitStart) * 1000.0 / Stopwatch.Frequency;
             if (timingCapture != null)
             {
+                timingCapture.SubmitStartClockMs = submitStartClockMs;
+                timingCapture.SubmitCompleteClockMs = submitCompleteClockMs;
                 timingCapture.SubmitMs = submitMs;
             }
             if (bound != null)
@@ -3371,11 +3385,15 @@ namespace Mahjong.LocalHost
             }
 
             SetFrozenReachedActor(bound.Seat, bound.WindowKind, frozen, reached: true);
+            long submitStartClockMs = _clock.MonotonicMillis;
             long submitStart = Stopwatch.GetTimestamp();
             TableOperationResult result = await submitAction(_stop.Token).ConfigureAwait(false);
+            long submitCompleteClockMs = _clock.MonotonicMillis;
             double submitMs = (Stopwatch.GetTimestamp() - submitStart) * 1000.0 / Stopwatch.Frequency;
             if (frozen.TimingCapture != null)
             {
+                frozen.TimingCapture.SubmitStartClockMs = submitStartClockMs;
+                frozen.TimingCapture.SubmitCompleteClockMs = submitCompleteClockMs;
                 frozen.TimingCapture.SubmitMs = submitMs;
             }
             _scheduler?.RecordSubmitTiming(submitMs);
@@ -3591,18 +3609,25 @@ namespace Mahjong.LocalHost
                 long windowStartTimestamp,
                 double captureMs,
                 string observedProfileId,
-                string observedStrategyId)
+                string observedStrategyId,
+                long? effectiveDeadlineMillis = null)
             {
                 WindowStartTimestamp = windowStartTimestamp;
                 CaptureMs = captureMs;
                 ObservedProfileId = observedProfileId;
                 ObservedStrategyId = observedStrategyId;
+                HasEffectiveDeadline = effectiveDeadlineMillis.HasValue;
+                EffectiveDeadlineMillis = effectiveDeadlineMillis;
             }
 
             public long WindowStartTimestamp { get; }
             public double CaptureMs { get; }
             public string ObservedProfileId { get; }
             public string ObservedStrategyId { get; }
+            public bool HasEffectiveDeadline { get; }
+            public long? EffectiveDeadlineMillis { get; }
+            public long? SubmitStartClockMs { get; set; }
+            public long? SubmitCompleteClockMs { get; set; }
             public string PolicyKind { get; set; } = string.Empty;
             public bool IsFallback { get; set; }
             public bool IsSoftTimeout { get; set; }
@@ -3639,6 +3664,18 @@ namespace Mahjong.LocalHost
                 ? timing.ReasonCode
                 : (submitResult?.ReasonCode ?? string.Empty);
 
+            long? commitDeadlineMarginMs = timing.HasEffectiveDeadline &&
+                                           timing.EffectiveDeadlineMillis.HasValue &&
+                                           timing.SubmitStartClockMs.HasValue
+                ? timing.EffectiveDeadlineMillis.Value - timing.SubmitStartClockMs.Value
+                : (long?)null;
+            long? acceptDeadlineMarginMs = timing.HasEffectiveDeadline &&
+                                           timing.EffectiveDeadlineMillis.HasValue &&
+                                           timing.SubmitCompleteClockMs.HasValue
+                ? timing.EffectiveDeadlineMillis.Value - timing.SubmitCompleteClockMs.Value
+                : (long?)null;
+
+            bool submittedToActor = timing.SubmitStartClockMs.HasValue;
             _timingObserver.OnWindowTimed(new LocalAiWindowTimingRecord(
                 observation.RoundId,
                 observation.Seat,
@@ -3665,7 +3702,14 @@ namespace Mahjong.LocalHost
                 timing.RevalidateMs,
                 timing.SubmitMs,
                 timing.PostSubmitPersistMs,
-                totalWallMs));
+                totalWallMs,
+                timing.HasEffectiveDeadline,
+                timing.EffectiveDeadlineMillis,
+                timing.SubmitStartClockMs,
+                timing.SubmitCompleteClockMs,
+                commitDeadlineMarginMs,
+                acceptDeadlineMarginMs,
+                submittedToActor));
         }
 
         private sealed class DatasetFrozenTraceContext

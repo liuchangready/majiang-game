@@ -41,7 +41,7 @@ namespace Mahjong.Unity.AiPreflight
         public double WorkerCreateMs { get; }
     }
 
-    public sealed class SentisModelInferenceSession : IModelInferenceSession, IDisposable
+    public sealed class SentisModelInferenceSession : ITimedModelInferenceSession
     {
         private static readonly TensorShape ExpectedOrdOutShape = new TensorShape(1, AiFeatureEncoder.OrdinaryMaxActions);
         private static readonly TensorShape ExpectedCheatOutShape = new TensorShape(1, AiFeatureEncoder.CheatTotalSlots);

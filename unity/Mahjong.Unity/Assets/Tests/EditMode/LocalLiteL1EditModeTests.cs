@@ -7,6 +7,8 @@ using System.Text;
 using NUnit.Framework;
 using Mahjong.Unity.AiPreflight;
 using Mahjong.Unity.App;
+using UnityEngine;
+using UnityEngine.TestTools;
 
 namespace Mahjong.Unity.Tests.EditMode
 {
@@ -430,6 +432,235 @@ namespace Mahjong.Unity.Tests.EditMode
             var sb = new StringBuilder(hash.Length * 2);
             for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", System.Globalization.CultureInfo.InvariantCulture));
             return sb.ToString();
+        }
+
+        [Test]
+        public void OrtModelInferenceSession_PlatformPredicate_ExcludesNonWindowsHostAndWin64TargetLeak()
+        {
+            Assert.IsFalse(OrtModelInferenceSession.EvaluateNativePlatformSupport(
+                isWindowsOs: false, is64BitProcess: true, inUnityEditor: true, isWindowsEditor: false, isWindowsStandalonePlayer: true));
+            Assert.IsFalse(OrtModelInferenceSession.EvaluateNativePlatformSupport(
+                isWindowsOs: false, is64BitProcess: true, inUnityEditor: false, isWindowsEditor: false, isWindowsStandalonePlayer: false));
+            Assert.IsFalse(OrtModelInferenceSession.EvaluateNativePlatformSupport(
+                isWindowsOs: true, is64BitProcess: false, inUnityEditor: true, isWindowsEditor: true, isWindowsStandalonePlayer: true));
+            Assert.IsTrue(OrtModelInferenceSession.EvaluateNativePlatformSupport(
+                isWindowsOs: true, is64BitProcess: true, inUnityEditor: true, isWindowsEditor: true, isWindowsStandalonePlayer: false));
+            Assert.IsTrue(OrtModelInferenceSession.EvaluateNativePlatformSupport(
+                isWindowsOs: true, is64BitProcess: true, inUnityEditor: false, isWindowsEditor: false, isWindowsStandalonePlayer: true));
+        }
+
+        [Test]
+        [UnityPlatform(RuntimePlatform.WindowsEditor)]
+        public void OrtModelInferenceSession_ProbeAndRejectInvalidOnnx()
+        {
+            Assert.IsTrue(OrtModelInferenceSession.IsNativeSupportedOnCurrentPlatform());
+            Assert.IsTrue(OrtModelInferenceSession.TryProbeRuntime(out string version, out string err), "TryProbeRuntime failed: " + err);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(version));
+
+            Assert.Throws<ArgumentException>(() => new OrtModelInferenceSession(Array.Empty<byte>(), "m-empty"));
+            Assert.Throws<InvalidOperationException>(() => new OrtModelInferenceSession(Encoding.UTF8.GetBytes("not-a-valid-onnx-model"), "m-bad"));
+        }
+
+        [Test]
+        [UnityPlatform(RuntimePlatform.WindowsEditor)]
+        public void OrtModelInferenceSession_ExecutesOffMainThread_AndHonorsCancelAndDispose()
+        {
+            string onnxPath = Path.GetFullPath(Path.Combine(UnityEngine.Application.dataPath, "Resources", "M205Preflight", "mahjong_preflight_v1.onnx"));
+            Assert.IsTrue(File.Exists(onnxPath), "Missing M205Preflight onnx fixture: " + onnxPath);
+            byte[] onnxBytes = File.ReadAllBytes(onnxPath);
+
+            OrtModelInferenceSession.OrtSelfTestOutcome res = OrtModelInferenceSession.RunSelfTestForTest(onnxBytes, "mahjong-preflight-v1");
+            Assert.AreEqual("Succeeded", res.BgStatus);
+            Assert.AreEqual(0.0, res.DispatchWaitMs, 1e-6);
+            Assert.Greater(res.ExecuteMs, 0.0);
+            Assert.IsTrue(res.ValueIsFinite);
+            Assert.AreEqual("Cancelled", res.CancelledStatus);
+            Assert.IsTrue(res.DisposedFlagsClean);
+            Assert.AreEqual("Failed", res.PostDisposeStatus);
+            Assert.AreEqual("SESSION_DISPOSED", res.PostDisposeReasonCode);
+        }
+
+        [Test]
+        [UnityPlatform(RuntimePlatform.WindowsEditor)]
+        public void OrtModelInferenceSession_BlockedNativeRun_DisposeReturnsImmediately_AndReleasesOnceAfterExit()
+        {
+            string onnxPath = Path.GetFullPath(Path.Combine(UnityEngine.Application.dataPath, "Resources", "M205Preflight", "mahjong_preflight_v1.onnx"));
+            Assert.IsTrue(File.Exists(onnxPath), "Missing M205Preflight onnx fixture: " + onnxPath);
+            byte[] onnxBytes = File.ReadAllBytes(onnxPath);
+
+            OrtModelInferenceSession.OrtBlockedDisposeSelfTestOutcome res =
+                OrtModelInferenceSession.RunBlockedDisposeSelfTestForTest(onnxBytes, "mahjong-preflight-v1");
+            Assert.AreEqual("Succeeded", res.WarmupStatus);
+            Assert.IsTrue(res.DisposeReturnedPromptly, $"Dispose blocked for {res.DisposeElapsedMs:0.0} ms.");
+            Assert.IsFalse(res.ReleasedWhileBlocked, "Native buffers must remain alive while native Run is in flight.");
+            Assert.IsTrue(res.CancelRequestedWhileBlocked, "Dispose must invoke RunOptionsSetTerminate on active native run.");
+            Assert.AreEqual("Cancelled", res.UnblockedOutcomeStatus);
+            Assert.IsTrue(res.ReleasedAfterExit, "Worker finally must release native buffers after exit.");
+            Assert.IsTrue(res.DrainCompletedAfterExit);
+            Assert.AreEqual("Failed", res.PostDisposeStatus);
+            Assert.AreEqual("SESSION_DISPOSED", res.PostDisposeReasonCode);
+            Assert.AreEqual(1, res.ReleaseSessionCallCount, "ReleaseSession must be called exactly once.");
+        }
+
+        [Test]
+        [UnityPlatform(RuntimePlatform.WindowsEditor)]
+        public void OrtModelInferenceSession_DisposeAtWorkerStateExitHandoff_ReleasesOnceAndNeverMissesCleanup()
+        {
+            string onnxPath = Path.GetFullPath(Path.Combine(UnityEngine.Application.dataPath, "Resources", "M205Preflight", "mahjong_preflight_v1.onnx"));
+            Assert.IsTrue(File.Exists(onnxPath), "Missing M205Preflight onnx fixture: " + onnxPath);
+            byte[] onnxBytes = File.ReadAllBytes(onnxPath);
+
+            OrtModelInferenceSession.OrtHandoffDisposeSelfTestOutcome res =
+                OrtModelInferenceSession.RunHandoffDisposeSelfTestForTest(onnxBytes, "mahjong-preflight-v1");
+            Assert.AreEqual("Succeeded", res.RunStatus);
+            Assert.IsTrue(res.IdleDisposeImmediate, "Idle session Dispose must release immediately.");
+            Assert.IsTrue(res.DisposeSucceededWhileWorkerHeldExecGate);
+            Assert.IsTrue(res.ReleasedAfterDisposeInHandoffWindow, "Dispose during worker state-exit handoff must claim and release native resources.");
+            Assert.IsTrue(res.DrainedAfterDisposeInHandoffWindow, "WaitForNativeDrainAsync must report drained=true.");
+            Assert.AreEqual(1, res.ReleaseSessionCallCount, "Repeated Dispose must still release native resources exactly once.");
+            Assert.IsTrue(res.RepeatedDisposeClean);
+        }
+
+        [Test]
+        public void GameBootstrapper_FirstWindowFallbackAndPreSubmitInvalidation_ReportExactFirstWindowAndDenominators()
+        {
+            var rounds = new System.Collections.Generic.List<GameBootstrapper.L1VerifyRoundRecord>
+            {
+                new GameBootstrapper.L1VerifyRoundRecord
+                {
+                    RoundIndex = 1,
+                    RoomId = "r1",
+                    RoundId = "r1-round1",
+                    RoomClosedCleanly = true,
+                    SessionDisposed = true,
+                    RoomOpenToReadyMs = 150.0,
+                    Diagnostics = new LocalLiteL1RoomDiagnosticsSnapshot
+                    {
+                        L1Loaded = true,
+                        ColdTotalMs = 30.0,
+                        Warmup5SamplesMs = 2.5
+                    }
+                }
+            };
+
+            var samples = new System.Collections.Generic.List<LocalLiteL1TimingSample>
+            {
+                new LocalLiteL1TimingSample
+                {
+                    RoundId = "r1-round1",
+                    Seat = 1,
+                    Phase = "CheatWindow",
+                    StateVersion = 1,
+                    DecisionId = "d-1",
+                    RequestId = "local-ai-1",
+                    PolicyKind = "fallback",
+                    IsFallback = true,
+                    IsSoftTimeout = true,
+                    ReasonCode = "SOFT_TIMEOUT",
+                    AuthoritativeAccepted = true,
+                    ReceiptStatus = "Applied",
+                    FrozenToSelectedCandidateMs = 58.2757,
+                    TotalWindowWallMs = 139.9514,
+                    HasEffectiveDeadline = true,
+                    EffectiveDeadlineMillis = 23652,
+                    SubmitStartClockMs = 788,
+                    SubmitCompleteClockMs = 804,
+                    CommitDeadlineMarginMs = 22864,
+                    AcceptDeadlineMarginMs = 22848,
+                    SubmittedToActor = true
+                },
+                new LocalLiteL1TimingSample
+                {
+                    RoundId = "r1-round1",
+                    Seat = 3,
+                    Phase = "ResponseWindow",
+                    StateVersion = 2,
+                    DecisionId = "d-2",
+                    RequestId = "local-ai-2",
+                    PolicyKind = "model",
+                    AuthoritativeAccepted = true,
+                    ReceiptStatus = "Applied",
+                    FrozenToSelectedCandidateMs = 2.7541,
+                    TotalWindowWallMs = 52.1285,
+                    HasEffectiveDeadline = true,
+                    EffectiveDeadlineMillis = 23837,
+                    SubmitStartClockMs = 867,
+                    SubmitCompleteClockMs = 896,
+                    CommitDeadlineMarginMs = 22970,
+                    AcceptDeadlineMarginMs = 22941,
+                    SubmittedToActor = true
+                },
+                new LocalLiteL1TimingSample
+                {
+                    RoundId = "r1-round1",
+                    Seat = 2,
+                    Phase = "ResponseWindow",
+                    StateVersion = 43,
+                    DecisionId = "d-43",
+                    RequestId = "local-ai-29",
+                    PolicyKind = "model",
+                    ReasonCode = "STALE_STATE_VERSION",
+                    AuthoritativeAccepted = false,
+                    ReceiptStatus = "Rejected",
+                    FrozenToSelectedCandidateMs = 1.2035,
+                    PreSubmitPersistMs = 31.8303,
+                    RevalidateMs = 0.5107,
+                    AuthoritativeSubmitMs = 0.0,
+                    TotalWindowWallMs = 38.6583,
+                    HasEffectiveDeadline = true,
+                    EffectiveDeadlineMillis = 45559,
+                    SubmittedToActor = false
+                },
+                new LocalLiteL1TimingSample
+                {
+                    RoundId = "r1-round1",
+                    Seat = 0,
+                    Phase = "TurnDiscard",
+                    StateVersion = 50,
+                    DecisionId = "d-50",
+                    RequestId = "local-ai-30",
+                    PolicyKind = "model",
+                    ReasonCode = "ACTOR_REJECTED_TEST",
+                    AuthoritativeAccepted = false,
+                    ReceiptStatus = "Rejected",
+                    FrozenToSelectedCandidateMs = 1.5,
+                    AuthoritativeSubmitMs = 5.0,
+                    TotalWindowWallMs = 10.0,
+                    HasEffectiveDeadline = true,
+                    EffectiveDeadlineMillis = 10000,
+                    SubmitStartClockMs = 800,
+                    SubmitCompleteClockMs = 900,
+                    CommitDeadlineMarginMs = 9200,
+                    AcceptDeadlineMarginMs = 9100,
+                    SubmittedToActor = true
+                }
+            };
+
+            string json = GameBootstrapper.BuildLocalLiteL1VerifyJson(
+                string.Empty,
+                1,
+                new AppConfig { localLiteMode = true, enableLocalLiteL1 = true },
+                rounds,
+                samples,
+                new[] { 11.1 },
+                0,
+                0,
+                0,
+                0);
+
+            StringAssert.Contains("\"req1FrozenToCandidateMs\":58.2757", json);
+            StringAssert.Contains("\"req1TotalWindowWallMs\":139.9514", json);
+            StringAssert.Contains("\"firstWindow\":{\"roundId\":\"r1-round1\",\"seat\":1,\"phase\":\"CheatWindow\",\"stateVersion\":1,\"decisionId\":\"d-1\",\"requestId\":\"local-ai-1\",\"policyKind\":\"fallback\"", json);
+            StringAssert.Contains("\"modelSelectedCount\":3,\"modelAuthoritativeAcceptedCount\":1,\"fallbackCount\":1,\"fallbackAcceptedCount\":1,\"basicCount\":0,\"basicAcceptedCount\":0,\"otherPolicyCount\":0,\"preSubmitInvalidatedCount\":1,\"submittedRejectedCount\":1,\"rejectedCount\":1,\"nonAcceptedCount\":2", json);
+            // ModelPostFirst includes local-ai-2, local-ai-29, local-ai-30 (all 3 model samples after allSamples[0]),
+            // NEVER dropping local-ai-29 (STALE_STATE_VERSION) or skipping local-ai-2.
+            StringAssert.Contains("\"frozenToCandidateModelAllStats\":{\"count\":3,\"minMs\":1.2035", json);
+            StringAssert.Contains("\"frozenToCandidateModelPostFirstStats\":{\"count\":3,\"minMs\":1.2035", json);
+            StringAssert.Contains("\"frozenToCandidateAllWindowsPostFirstStats\":{\"count\":3,\"minMs\":1.2035", json);
+            // Accepted margin stats exclude the unaccepted submitted attempt (9100 ms); rejected attempt is accounted separately.
+            StringAssert.Contains("\"deadlineAllCommittedCount\":3,\"deadlineAllAcceptedCount\":2,\"deadlineModelAcceptedCount\":1,\"deadlineAttemptRejectedCount\":1", json);
+            StringAssert.Contains("\"acceptDeadlineMarginAllStats\":{\"count\":2,\"minMs\":22848", json);
+            StringAssert.Contains("\"attemptDeadlineMarginRejectedStats\":{\"count\":1,\"minMs\":9100", json);
         }
     }
 }

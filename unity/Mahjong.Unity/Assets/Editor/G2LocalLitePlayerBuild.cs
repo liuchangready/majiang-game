@@ -95,9 +95,36 @@ public static class G2LocalLitePlayerBuild
         bool createdResourcesSub = false;
         var ownedFiles = new System.Collections.Generic.List<string>();
         bool needAssetRefresh = false;
+        const string OrtPluginAssetPath = "Assets/Plugins/OnnxRuntime/x86_64/onnxruntime.dll";
+        const string OrtLicenseAssetPath = "Assets/Plugins/OnnxRuntime/LICENSE";
+        const string OrtNoticesAssetPath = "Assets/Plugins/OnnxRuntime/ThirdPartyNotices.txt";
+        PluginImporter? ortPluginImporter = AssetImporter.GetAtPath(OrtPluginAssetPath) as PluginImporter;
+        bool ortPluginToggled = false;
+        bool ortOriginalWin64Compat = false;
+        bool desiredWin64Compat = includeL1 || !String.IsNullOrWhiteSpace(Arg("-m205-sentis-resource-dir"));
+        string pendingMarkerRecord = String.Empty;
+        Exception? primaryError = null;
+        Exception? cleanupError = null;
 
         try
         {
+            if (ortPluginImporter != null)
+            {
+                ortOriginalWin64Compat = ortPluginImporter.GetCompatibleWithPlatform(BuildTarget.StandaloneWindows64);
+                if (ortOriginalWin64Compat != desiredWin64Compat)
+                {
+                    ortPluginToggled = true;
+                    ortPluginImporter.SetCompatibleWithPlatform(BuildTarget.StandaloneWindows64, desiredWin64Compat);
+                    if (String.Equals(injectFailStage, "before-ort-toggle-reimport", StringComparison.Ordinal))
+                        throw new IOException("INJECTED_BUILD_FAIL_BEFORE_ORT_TOGGLE_REIMPORT");
+                    ortPluginImporter.SaveAndReimport();
+                    if (String.Equals(injectFailStage, "after-ort-toggle-reimport", StringComparison.Ordinal) ||
+                        String.Equals(injectFailStage, "after-ort-toggle-and-restore-fail", StringComparison.Ordinal))
+                    {
+                        throw new IOException("INJECTED_BUILD_FAIL_AFTER_ORT_TOGGLE_REIMPORT");
+                    }
+                }
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(output)!);
             Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
             if (!Directory.Exists(streaming))
@@ -227,33 +254,95 @@ public static class G2LocalLitePlayerBuild
                 throw new InvalidOperationException("Lite Player build failed: result=" + report.summary.result +
                     " errors=" + report.summary.totalErrors + " details=" + report.SummarizeErrors());
 
+            string playerDataDir = Path.Combine(
+                Path.GetDirectoryName(output)!,
+                Path.GetFileNameWithoutExtension(output) + "_Data");
+            string playerX64PluginsDir = Path.Combine(playerDataDir, "Plugins", "x86_64");
+            if (desiredWin64Compat)
+            {
+                string srcLicense = Path.Combine(project, OrtLicenseAssetPath.Replace('/', Path.DirectorySeparatorChar));
+                string srcNotices = Path.Combine(project, OrtNoticesAssetPath.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(srcLicense))
+                    throw new FileNotFoundException("ONNX Runtime LICENSE missing from repository.", srcLicense);
+                if (!File.Exists(srcNotices))
+                    throw new FileNotFoundException("ONNX Runtime ThirdPartyNotices.txt missing from repository.", srcNotices);
+                if (!File.Exists(Path.Combine(playerX64PluginsDir, "onnxruntime.dll")))
+                    throw new FileNotFoundException("onnxruntime.dll was not bundled into L1 Player plugins.", playerX64PluginsDir);
+                File.Copy(srcLicense, Path.Combine(playerX64PluginsDir, "LICENSE"), overwrite: true);
+                File.Copy(srcNotices, Path.Combine(playerX64PluginsDir, "ThirdPartyNotices.txt"), overwrite: true);
+            }
+
             if (String.Equals(injectFailStage, "before-marker", StringComparison.Ordinal))
                 throw new IOException("INJECTED_BUILD_FAIL_BEFORE_MARKER");
 
             string exeSha = Sha256(output);
             string buildIdentity = Sha256(Encoding.UTF8.GetBytes(identity + "\n" + exeSha + "\n" + String.Join("\n", scenes)));
-            string record = "{\"result\":\"" + report.summary.result + "\",\"target\":\"StandaloneWindows64\",\"errors\":" +
+            pendingMarkerRecord = "{\"result\":\"" + report.summary.result + "\",\"target\":\"StandaloneWindows64\",\"errors\":" +
                 report.summary.totalErrors + ",\"bytes\":" + new FileInfo(output).Length + ",\"outputSha256\":\"" + exeSha +
                 "\",\"buildIdentity\":\"" + buildIdentity + "\",\"sourceHead\":\"" + source + "\",\"worktreeDiffSha256\":\"" +
                 diff + "\"" + l1JsonFields + ",\"scenes\":[\"" + String.Join("\",\"", scenes) + "\"]}";
-            using (var stream = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
-            {
-                byte[] bytes = new UTF8Encoding(false).GetBytes(record + "\n");
-                stream.Write(bytes, 0, bytes.Length);
-                stream.Flush(true);
-            }
+        }
+        catch (Exception ex)
+        {
+            primaryError = ex;
         }
         finally
         {
-            for (int i = ownedFiles.Count - 1; i >= 0; i--)
-                DeleteFileAndMeta(ownedFiles[i]);
-            if (createdStreamingSub) DeleteEmptyDirAndMeta(streamingSub);
-            if (createdResourcesSub) DeleteEmptyDirAndMeta(resourcesSub);
-            if (needAssetRefresh) AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
-            if (createdStreamingRoot) DeleteEmptyDirAndMeta(streaming);
-            if (createdResourcesRoot) DeleteEmptyDirAndMeta(resourcesRoot);
-            if (createdStreamingRoot || createdResourcesRoot || createdStreamingSub || createdResourcesSub)
-                AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+            if (ortPluginToggled && ortPluginImporter != null)
+            {
+                try
+                {
+                    if (String.Equals(injectFailStage, "during-ort-restore-reimport", StringComparison.Ordinal) ||
+                        String.Equals(injectFailStage, "after-ort-toggle-and-restore-fail", StringComparison.Ordinal))
+                    {
+                        throw new IOException("INJECTED_BUILD_FAIL_DURING_ORT_RESTORE_REIMPORT");
+                    }
+                    ortPluginImporter.SetCompatibleWithPlatform(BuildTarget.StandaloneWindows64, ortOriginalWin64Compat);
+                    ortPluginImporter.SaveAndReimport();
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogError("ORT_IMPORTER_RESTORE_FAILED_RESIDUAL: " + OrtPluginAssetPath +
+                        " could not be reverted to compat=" + ortOriginalWin64Compat + ": " + ex.Message);
+                    cleanupError = ex;
+                }
+            }
+            try
+            {
+                for (int i = ownedFiles.Count - 1; i >= 0; i--)
+                    DeleteFileAndMeta(ownedFiles[i]);
+                if (createdStreamingSub) DeleteEmptyDirAndMeta(streamingSub);
+                if (createdResourcesSub) DeleteEmptyDirAndMeta(resourcesSub);
+                if (needAssetRefresh) AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+                if (createdStreamingRoot) DeleteEmptyDirAndMeta(streaming);
+                if (createdResourcesRoot) DeleteEmptyDirAndMeta(resourcesRoot);
+                if (createdStreamingRoot || createdResourcesRoot || createdStreamingSub || createdResourcesSub)
+                    AssetDatabase.Refresh(ImportAssetOptions.ForceSynchronousImport);
+            }
+            catch (Exception ex)
+            {
+                cleanupError = cleanupError == null ? ex : new AggregateException(cleanupError, ex);
+            }
+        }
+
+        if (primaryError != null && cleanupError != null)
+        {
+            throw new AggregateException("Lite build failed and cleanup/restore also failed.", primaryError, cleanupError);
+        }
+        if (primaryError != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primaryError).Throw();
+        }
+        if (cleanupError != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupError).Throw();
+        }
+
+        using (var stream = new FileStream(marker, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+        {
+            byte[] bytes = new UTF8Encoding(false).GetBytes(pendingMarkerRecord + "\n");
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush(true);
         }
     }
 
