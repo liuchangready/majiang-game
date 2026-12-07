@@ -469,7 +469,14 @@ namespace Mahjong.LocalHost
             double revalidateMs,
             double authoritativeSubmitMs,
             double postSubmitPersistMs,
-            double totalWindowWallMs)
+            double totalWindowWallMs,
+            bool hasEffectiveDeadline = false,
+            long? effectiveDeadlineMillis = null,
+            long? submitStartClockMs = null,
+            long? submitCompleteClockMs = null,
+            long? commitDeadlineMarginMs = null,
+            long? acceptDeadlineMarginMs = null,
+            bool submittedToActor = false)
         {
             RoundId = roundId ?? string.Empty;
             Seat = seat;
@@ -497,6 +504,13 @@ namespace Mahjong.LocalHost
             AuthoritativeSubmitMs = authoritativeSubmitMs;
             PostSubmitPersistMs = postSubmitPersistMs;
             TotalWindowWallMs = totalWindowWallMs;
+            HasEffectiveDeadline = hasEffectiveDeadline;
+            EffectiveDeadlineMillis = effectiveDeadlineMillis;
+            SubmitStartClockMs = submitStartClockMs;
+            SubmitCompleteClockMs = submitCompleteClockMs;
+            CommitDeadlineMarginMs = commitDeadlineMarginMs;
+            AcceptDeadlineMarginMs = acceptDeadlineMarginMs;
+            SubmittedToActor = submittedToActor;
         }
 
         public string RoundId { get; }
@@ -525,6 +539,13 @@ namespace Mahjong.LocalHost
         public double AuthoritativeSubmitMs { get; }
         public double PostSubmitPersistMs { get; }
         public double TotalWindowWallMs { get; }
+        public bool HasEffectiveDeadline { get; }
+        public long? EffectiveDeadlineMillis { get; }
+        public long? SubmitStartClockMs { get; }
+        public long? SubmitCompleteClockMs { get; }
+        public long? CommitDeadlineMarginMs { get; }
+        public long? AcceptDeadlineMarginMs { get; }
+        public bool SubmittedToActor { get; }
     }
 
     /// <summary>Receives sanitized per-window AI latency measurements.</summary>

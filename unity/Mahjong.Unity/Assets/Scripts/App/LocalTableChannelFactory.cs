@@ -384,9 +384,13 @@ namespace Mahjong.Unity.App
                 await close.ConfigureAwait(false);
                 LocalLiteL1LoadResult? l1ToDispose = SnapshotActiveRoomL1DiagnosticsLocked(room);
                 await DisposeL1OnMainThreadAsync(l1ToDispose).ConfigureAwait(false);
-                if (l1ToDispose != null && _lastRoomL1Diagnostics != null)
+                if (l1ToDispose != null)
                 {
-                    _lastRoomL1Diagnostics.SessionDisposed = l1ToDispose.IsSessionDisposed;
+                    await l1ToDispose.WaitForNativeDrainAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false);
+                    if (_lastRoomL1Diagnostics != null)
+                    {
+                        _lastRoomL1Diagnostics.SessionDisposed = l1ToDispose.IsSessionDisposed;
+                    }
                 }
                 _room = null;
                 _roomCloseTask = null;
@@ -549,6 +553,7 @@ namespace Mahjong.Unity.App
                         AllowFaultInjection = _config.localLiteValidationMode,
                         InjectTimeoutCount = _config.localLiteValidationMode ? _config.localLiteL1InjectTimeoutCount : 0,
                         InjectTimeoutDelayMs = _config.localLiteValidationMode ? _config.localLiteL1InjectTimeoutDelayMs : 0,
+                        BackendPreference = _config.localLiteL1Backend ?? string.Empty,
 #if UNITY_EDITOR
                         StreamingAssetsRootOverrideForTest = L1StreamingAssetsRootOverrideForTest,
 #endif
