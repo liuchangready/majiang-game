@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.LocalHost;
+using Mahjong.Unity.AiPreflight;
 using Mahjong.Unity.Platform;
 
 namespace Mahjong.Unity.App
@@ -97,11 +98,18 @@ namespace Mahjong.Unity.App
         private readonly string _saveDirectory;
         private readonly string _outboxRoot;
         private readonly bool _localLiteMode;
+        private readonly AppConfig _config;
+        private readonly SynchronizationContext? _unitySyncContext;
+        private readonly int _mainThreadId;
         private readonly TimeSpan _leaseDuration;
 #if UNITY_EDITOR
         private readonly Func<ITableChannel, ITableChannel>? _channelDecoratorForTest;
         private readonly Func<Func<Task>, Task>? _roomDisposeForTest;
         public string? LiteFixtureRoundIdForTest { get; set; }
+        public Action? OnAfterL1LoadedBeforePublishForTest { get; set; }
+        public int L1SessionCreateCountForTest { get; private set; }
+        public int L1SessionDisposeCountForTest { get; private set; }
+        public string? L1StreamingAssetsRootOverrideForTest { get; set; }
 
         public async Task<(string StateVersion, string Audit)> ReadPhysicalAuditForTestAsync(CancellationToken cancellationToken)
         {
@@ -116,9 +124,15 @@ namespace Mahjong.Unity.App
 
         private LocalMatchCoordinator? _match;
         private LocalTableRoom? _room;
+        private LocalLiteL1LoadResult? _activeRoomL1;
+        private LocalLiteL1TelemetryCollector? _activeRoomTelemetry;
+        private LocalLiteL1RoomDiagnosticsSnapshot? _lastRoomL1Diagnostics;
+        private LocalLiteL1TimingSample[] _lastRoomTimingSamples = Array.Empty<LocalLiteL1TimingSample>();
         private Task? _roomCloseTask;
         private string? _nextScenario;
         private string _nextCharacterId = "player";
+        private int _seededRoomSequence;
+        private ulong? _nextRoundSeed;
 
         public LocalTableChannelFactory(
             AppConfig config,
@@ -142,6 +156,9 @@ namespace Mahjong.Unity.App
             _saveDirectory = paths.LocalSaveDirectory;
             _outboxRoot = paths.OutboxDirectory;
             _localLiteMode = config.localLiteMode;
+            _config = config;
+            _unitySyncContext = SynchronizationContext.Current;
+            _mainThreadId = Thread.CurrentThread.ManagedThreadId;
             _leaseDuration = leaseDuration ?? TimeSpan.FromMinutes(10);
 #if UNITY_EDITOR
             _channelDecoratorForTest = channelDecoratorForTest;
@@ -365,11 +382,64 @@ namespace Mahjong.Unity.App
                 if (!ReferenceEquals(completed, close))
                     throw new TimeoutException("Local room shutdown exceeded 3000 ms; the host remains quarantined.");
                 await close.ConfigureAwait(false);
+                LocalLiteL1LoadResult? l1ToDispose = SnapshotActiveRoomL1DiagnosticsLocked(room);
+                await DisposeL1OnMainThreadAsync(l1ToDispose).ConfigureAwait(false);
+                if (l1ToDispose != null)
+                {
+                    await l1ToDispose.WaitForNativeDrainAsync(TimeSpan.FromMilliseconds(200)).ConfigureAwait(false);
+                    if (_lastRoomL1Diagnostics != null)
+                    {
+                        _lastRoomL1Diagnostics.SessionDisposed = l1ToDispose.IsSessionDisposed;
+                    }
+                }
                 _room = null;
                 _roomCloseTask = null;
             }
             finally { _roomGate.Release(); }
         }
+
+        private LocalLiteL1LoadResult? SnapshotActiveRoomL1DiagnosticsLocked(LocalTableRoom room)
+        {
+            LocalLiteL1LoadResult? l1ToDispose = _activeRoomL1;
+            if (_activeRoomL1 != null || _activeRoomTelemetry != null || _localLiteMode)
+            {
+                LocalLiteL1RoomDiagnosticsSnapshot snap = LocalLiteL1Runtime.CaptureRoomDiagnostics(
+                    room,
+                    _activeRoomL1,
+                    _activeRoomTelemetry);
+                LocalLiteL1TimingSample[] samples = _activeRoomTelemetry != null
+                    ? _activeRoomTelemetry.SnapshotTimings()
+                    : Array.Empty<LocalLiteL1TimingSample>();
+                _lastRoomL1Diagnostics = snap;
+                _lastRoomTimingSamples = samples;
+            }
+            _activeRoomL1 = null;
+            _activeRoomTelemetry = null;
+            return l1ToDispose;
+        }
+
+        public LocalLiteL1RoomDiagnosticsSnapshot GetActiveOrLastL1Diagnostics()
+        {
+            LocalTableRoom? room = Volatile.Read(ref _room);
+            if (room != null)
+            {
+                return LocalLiteL1Runtime.CaptureRoomDiagnostics(room, _activeRoomL1, _activeRoomTelemetry);
+            }
+            return _lastRoomL1Diagnostics ?? new LocalLiteL1RoomDiagnosticsSnapshot();
+        }
+
+        public LocalLiteL1TimingSample[] GetActiveOrLastL1TimingSamples()
+        {
+            LocalLiteL1TelemetryCollector? collector = Volatile.Read(ref _activeRoomTelemetry);
+            if (collector != null)
+            {
+                return collector.SnapshotTimings();
+            }
+            return _lastRoomTimingSamples;
+        }
+
+        public Task<LocalLiteL1ConservationSnapshot> CaptureRoundConservationAsync(CancellationToken cancellationToken) =>
+            LocalLiteL1Runtime.CaptureRoundConservationAsync(_saveDirectory, cancellationToken);
 
         private Task BeginRoomDisposeAsync(LocalTableRoom room)
         {
@@ -394,6 +464,15 @@ namespace Mahjong.Unity.App
                 if (_room != null)
                     throw new InvalidOperationException("The previous local room is still open; refusing to create a second host.");
                 Interlocked.Exchange(ref _playerActionScenario, null);
+                if (_config.localLiteValidationMode && _config.hasLocalLiteSeed)
+                {
+                    int seq = Interlocked.Increment(ref _seededRoomSequence);
+                    _nextRoundSeed = _config.localLiteSeed + (ulong)(seq - 1);
+                }
+                else
+                {
+                    _nextRoundSeed = null;
+                }
                 _roomId = "local-lite-" + Guid.NewGuid().ToString("N");
                 _nextScenario = scenarioId;
                 _nextCharacterId = characterId;
@@ -444,10 +523,176 @@ namespace Mahjong.Unity.App
                     }
                 }
                 cancellationToken.ThrowIfCancellationRequested();
+                ulong? roundSeed = (_localLiteMode && _config.localLiteValidationMode)
+                    ? (_nextRoundSeed ?? (_config.hasLocalLiteSeed ? _config.localLiteSeed : (ulong?)null))
+                    : (ulong?)null;
+                if (roundSeed.HasValue)
+                {
+                    options.Environment = LocalHostEnvironment.CreateSeeded(roundSeed.Value);
+                    options.Ai.Seed = roundSeed.Value;
+                }
+
+                LocalLiteL1LoadResult? l1Result = null;
+                LocalLiteL1TelemetryCollector? telemetryCollector = null;
+                bool requireTrustedBinding = _config.localLiteRequireTrustedBinding;
+#if !UNITY_EDITOR
+                requireTrustedBinding = true;
+#endif
+                if (_localLiteMode && _config.enableLocalLiteL1)
+                {
+                    var l1Config = new LocalLiteL1Config
+                    {
+                        Enabled = true,
+                        ResourceDirectory = string.IsNullOrWhiteSpace(_config.localLiteL1ModelDir)
+                            ? "LocalLiteL1"
+                            : _config.localLiteL1ModelDir!,
+                        ExpectedModelVersion = _config.localLiteL1ExpectedModelVersion,
+                        MaxSoftBudgetMs = _config.localLiteL1MaxSoftBudgetMs > 0.0 ? _config.localLiteL1MaxSoftBudgetMs : 30.0,
+                        SubmitReserveMs = _config.localLiteL1SubmitReserveMs >= 0.0 ? _config.localLiteL1SubmitReserveMs : 22.0,
+                        MinRemainingMsForInference = _config.localLiteL1MinRemainingMs >= 0L ? _config.localLiteL1MinRemainingMs : 15L,
+                        AllowFaultInjection = _config.localLiteValidationMode,
+                        InjectTimeoutCount = _config.localLiteValidationMode ? _config.localLiteL1InjectTimeoutCount : 0,
+                        InjectTimeoutDelayMs = _config.localLiteValidationMode ? _config.localLiteL1InjectTimeoutDelayMs : 0,
+                        BackendPreference = _config.localLiteL1Backend ?? string.Empty,
+#if UNITY_EDITOR
+                        StreamingAssetsRootOverrideForTest = L1StreamingAssetsRootOverrideForTest,
+#endif
+                        RequireTrustedBinding = requireTrustedBinding
+                    };
+                    l1Result = await LoadLocalLiteL1OnMainThreadAsync(l1Config, cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        telemetryCollector = LocalLiteL1Runtime.CreateTelemetryCollector();
+                        l1Result.ConfigureHostOptions(options, telemetryCollector, roundSeed);
+                        _room = await LocalTableHost.OpenRoomAsync(options, cancellationToken).ConfigureAwait(false);
+                        _activeRoomL1 = l1Result;
+                        _activeRoomTelemetry = telemetryCollector;
+                        return _room;
+                    }
+                    catch
+                    {
+                        await DisposeL1OnMainThreadAsync(l1Result).ConfigureAwait(false);
+                        throw;
+                    }
+                }
+                else if (_localLiteMode && _config.localLiteValidationMode && _config.localLiteCaptureTelemetry)
+                {
+                    telemetryCollector = LocalLiteL1Runtime.CreateTelemetryCollector();
+                    options.AiDecisionObserver = telemetryCollector;
+                    options.AiTimingObserver = telemetryCollector;
+                }
+
                 _room = await LocalTableHost.OpenRoomAsync(options, cancellationToken).ConfigureAwait(false);
+                _activeRoomL1 = null;
+                _activeRoomTelemetry = telemetryCollector;
                 return _room;
             }
             finally { _roomGate.Release(); }
+        }
+
+        private Task<LocalLiteL1LoadResult> LoadLocalLiteL1OnMainThreadAsync(
+            LocalLiteL1Config config,
+            CancellationToken cancellationToken)
+        {
+            if (Thread.CurrentThread.ManagedThreadId == _mainThreadId || _unitySyncContext == null)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                LocalLiteL1LoadResult inlineResult = LocalLiteL1Runtime.LoadAndWarmup(config);
+#if UNITY_EDITOR
+                if (inlineResult.Loaded) L1SessionCreateCountForTest++;
+                OnAfterL1LoadedBeforePublishForTest?.Invoke();
+#endif
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    DisposeLoadedL1(inlineResult);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+                return Task.FromResult(inlineResult);
+            }
+
+            var tcs = new TaskCompletionSource<LocalLiteL1LoadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationTokenRegistration reg = default;
+            if (cancellationToken.CanBeCanceled)
+            {
+                reg = cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
+            }
+
+            _unitySyncContext.Post(_ =>
+            {
+                LocalLiteL1LoadResult? created = null;
+                try
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        tcs.TrySetCanceled(cancellationToken);
+                        return;
+                    }
+
+                    created = LocalLiteL1Runtime.LoadAndWarmup(config);
+#if UNITY_EDITOR
+                    if (created.Loaded) L1SessionCreateCountForTest++;
+                    OnAfterL1LoadedBeforePublishForTest?.Invoke();
+#endif
+                    if (cancellationToken.IsCancellationRequested || !tcs.TrySetResult(created))
+                    {
+                        DisposeLoadedL1(created);
+                        tcs.TrySetCanceled(cancellationToken);
+                        return;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    DisposeLoadedL1(created);
+                    tcs.TrySetException(ex);
+                }
+                finally
+                {
+                    reg.Dispose();
+                }
+            }, null);
+            return tcs.Task;
+        }
+
+        private void DisposeLoadedL1(LocalLiteL1LoadResult? l1Result)
+        {
+            if (l1Result == null) return;
+            bool wasLoadedAndNotDisposed = l1Result.Loaded && !l1Result.IsSessionDisposed;
+            l1Result.Dispose();
+#if UNITY_EDITOR
+            if (wasLoadedAndNotDisposed && l1Result.IsSessionDisposed)
+            {
+                L1SessionDisposeCountForTest++;
+            }
+#endif
+        }
+
+        private Task DisposeL1OnMainThreadAsync(LocalLiteL1LoadResult? l1Result)
+        {
+            if (l1Result == null)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (Thread.CurrentThread.ManagedThreadId == _mainThreadId || _unitySyncContext == null)
+            {
+                DisposeLoadedL1(l1Result);
+                return Task.CompletedTask;
+            }
+
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _unitySyncContext.Post(_ =>
+            {
+                try
+                {
+                    DisposeLoadedL1(l1Result);
+                    tcs.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            }, null);
+            return tcs.Task;
         }
 
         private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;

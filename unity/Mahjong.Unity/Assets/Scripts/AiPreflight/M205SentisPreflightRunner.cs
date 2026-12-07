@@ -67,6 +67,7 @@ namespace Mahjong.Unity.AiPreflight
         public bool Passed;
         public string FailureReason;
         public string EnvironmentMode;
+        public string Backend;
         public string ResourceDirectory;
         public string ModelId;
         public string ModelPurpose;
@@ -534,8 +535,37 @@ namespace Mahjong.Unity.AiPreflight
                 throw new InvalidOperationException("Mahjong.Ai assembly must remain pure managed.");
             }
 
-            using var session = new SentisModelInferenceSession(modelAsset, modelVersion);
-            double coldTotalMs = resourcesLoadMs + session.Inspection.ModelLoadMs + session.Inspection.WorkerCreateMs;
+            ITimedModelInferenceSession session;
+            double coldModelLoadMs;
+            double coldWorkerCreateMs;
+            string backendLabel;
+            int layerCount = 0;
+            List<string> uniqueOperators = new List<string>();
+            if (IsOrtPreflightRequested())
+            {
+                long tOrt0 = Stopwatch.GetTimestamp();
+                var ortSession = new OrtModelInferenceSession(
+                    onnxBytes,
+                    modelVersion,
+                    SentisModelInferenceSession.ComputeModelFingerprint(modelAsset));
+                coldModelLoadMs = (Stopwatch.GetTimestamp() - tOrt0) * 1000.0 / Stopwatch.Frequency;
+                coldWorkerCreateMs = 0.0;
+                backendLabel = $"Microsoft.ML.OnnxRuntime {ortSession.RuntimeVersion} CPUExecutionProvider (IntraOp=1)";
+                session = ortSession;
+            }
+            else
+            {
+                var sentisSession = new SentisModelInferenceSession(modelAsset, modelVersion);
+                coldModelLoadMs = sentisSession.Inspection.ModelLoadMs;
+                coldWorkerCreateMs = sentisSession.Inspection.WorkerCreateMs;
+                backendLabel = "Unity.InferenceEngine (Sentis 2.4.1) BackendType.CPU";
+                layerCount = sentisSession.Inspection.LayerCount;
+                uniqueOperators = new List<string>(sentisSession.Inspection.UniqueOperators);
+                session = sentisSession;
+            }
+            using (session)
+            {
+            double coldTotalMs = resourcesLoadMs + coldModelLoadMs + coldWorkerCreateMs;
 
             // 2. Build all 14 contract samples via production AiFeatureEncoder
             var refById = new Dictionary<string, JsonNode>(StringComparer.Ordinal);
@@ -1048,9 +1078,10 @@ namespace Mahjong.Unity.AiPreflight
                         ColdResourcesLoadMs = resourcesLoadMs,
                         ColdFixtureParseMs = fixtureParseMs,
                         ColdIdentityVerifyMs = identityVerifyMs,
-                        ColdModelLoadMs = session.Inspection.ModelLoadMs,
-                        ColdWorkerCreateMs = session.Inspection.WorkerCreateMs,
+                        ColdModelLoadMs = coldModelLoadMs,
+                        ColdWorkerCreateMs = coldWorkerCreateMs,
                         ColdTotalMs = coldTotalMs,
+                        Backend = backendLabel,
                         Warmup5SamplesMs = warmup5Ms,
                         SchedulerBenchmarkEnabled = runSchedulerBenchmark,
                         ForwardStats = forwardStats,
@@ -1058,8 +1089,8 @@ namespace Mahjong.Unity.AiPreflight
                         SchedulerStats = schedulerStats,
                         ValidSampleCount = validCases.Length,
                         BoundaryNegativeCount = cases.Count - validCases.Length,
-                        LayerCount = session.Inspection.LayerCount,
-                        UniqueOperators = new List<string>(session.Inspection.UniqueOperators),
+                        LayerCount = layerCount,
+                        UniqueOperators = uniqueOperators,
                         LiveLocalHostPassed = liveHostPassed,
                         LiveLocalHostWallAssigned = liveWallAssigned,
                         LiveLocalHostSeat0TotalWindows = liveSeat0TotalWindows,
@@ -1072,6 +1103,7 @@ namespace Mahjong.Unity.AiPreflight
                         Samples = sampleReports
                     };
                 }
+            }
             }
         }
 
@@ -1117,7 +1149,7 @@ namespace Mahjong.Unity.AiPreflight
             sb.AppendLine($"  \"device_model\": {M205SentisJson.EscapeString(SystemInfo.deviceModel)},");
             sb.AppendLine($"  \"processor_type\": {M205SentisJson.EscapeString(SystemInfo.processorType)},");
             sb.AppendLine($"  \"processor_count\": {SystemInfo.processorCount},");
-            sb.AppendLine($"  \"backend\": \"Unity.InferenceEngine (Sentis 2.4.1) BackendType.CPU\",");
+            sb.AppendLine($"  \"backend\": {M205SentisJson.EscapeString(string.IsNullOrEmpty(summary.Backend) ? "Unity.InferenceEngine (Sentis 2.4.1) BackendType.CPU" : summary.Backend)},");
             sb.AppendLine($"  \"mahjong_ai_pure_managed\": true,");
             sb.AppendLine($"  \"global_max_abs_diff\": {summary.GlobalMaxAbsDiff.ToString("G9", CultureInfo.InvariantCulture)},");
             sb.AppendLine($"  \"pair01_bit_identical\": {(summary.Pair01BitIdentical ? "true" : "false")},");
@@ -1327,8 +1359,23 @@ namespace Mahjong.Unity.AiPreflight
                 throw new InvalidOperationException("Model-reference candidate verifier accepted a wrong canonical slot.");
         }
 
+        private static bool IsOrtPreflightRequested()
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], "-m205-backend", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(args[i + 1], "ort", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static async Task VerifyM203SchedulerAsync(
-            SentisModelInferenceSession session,
+            ITimedModelInferenceSession session,
             SampleCaseData[] validCases,
             bool runAsyncSoftTimeoutAndInvalidation)
         {
@@ -1432,7 +1479,7 @@ namespace Mahjong.Unity.AiPreflight
         }
 
         private static async Task<M205LatencyStats> BenchmarkSchedulerEvaluateAsync(
-            SentisModelInferenceSession session,
+            ITimedModelInferenceSession session,
             SampleCaseData[] validCases,
             int benchmarkIterations,
             AllocCounterProbe allocProbe)
@@ -1532,7 +1579,7 @@ namespace Mahjong.Unity.AiPreflight
         }
 
         private static async Task<(int WallAssigned, int Seat0TotalWindows, int Seat0ModelAccepted, int Seat0Fallback, int Seat0SoftTimeout, int Seat0AuthTimeout, int Seat0Rejected)>
-            VerifyLiveLocalHostAsync(SentisModelInferenceSession session)
+            VerifyLiveLocalHostAsync(ITimedModelInferenceSession session)
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "m205-sentis-host-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);

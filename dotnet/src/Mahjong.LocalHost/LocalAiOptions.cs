@@ -87,6 +87,18 @@ namespace Mahjong.LocalHost
         public IModelInferenceSession? ModelSession { get; set; }
 
         /// <summary>
+        /// Optional expected model version tag applied when <see cref="SeatProfiles"/> is null
+        /// and <see cref="ProfileId"/> is <see cref="LocalAiProfiles.ModelInference"/>.
+        /// </summary>
+        public string? ModelVersion { get; set; }
+
+        /// <summary>
+        /// Optional explicit degradation reason recorded by the composition root when
+        /// <see cref="ModelSession"/> could not be loaded (e.g. missing, manifest/hash/version mismatch).
+        /// </summary>
+        public string? DegradedFallbackReason { get; set; }
+
+        /// <summary>
         /// Optional configuration for the bounded asynchronous inference scheduler.
         /// </summary>
         public AiInferenceSchedulerOptions? InferenceScheduler { get; set; }
@@ -147,13 +159,14 @@ namespace Mahjong.LocalHost
             {
                 ulong seatSeed = DeriveSeatSeed(Seed, seat);
                 string profileId = string.IsNullOrWhiteSpace(ProfileId) ? string.Empty : ProfileId;
+                bool isModelProfile = string.Equals(profileId, LocalAiProfiles.ModelInference, StringComparison.Ordinal);
                 seats[seat] = new CharacterAiProfile(
                     string.IsNullOrWhiteSpace(profileId) ? "missing-profile" : profileId,
                     profileId,
                     CharacterStyle.Neutral,
                     singlePolicy,
-                    modelVersion: null,
-                    fallbackStrategyId: null,
+                    modelVersion: isModelProfile ? ModelVersion : null,
+                    fallbackStrategyId: isModelProfile ? fallback : null,
                     seed: seatSeed);
             }
 
@@ -194,6 +207,8 @@ namespace Mahjong.LocalHost
                 TakeoverProfile = TakeoverProfile,
                 FallbackProfileId = FallbackProfileId,
                 ModelSession = ModelSession,
+                ModelVersion = ModelVersion,
+                DegradedFallbackReason = DegradedFallbackReason,
                 InferenceScheduler = InferenceScheduler?.Clone()
             };
         }
@@ -420,6 +435,123 @@ namespace Mahjong.LocalHost
     public interface ILocalAiDecisionObserver
     {
         void OnDecision(LocalAiDecisionRecord record);
+    }
+
+    /// <summary>
+    /// Sanitized per-window latency breakdown emitted by <see cref="LocalTableDriver"/> for
+    /// steady-state Local Lite L1 measurement. Never contains hidden hands, wall order, or seeds.
+    /// </summary>
+    public sealed class LocalAiWindowTimingRecord
+    {
+        public LocalAiWindowTimingRecord(
+            string roundId,
+            int seat,
+            string phase,
+            long stateVersion,
+            string decisionId,
+            string requestId,
+            string profileId,
+            string strategyId,
+            string policyKind,
+            bool isFallback,
+            bool isSoftTimeout,
+            bool isAuthoritativeTimeout,
+            string reasonCode,
+            bool authoritativeAccepted,
+            string receiptStatus,
+            double tableActorCaptureMs,
+            double frozenToSelectedCandidateMs,
+            double schedulerEvaluateMs,
+            double encodeMs,
+            double inferenceRunMs,
+            double decodeAndResolveMs,
+            double preSubmitPersistMs,
+            double revalidateMs,
+            double authoritativeSubmitMs,
+            double postSubmitPersistMs,
+            double totalWindowWallMs,
+            bool hasEffectiveDeadline = false,
+            long? effectiveDeadlineMillis = null,
+            long? submitStartClockMs = null,
+            long? submitCompleteClockMs = null,
+            long? commitDeadlineMarginMs = null,
+            long? acceptDeadlineMarginMs = null,
+            bool submittedToActor = false)
+        {
+            RoundId = roundId ?? string.Empty;
+            Seat = seat;
+            Phase = phase ?? string.Empty;
+            StateVersion = stateVersion;
+            DecisionId = decisionId ?? string.Empty;
+            RequestId = requestId ?? string.Empty;
+            ProfileId = profileId ?? string.Empty;
+            StrategyId = strategyId ?? string.Empty;
+            PolicyKind = policyKind ?? string.Empty;
+            IsFallback = isFallback;
+            IsSoftTimeout = isSoftTimeout;
+            IsAuthoritativeTimeout = isAuthoritativeTimeout;
+            ReasonCode = reasonCode ?? string.Empty;
+            AuthoritativeAccepted = authoritativeAccepted;
+            ReceiptStatus = receiptStatus ?? string.Empty;
+            TableActorCaptureMs = tableActorCaptureMs;
+            FrozenToSelectedCandidateMs = frozenToSelectedCandidateMs;
+            SchedulerEvaluateMs = schedulerEvaluateMs;
+            EncodeMs = encodeMs;
+            InferenceRunMs = inferenceRunMs;
+            DecodeAndResolveMs = decodeAndResolveMs;
+            PreSubmitPersistMs = preSubmitPersistMs;
+            RevalidateMs = revalidateMs;
+            AuthoritativeSubmitMs = authoritativeSubmitMs;
+            PostSubmitPersistMs = postSubmitPersistMs;
+            TotalWindowWallMs = totalWindowWallMs;
+            HasEffectiveDeadline = hasEffectiveDeadline;
+            EffectiveDeadlineMillis = effectiveDeadlineMillis;
+            SubmitStartClockMs = submitStartClockMs;
+            SubmitCompleteClockMs = submitCompleteClockMs;
+            CommitDeadlineMarginMs = commitDeadlineMarginMs;
+            AcceptDeadlineMarginMs = acceptDeadlineMarginMs;
+            SubmittedToActor = submittedToActor;
+        }
+
+        public string RoundId { get; }
+        public int Seat { get; }
+        public string Phase { get; }
+        public long StateVersion { get; }
+        public string DecisionId { get; }
+        public string RequestId { get; }
+        public string ProfileId { get; }
+        public string StrategyId { get; }
+        public string PolicyKind { get; }
+        public bool IsFallback { get; }
+        public bool IsSoftTimeout { get; }
+        public bool IsAuthoritativeTimeout { get; }
+        public string ReasonCode { get; }
+        public bool AuthoritativeAccepted { get; }
+        public string ReceiptStatus { get; }
+        public double TableActorCaptureMs { get; }
+        public double FrozenToSelectedCandidateMs { get; }
+        public double SchedulerEvaluateMs { get; }
+        public double EncodeMs { get; }
+        public double InferenceRunMs { get; }
+        public double DecodeAndResolveMs { get; }
+        public double PreSubmitPersistMs { get; }
+        public double RevalidateMs { get; }
+        public double AuthoritativeSubmitMs { get; }
+        public double PostSubmitPersistMs { get; }
+        public double TotalWindowWallMs { get; }
+        public bool HasEffectiveDeadline { get; }
+        public long? EffectiveDeadlineMillis { get; }
+        public long? SubmitStartClockMs { get; }
+        public long? SubmitCompleteClockMs { get; }
+        public long? CommitDeadlineMarginMs { get; }
+        public long? AcceptDeadlineMarginMs { get; }
+        public bool SubmittedToActor { get; }
+    }
+
+    /// <summary>Receives sanitized per-window AI latency measurements.</summary>
+    public interface ILocalAiTimingObserver
+    {
+        void OnWindowTimed(LocalAiWindowTimingRecord record);
     }
 
     /// <summary>

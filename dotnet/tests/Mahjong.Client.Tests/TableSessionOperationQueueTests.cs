@@ -31,8 +31,6 @@ namespace Mahjong.Client.Tests
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         private TaskCompletionSource<bool>? _sendGate;
         private TaskCompletionSource<bool>? _parkedWait;
-        private int _parkedReceiveCount;
-        private int _parkedTarget = int.MaxValue;
         private bool _open;
 
         public bool IgnoreReceiveCancellation { get; set; }
@@ -64,28 +62,6 @@ namespace Mahjong.Client.Tests
 
         public Task SendSignal => Volatile.Read(ref _sendSignal).Task;
 
-        public bool HasPendingReceive
-        {
-            get
-            {
-                lock (_gate)
-                {
-                    return _pendingReceive != null;
-                }
-            }
-        }
-
-        public int ParkedReceiveCount
-        {
-            get
-            {
-                lock (_gate)
-                {
-                    return _parkedReceiveCount;
-                }
-            }
-        }
-
         public IReadOnlyList<string> Timeline
         {
             get
@@ -106,16 +82,15 @@ namespace Mahjong.Client.Tests
                 new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
         }
 
-        public Task WaitForParkedReceivesAsync(int target)
+        public Task WaitForPendingReceiveAsync()
         {
             lock (_gate)
             {
-                if (_parkedReceiveCount >= target)
+                if (_pendingReceive != null)
                 {
                     return Task.CompletedTask;
                 }
 
-                _parkedTarget = target;
                 if (_parkedWait == null || _parkedWait.Task.IsCompleted)
                 {
                     _parkedWait = new TaskCompletionSource<bool>(
@@ -246,11 +221,7 @@ namespace Mahjong.Client.Tests
                 _pendingReceive = completion;
                 _timeline.Add("receive.park");
                 _receiveSignal.TrySetResult(true);
-                _parkedReceiveCount++;
-                if (_parkedWait != null && _parkedReceiveCount >= _parkedTarget)
-                {
-                    _parkedWait.TrySetResult(true);
-                }
+                _parkedWait?.TrySetResult(true);
             }
 
             if (!IgnoreReceiveCancellation)
@@ -1295,11 +1266,7 @@ namespace Mahjong.Client.Tests
             using var cancellation = new CancellationTokenSource();
             Task<TableSessionRunResult> running = runner.RunAsync(cancellation.Token);
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            if (!channel.HasPendingReceive)
-            {
-                int target = channel.ParkedReceiveCount + 1;
-                await channel.WaitForParkedReceivesAsync(target).WaitAsync(TimeSpan.FromSeconds(5));
-            }
+            await channel.WaitForPendingReceiveAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.Equal(TableConnectionState.Ready, queue.State);
 
@@ -1347,11 +1314,7 @@ namespace Mahjong.Client.Tests
                 queue);
             Task<TableSessionRunResult> running = runner.RunAsync(CancellationToken.None);
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            if (!channel.HasPendingReceive)
-            {
-                int target = channel.ParkedReceiveCount + 1;
-                await channel.WaitForParkedReceivesAsync(target).WaitAsync(TimeSpan.FromSeconds(5));
-            }
+            await channel.WaitForPendingReceiveAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
             channel.IgnoreReceiveCancellation = true;
             channel.CloseCompletesReceive = false;
