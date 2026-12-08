@@ -43,8 +43,11 @@ from dataset_reader import (
     load_and_verify_dataset,
 )
 from export_l1_ppo_onnx import (
+    CENTERED_ORDINARY_LOGITS,
     L1PpoExportError,
+    ORDINARY_LOGIT_MODES,
     PPO_CHECKPOINT_FORMAT_VERSION,
+    RAW_ORDINARY_LOGITS,
     validate_ppo_checkpoint_payload,
 )
 from export_preflight_onnx import (
@@ -148,6 +151,9 @@ def _load_and_verify_onnx_dir(onnx_dir: Path) -> Dict[str, Any]:
     manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest_doc.get("schema_version") != "ai-model-manifest-v1":
         raise L1PpoTrainingError("ONNX_MANIFEST_SCHEMA_MISMATCH", f"Unexpected manifest schema: {manifest_doc.get('schema_version')!r}")
+    logit_mode = manifest_doc.get("ordinary_logit_mode", RAW_ORDINARY_LOGITS)
+    if logit_mode not in ORDINARY_LOGIT_MODES:
+        raise L1PpoTrainingError("INVALID_ORDINARY_LOGIT_MODE", f"Unsupported ONNX ordinary_logit_mode: {logit_mode!r}")
 
     contract = manifest_doc.get("contract")
     exp_contract = _expected_contract_dict()
@@ -177,6 +183,7 @@ def _load_and_verify_onnx_dir(onnx_dir: Path) -> Dict[str, Any]:
         "manifest_sha256": manifest_sha,
         "manifest_doc": manifest_doc,
         "model_id": str(manifest_doc["model_id"]),
+        "ordinary_logit_mode": logit_mode,
         "onnx_path": onnx_path,
         "onnx_sha256": actual_onnx_sha,
         "source_checkpoint_sha256": str(src_ckpt["sha256"]).lower(),
@@ -392,6 +399,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
 
     _heartbeat("init:load_checkpoint", hb_state, hb_sec, deadline, args.timeout_seconds)
     sampling_onnx = _load_and_verify_onnx_dir(args.sampling_onnx_dir)
+    logit_mode = sampling_onnx["ordinary_logit_mode"]
 
     model = MahjongPreflightSmallNet()
     expected_cfg = _model_config_dict(model)
@@ -515,6 +523,12 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
                 "SAMPLING_ONNX_CHECKPOINT_MISMATCH",
                 f"Sampling ONNX source_checkpoint.sha256={sampling_onnx['source_checkpoint_sha256']} != resume checkpoint sha256={resume_sha}.",
             )
+        checkpoint_logit_mode = ppo_ckpt.get("ordinary_logit_mode", RAW_ORDINARY_LOGITS)
+        if checkpoint_logit_mode == CENTERED_ORDINARY_LOGITS and logit_mode != checkpoint_logit_mode:
+            raise L1PpoTrainingError(
+                "SAMPLING_ORDINARY_LOGIT_MODE_MISMATCH",
+                f"Centered checkpoint cannot resume from sampling ONNX with ordinary_logit_mode={logit_mode!r}.",
+            )
 
         bc_source = dict(ppo_ckpt["bc_source"])
         onnx_bc_src = sampling_onnx["manifest_doc"].get("bc_source")
@@ -571,6 +585,8 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
         round_seed = int(rng_state["round_seed"]) + 1
 
         saved_probe = ppo_ckpt["fixed_probe"]
+        # Verify the saved probe in the checkpoint's original score representation.
+        model.center_ordinary_logits = checkpoint_logit_mode == CENTERED_ORDINARY_LOGITS
         if not isinstance(saved_probe, dict) or saved_probe.get("input_sha256") != probe_input_sha or saved_probe.get("sample_ids") != probe_ids:
             raise L1PpoTrainingError("PROBE_INPUT_MISMATCH", "Fixed probe inputs changed between save and resume.")
         pre_resume_probe = _run_probe_forward(model, probe)
@@ -588,6 +604,9 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             "model_id": str(ppo_ckpt["model_id"]),
             "global_update_step": prev_global_update_step,
         }
+
+    # Use the behavior graph's score representation for parity checks and training.
+    model.center_ordinary_logits = logit_mode == CENTERED_ORDINARY_LOGITS
 
     # Verify rollout dataset + sidecar + parity against sampling_onnx
     _heartbeat("verify:load_dataset", hb_state, hb_sec, deadline, args.timeout_seconds)
@@ -622,7 +641,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     ort_sess = ort.InferenceSession(str(sampling_onnx["onnx_path"]), sess_options=sess_opts, providers=["CPUExecutionProvider"])
 
     # verify_dataset_model_parity uses sampling_model in eval mode against recorded behavior_log_prob / value_estimate.
-    sampling_model = MahjongPreflightSmallNet()
+    sampling_model = MahjongPreflightSmallNet(center_ordinary_logits=model.center_ordinary_logits)
     sampling_model.load_state_dict(model.state_dict(), strict=True)
     sampling_model.eval()
     report, parity_summary = verify_dataset_model_parity(
@@ -838,6 +857,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
 
     ckpt_payload = {
         "checkpoint_format_version": PPO_CHECKPOINT_FORMAT_VERSION,
+        "ordinary_logit_mode": logit_mode,
         "base_model_id": base_model_id,
         "model_id": round_model_id,
         "ppo_round": ppo_round,
@@ -902,6 +922,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             "model_id": round_model_id,
             "ppo_round": ppo_round,
             "resumed_from": resumed_from_info,
+            "ordinary_logit_mode": logit_mode,
             "bc_source": bc_source,
             "rollout_verification": parity_summary,
             "rollout_binding": round_rollout_entry,

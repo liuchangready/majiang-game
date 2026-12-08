@@ -140,8 +140,11 @@ class MahjongPreflightSmallNet(nn.Module):
         d_state: int = 128,
         num_res_blocks: int = 2,
         num_attn_blocks: int = 2,
+        *,
+        center_ordinary_logits: bool = False,
     ) -> None:
         super().__init__()
+        self.center_ordinary_logits = center_ordinary_logits
         self.stem = SuitIsolatedConv1d(76, channels)
         self.res_blocks = nn.ModuleList(
             [SuitIsolatedResBlock(channels, 5) for _ in range(num_res_blocks)]
@@ -198,7 +201,11 @@ class MahjongPreflightSmallNet(nn.Module):
         # 4. Head 1: Ordinary candidate scoring
         ord_act = F.relu(self.ord_act_proj(legal_action_features))
         ord_ctx = self.ord_ctx_proj(h_state).unsqueeze(1)
-        raw_ord = self.ord_scorer(F.relu(ord_act + ord_ctx)).squeeze(-1)
+        ord_hidden = F.relu(ord_act + ord_ctx)
+        if self.center_ordinary_logits:
+            # Subtract one shared anchor before the projection to avoid rounding large common scores.
+            ord_hidden = ord_hidden - ord_hidden[:, :1, :]
+        raw_ord = self.ord_scorer(ord_hidden).squeeze(-1)
         ordinary_logits = raw_ord * legal_action_mask + (1.0 - legal_action_mask) * MASKED_LOGIT_VALUE
 
         # 5. Head 2: Cheat pointer / cross-attention

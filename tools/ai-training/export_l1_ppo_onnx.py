@@ -55,6 +55,9 @@ from export_preflight_onnx import (
 from train_l1_bc import _model_config_dict
 
 PPO_CHECKPOINT_FORMAT_VERSION = "mahjong-l1-ppo-checkpoint-v1"
+RAW_ORDINARY_LOGITS = "raw-v1"
+CENTERED_ORDINARY_LOGITS = "center-before-projection-v1"
+ORDINARY_LOGIT_MODES = (RAW_ORDINARY_LOGITS, CENTERED_ORDINARY_LOGITS)
 PPO_DEV_EXPORT_PURPOSE = "l1_no_cheat_ppo_dev_cpu"
 PPO_FORMAL_EXPORT_PURPOSE = "l1_no_cheat_ppo_formal_cpu"
 ALLOWED_PPO_EXPORT_PURPOSES = frozenset({PPO_DEV_EXPORT_PURPOSE, PPO_FORMAL_EXPORT_PURPOSE})
@@ -376,6 +379,9 @@ def validate_ppo_checkpoint_payload(
             "CHECKPOINT_FORMAT_MISMATCH",
             f"Expected {PPO_CHECKPOINT_FORMAT_VERSION}, got {ckpt.get('checkpoint_format_version')!r}",
         )
+    logit_mode = ckpt.get("ordinary_logit_mode", RAW_ORDINARY_LOGITS)
+    if logit_mode not in ORDINARY_LOGIT_MODES:
+        raise L1PpoExportError("INVALID_ORDINARY_LOGIT_MODE", f"Unsupported checkpoint ordinary_logit_mode: {logit_mode!r}")
 
     required = {
         "model_id",
@@ -526,7 +532,7 @@ def export_ppo_checkpoint_to_onnx(
     contract_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     samples_doc = json.loads(samples_path.read_text(encoding="utf-8"))
 
-    model = MahjongPreflightSmallNet()
+    model = MahjongPreflightSmallNet(center_ordinary_logits=True)
     expected_cfg = _model_config_dict(model)
     if ckpt["model_config"] != expected_cfg:
         raise L1PpoExportError(
@@ -737,6 +743,7 @@ def export_ppo_checkpoint_to_onnx(
     manifest_doc = {
         "schema_version": "ai-model-manifest-v1",
         "model_id": model_id,
+        "ordinary_logit_mode": CENTERED_ORDINARY_LOGITS,
         "base_model_id": str(ckpt["base_model_id"]),
         "purpose": resolved_purpose,
         "disclaimer": resolved_disclaimer,
