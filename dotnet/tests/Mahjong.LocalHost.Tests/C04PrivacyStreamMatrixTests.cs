@@ -648,9 +648,13 @@ namespace Mahjong.LocalHost.Tests
                         channels[seat] = await room.ConnectAsync(ticket, timeout.Token);
                         sessions[seat] = new TableSession(channels[seat], new InMemoryOutboxStore());
                         await sessions[seat].OpenAsync(new TableSessionOpenRequest(ticket.Value, "owner-seat-" + seat), timeout.Token);
-                        pumps.Add(PumpAsync(sessions[seat], pumpCts.Token));
                     }
-                    foreach (TableSession session in sessions) await PumpUntilReadyAsync(session, timeout.Token);
+                    // Give each session a single reader while it becomes Ready.
+                    foreach (TableSession session in sessions)
+                    {
+                        await PumpUntilReadyAsync(session, timeout.Token);
+                        pumps.Add(PumpAsync(session, pumpCts.Token));
+                    }
                     driver = DriveOtherSeatsAsync(sessions, targetSeat, driverCts.Token);
                     LocalPrivacyScenarioFacts facts = await LocalPrivacyScenario.CaptureSleeveAndFeeAsync(
                         sessions[targetSeat],
@@ -704,16 +708,20 @@ namespace Mahjong.LocalHost.Tests
                     channels[seat] = await room.ConnectAsync(ticket, timeout.Token);
                     sessions[seat] = new TableSession(channels[seat], new InMemoryOutboxStore());
                     await sessions[seat].OpenAsync(new TableSessionOpenRequest(ticket.Value, "room-owner-" + seat), timeout.Token);
-                    pumps.Add(PumpAsync(sessions[seat], pumpCts.Token));
                 }
-                foreach (TableSession session in sessions) await PumpUntilReadyAsync(session, timeout.Token);
+                // Give each session a single reader while it becomes Ready.
+                foreach (TableSession session in sessions)
+                {
+                    await PumpUntilReadyAsync(session, timeout.Token);
+                    pumps.Add(PumpAsync(session, pumpCts.Token));
+                }
 
                 LocalTableConnectionTicket spectatorTicket = room.CreateSpectatorTicket();
                 spectatorChannel = await room.ConnectAsync(spectatorTicket, timeout.Token);
                 spectator = new TableSession(spectatorChannel, new InMemoryOutboxStore());
                 await spectator.OpenAsync(new TableSessionOpenRequest(spectatorTicket.Value, "room-owner-spectator"), timeout.Token);
-                pumps.Add(PumpAsync(spectator, pumpCts.Token));
                 await PumpUntilReadyAsync(spectator, timeout.Token);
+                pumps.Add(PumpAsync(spectator, pumpCts.Token));
 
                 driver = DriveOtherSeatsAsync(sessions, 0, driverCts.Token);
                 LocalPrivacyScenarioFacts facts = await LocalPrivacyScenario.CaptureSleeveAndFeeAsync(sessions[0], timeout.Token, submitChoice: false);
