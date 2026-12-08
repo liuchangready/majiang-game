@@ -1,0 +1,342 @@
+{
+  "source_run": "formal-run-pairs-125",
+  "note": "Sanitized reviewable cases with authoritative provenance keys; master/shuffle seeds, hidden opponent hands, and wall order omitted.",
+  "cases": [
+    {
+      "case_id": "CASE-01",
+      "category_type": "confirmed_difference",
+      "title": "严格劣于启发式：拆对子并掉向听（CheatWindow）",
+      "sample": {
+        "pairId": "pair-0001",
+        "rotationIndex": 0,
+        "leg": "candidate",
+        "targetSeat": 0,
+        "roundId": "pair-0001-r0-candidate-r1",
+        "decisionId": "local-ai-50-0-CheatWindow-5bdb1e58c7a24899af026dc9364e8e59",
+        "requestId": "local-ai-51",
+        "stateVersion": 50,
+        "authoritativeStateVersionAfter": 51,
+        "eventSeq": 102,
+        "eventOrdinal": 100,
+        "receiptStatus": "Applied",
+        "turn": 11,
+        "phase": "CheatWindow",
+        "fixed_melds": 0,
+        "open_melds": 0,
+        "shanten_before": 1,
+        "optimal_shanten_after": 1,
+        "hand_tiles": [
+          "1m",
+          "1m",
+          "3m",
+          "5mr",
+          "8m",
+          "8m",
+          "3s",
+          "4s",
+          "4s",
+          "5s",
+          "5s",
+          "3p",
+          "3p",
+          "5p"
+        ],
+        "bc_discard": "1m",
+        "bc_disp": -27,
+        "bc_shanten_after": 2,
+        "bc_ukeire_after": 29,
+        "max_disp_tiles": [
+          "3m",
+          "5mr",
+          "3s",
+          "5p"
+        ],
+        "max_disp": -10,
+        "max_disp_shanten_range": [
+          1,
+          1
+        ],
+        "rep_min_id_max_disp_discard": "3m",
+        "rep_min_id_shanten_after": 1,
+        "rep_min_id_ukeire_after": 7,
+        "paired_rot_diff": 0
+      }
+    },
+    {
+      "case_id": "CASE-02",
+      "category_type": "confirmed_difference",
+      "title": "严格劣于启发式：副露后 Discard 阶段弃牌劣化",
+      "sample": {
+        "pairId": "pair-0027",
+        "rotationIndex": 2,
+        "leg": "candidate",
+        "targetSeat": 2,
+        "roundId": "pair-0027-r2-candidate-r1",
+        "decisionId": "local-ai-85-2-Discard-9e2ed9cb3c5d4796a0e714d7c5382aa1",
+        "requestId": "local-ai-86",
+        "stateVersion": 85,
+        "authoritativeStateVersionAfter": 86,
+        "eventSeq": 172,
+        "eventOrdinal": 170,
+        "receiptStatus": "Applied",
+        "turn": 17,
+        "phase": "Discard",
+        "fixed_melds": 2,
+        "open_melds": 2,
+        "shanten_before": 1,
+        "optimal_shanten_after": 1,
+        "hand_tiles": [
+          "3m",
+          "3m",
+          "4m",
+          "3s",
+          "3s",
+          "7s",
+          "9s",
+          "9s"
+        ],
+        "bc_discard": "3m",
+        "bc_disp": -30,
+        "bc_shanten_after": 1,
+        "bc_ukeire_after": 11,
+        "max_disp_tiles": [
+          "4m",
+          "7s"
+        ],
+        "max_disp": -10,
+        "max_disp_shanten_range": [
+          1,
+          1
+        ],
+        "rep_min_id_max_disp_discard": "4m",
+        "rep_min_id_shanten_after": 1,
+        "rep_min_id_ukeire_after": 6,
+        "paired_rot_diff": -3000
+      }
+    },
+    {
+      "case_id": "CASE-03",
+      "category_type": "confirmed_difference",
+      "title": "启发式同分单张分歧：役牌风 vs 三元牌同分（不归因于 TileId 排序）",
+      "sample": {
+        "pairId": "pair-0005",
+        "rotationIndex": 2,
+        "targetSeat": 2,
+        "turn": 2,
+        "hand_tiles": [
+          "2m",
+          "2m",
+          "4m",
+          "6m",
+          "6m",
+          "5s",
+          "8s",
+          "5p",
+          "8p",
+          "E",
+          "W",
+          "N",
+          "N",
+          "Wh"
+        ],
+        "disposability_shared": 5,
+        "both_singletons": true,
+        "candidate": {
+          "roundId": "pair-0005-r2-candidate-r1",
+          "decisionId": "local-ai-6-2-CheatWindow-db6ebfaae4134af1994f7a6cdc623ab1",
+          "requestId": "local-ai-7",
+          "stateVersion": 6,
+          "authoritativeStateVersionAfter": 7,
+          "eventSeq": 14,
+          "eventOrdinal": 12,
+          "receiptStatus": "Applied",
+          "discard": "Wh",
+          "tile_category": "dragon",
+          "score_delta": -3900
+        },
+        "control": {
+          "roundId": "pair-0005-r2-control-r1",
+          "decisionId": "local-ai-6-2-CheatWindow-b0b4dc2427b84a25a4d7e4af4a444a80",
+          "requestId": "local-ai-7",
+          "stateVersion": 6,
+          "authoritativeStateVersionAfter": 7,
+          "eventSeq": 14,
+          "eventOrdinal": 12,
+          "receiptStatus": "Applied",
+          "discard": "E",
+          "tile_category": "yakuhai_wind",
+          "score_delta": -3900
+        },
+        "paired_rot_diff": 0
+      }
+    },
+    {
+      "case_id": "CASE-04",
+      "category_type": "confirmed_difference",
+      "title": "立直宣言牌选择分歧（多面听/七对子）",
+      "sample": {
+        "pairId": "pair-0004",
+        "rotationIndex": 2,
+        "targetSeat": 2,
+        "turn": 10,
+        "hand_tiles": [
+          "3s",
+          "5s",
+          "5sr",
+          "1p",
+          "1p",
+          "3p",
+          "3p",
+          "5p",
+          "5pr",
+          "6p",
+          "9p",
+          "9p",
+          "Wh",
+          "Wh"
+        ],
+        "candidate": {
+          "roundId": "pair-0004-r2-candidate-r1",
+          "decisionId": "local-ai-50-2-CheatWindow-de2bdd2c5e134a0996c6aec72548c20c",
+          "requestId": "local-ai-51",
+          "stateVersion": 50,
+          "authoritativeStateVersionAfter": 51,
+          "eventSeq": 104,
+          "eventOrdinal": 101,
+          "receiptStatus": "Applied",
+          "optionId": "riichi-45",
+          "discard": "3s",
+          "score_delta": -4000
+        },
+        "control": {
+          "roundId": "pair-0004-r2-control-r1",
+          "decisionId": "local-ai-50-2-CheatWindow-7b2a20943a95451abc7934ce30efe902",
+          "requestId": "local-ai-51",
+          "stateVersion": 50,
+          "authoritativeStateVersionAfter": 51,
+          "eventSeq": 104,
+          "eventOrdinal": 101,
+          "receiptStatus": "Applied",
+          "optionId": "riichi-94",
+          "discard": "6p",
+          "score_delta": -4000
+        },
+        "paired_rot_diff": 0
+      }
+    },
+    {
+      "case_id": "CASE-05",
+      "category_type": "shared_teacher_ceiling",
+      "title": "共同基线天花板：候选席手握现物却打非现物并被立直者荣和（绑定弃牌与荣和事件）",
+      "sample": {
+        "pairId": "pair-0015",
+        "rotationIndex": 2,
+        "leg": "candidate",
+        "targetSeat": 2,
+        "roundId": "pair-0015-r2-candidate-r1",
+        "decisionId": "local-ai-74-2-CheatWindow-c78205de45bc410fbbaef2d97e077134",
+        "requestId": "local-ai-75",
+        "stateVersion": 74,
+        "authoritativeStateVersionAfter": 75,
+        "eventSeq": 149,
+        "eventOrdinal": 147,
+        "ronClaimOrdinal": 149,
+        "ronWinOrdinal": 150,
+        "winnerSeat": 1,
+        "loserSeat": 2,
+        "receiptStatus": "Applied",
+        "turn": 13,
+        "hand_tiles": [
+          "2m",
+          "3m",
+          "4m",
+          "4m",
+          "6m",
+          "6m",
+          "2s",
+          "2s",
+          "3s",
+          "4s",
+          "6s",
+          "6s",
+          "8s",
+          "9s"
+        ],
+        "chosen_discard": "9s",
+        "available_genbutsu": [
+          "2m",
+          "3s",
+          "6m",
+          "8s"
+        ],
+        "opp_riichi_seats": [
+          1
+        ],
+        "outcome": "Ron",
+        "target_delta": -2600,
+        "paired_rot_diff": 0
+      }
+    },
+    {
+      "case_id": "CASE-06",
+      "category_type": "shared_teacher_ceiling",
+      "title": "共同基线天花板：多次合法吃牌机会全 Pass（0% 副露探索）",
+      "sample": {
+        "pairId": "pair-0001",
+        "rotationIndex": 1,
+        "leg": "candidate",
+        "targetSeat": 1,
+        "roundId": "pair-0001-r1-candidate-r1",
+        "decisionId": "local-ai-35-1-ResponseWindow-b874e89f405e4d6994eaa7c3a9dc9e87",
+        "requestId": "local-ai-36",
+        "stateVersion": 35,
+        "authoritativeStateVersionAfter": 36,
+        "eventSeq": 72,
+        "eventOrdinal": 70,
+        "receiptStatus": "Applied",
+        "turn": 8,
+        "chi_opps_in_round": 5,
+        "legalCapabilities": "Chi:1,Pass:1",
+        "chosen_option": "Pass",
+        "last_discard": "7m",
+        "hand_tiles": [
+          "2m",
+          "4m",
+          "5m",
+          "6m",
+          "4s",
+          "6s",
+          "7s",
+          "7p",
+          "N",
+          "N"
+        ]
+      }
+    },
+    {
+      "case_id": "CASE-07",
+      "category_type": "descriptive_post_divergence_swing",
+      "title": "描述性分差示例：首分歧后牌路改变下的高点自摸波动（非同反事实局面；未记录役种/番型故不推断番名）",
+      "sample": {
+        "pairId": "pair-0004",
+        "rotationIndex": 0,
+        "targetSeat": 0,
+        "candidate": {
+          "roundId": "pair-0004-r0-candidate-r1",
+          "outcomeCode": "Ron",
+          "winnerSeat": 1,
+          "loserSeat": 0,
+          "target_delta": -6200
+        },
+        "control": {
+          "roundId": "pair-0004-r0-control-r1",
+          "outcomeCode": "Tsumo",
+          "winnerSeat": 0,
+          "loserSeat": -1,
+          "target_delta": 24000
+        },
+        "paired_rot_diff": -30200
+      }
+    }
+  ]
+}
