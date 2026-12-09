@@ -53,6 +53,7 @@ from dataset_reader import (
     EXPECTED_SCHEMA_VERSION,
 )
 from export_l1_ppo_onnx import L1PpoExportError, validate_ppo_checkpoint_payload
+from hanchan_ppo import HANCHAN_EXPORT_MODE, HANCHAN_OBJECTIVE, ROUND_OBJECTIVE
 from export_preflight_onnx import build_checkpoint_model, sha256_bytes, sha256_file
 from train_l1_bc import CHECKPOINT_FORMAT_VERSION as BC_CHECKPOINT_FORMAT_VERSION
 
@@ -1043,6 +1044,10 @@ def _verify_sealed_rounds(run_dir: Path, state: Dict[str, Any], init_info: Dict[
             raise PpoLoopError("SEALED_SIDECAR_SHA_MISMATCH", f"Round {idx} ppo_sidecar.sha256 disagrees with ppo_sidecar.json.")
 
         ds_manifest = json.loads(ds_manifest_path.read_text(encoding="utf-8"))
+        matches_per_iter = cfg.get("matches_per_iter", 0)
+        expected_objective = HANCHAN_OBJECTIVE if matches_per_iter else ROUND_OBJECTIVE
+        if (ds_manifest.get("export_mode") == HANCHAN_EXPORT_MODE) != bool(matches_per_iter):
+            raise PpoLoopError("SEALED_ROLLOUT_MODE_MISMATCH", f"Round {idx} rollout unit disagrees with loop config.")
         if ds_manifest.get("policy_metadata", {}).get("ai_cheats_enabled") is not False:
             raise PpoLoopError("SEALED_POLICY_INVALID", f"Round {idx} sealed dataset has ai_cheats_enabled != false.")
         shards = ds_manifest.get("shards")
@@ -1062,6 +1067,11 @@ def _verify_sealed_rounds(run_dir: Path, state: Dict[str, Any], init_info: Dict[
                 raise PpoLoopError("SEALED_DATASET_SHA_MISMATCH", f"Round {idx} shard records {rec_rel} disagrees with dataset_manifest.json.")
 
         sidecar_doc = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if matches_per_iter and (
+            not isinstance(sidecar_doc.get("hanchan_matches"), list)
+            or len(sidecar_doc["hanchan_matches"]) != matches_per_iter
+        ):
+            raise PpoLoopError("SEALED_ROLLOUT_MODE_MISMATCH", f"Round {idx} half-match count disagrees with loop config.")
         if str(sidecar_doc.get("dataset_manifest_sha256") or "").lower() != actual_ds_manifest_sha:
             raise PpoLoopError("SEALED_SIDECAR_MISMATCH", f"Round {idx} sidecar dataset_manifest_sha256 mismatch.")
         mb = sidecar_doc.get("model_binding", {})
@@ -1087,6 +1097,7 @@ def _verify_sealed_rounds(run_dir: Path, state: Dict[str, Any], init_info: Dict[
         rb = train_summary.get("rollout_binding", {})
         if (
             train_summary.get("status") != "PASS"
+            or train_summary.get("training_objective", ROUND_OBJECTIVE) != expected_objective
             or train_summary.get("ppo_round") != idx
             or train_summary.get("model_id") != entry.get("model_id")
             or str(train_summary.get("checkpoint", {}).get("sha256") or "").lower() != str(entry["checkpoint_sha256"]).lower()
@@ -1110,6 +1121,7 @@ def _verify_sealed_rounds(run_dir: Path, state: Dict[str, Any], init_info: Dict[
             raise PpoLoopError("SEALED_CHECKPOINT_INVALID", f"Round {idx} checkpoint validation failed: {exc}") from exc
         if (
             ckpt["ppo_round"] != idx
+            or ckpt.get("training_objective", ROUND_OBJECTIVE) != expected_objective
             or str(ckpt["bc_source"]["bc_checkpoint_sha256"]).lower() != init_info["bc_ckpt_sha256"]
             or str(ckpt["rollout_lineage"][-1]["dataset_manifest_sha256"]).lower() != actual_ds_manifest_sha
             or str(ckpt["rollout_lineage"][-1]["sidecar_sha256"]).lower() != actual_sidecar_sha
@@ -1253,6 +1265,10 @@ def run_loop(args: argparse.Namespace) -> int:
                 raise PpoLoopError("INVALID_ONNX_THREADS", "Saved ONNX inference thread count must be a positive integer.")
             if args.onnx_intra_op_threads is not None and args.onnx_intra_op_threads != rollout_threads:
                 raise PpoLoopError("ONNX_THREADS_MISMATCH", "Resume uses the rollout thread count saved in the loop configuration.")
+            if args.matches_per_iter is not None and args.matches_per_iter != cfg.get("matches_per_iter", 0):
+                raise PpoLoopError("ROLLOUT_MODE_MISMATCH", "Resume uses the rollout unit saved in the loop configuration.")
+            if args.rounds_per_iter is not None and args.rounds_per_iter != cfg["rounds_per_iter"]:
+                raise PpoLoopError("ROLLOUT_MODE_MISMATCH", "Resume uses the rollout unit saved in the loop configuration.")
             init_info = _verify_initial_bc_and_onnx(cfg)
             _verify_sealed_rounds(run_dir, state, init_info)
             sealed_rounds: List[Dict[str, Any]] = list(state["sealed_rounds"])
@@ -1310,6 +1326,7 @@ def run_loop(args: argparse.Namespace) -> int:
     if args.expected_init_onnx_sha256 and init_onnx_sha.lower() != args.expected_init_onnx_sha256.lower():
         raise PpoLoopError("ONNX_SHA_MISMATCH", f"Init ONNX sha={init_onnx_sha} != expected={args.expected_init_onnx_sha256}")
 
+    is_hanchan = args.rounds_per_iter is None
     cfg = {
         "python_exe": str(Path(args.python_exe).resolve()),
         "dotnet_exe": str(Path(args.dotnet_exe)),
@@ -1325,7 +1342,8 @@ def run_loop(args: argparse.Namespace) -> int:
         "base_sample_seed": int(args.base_sample_seed),
         "seed_stride": int(args.seed_stride),
         "train_seed": int(args.train_seed),
-        "rounds_per_iter": int(args.rounds_per_iter),
+        "rounds_per_iter": args.rounds_per_iter or 0,
+        "matches_per_iter": (args.matches_per_iter or 4) if is_hanchan else 0,
         "export_workers": int(args.export_workers),
         "onnx_intra_op_threads": args.onnx_intra_op_threads or 1,
         "seat_profiles": args.seat_profiles,
@@ -1341,8 +1359,8 @@ def run_loop(args: argparse.Namespace) -> int:
         "clip_eps": float(args.clip_eps),
         "vf_coef": float(args.vf_coef),
         "ent_coef": float(args.ent_coef),
-        "gamma": float(args.gamma),
-        "gae_lambda": float(args.gae_lambda),
+        "gamma": args.gamma if args.gamma is not None else (1.0 if is_hanchan else 0.99),
+        "gae_lambda": args.gae_lambda if args.gae_lambda is not None else (1.0 if is_hanchan else 0.95),
         "max_grad_norm": float(args.max_grad_norm),
         "logit_reg_coef": float(args.logit_reg_coef),
         "logit_reg_threshold": float(args.logit_reg_threshold),
@@ -1435,6 +1453,11 @@ def _execute_remaining_rounds(
 
         rollout_timeout_s = _remaining_timeout(float(cfg["stage_timeout_seconds"]))
         # Stage 1: Real .NET rollout sampling
+        matches_per_iter = cfg.get("matches_per_iter", 0)
+        if matches_per_iter:
+            sampling_units = ["--hanchan-matches", str(matches_per_iter)]
+        else:
+            sampling_units = ["--rounds", str(cfg["rounds_per_iter"]), "--export-workers", str(cfg["export_workers"])]
         rollout_cmd = [
             cfg["dotnet_exe"],
             "exec",
@@ -1442,8 +1465,7 @@ def _execute_remaining_rounds(
             "--export-dataset",
             "--output",
             str(rollout_dir),
-            "--rounds",
-            str(cfg["rounds_per_iter"]),
+            *sampling_units,
             "--seed",
             str(rollout_seed),
             "--seat-profiles",
@@ -1457,8 +1479,6 @@ def _execute_remaining_rounds(
             str(cfg["shard_max_samples"]),
             "--split-ratios",
             str(cfg["split_ratios"]),
-            "--export-workers",
-            str(cfg["export_workers"]),
             "--model-dir",
             str(behavior_onnx_dir),
             "--ppo-sample-seed",
@@ -1488,6 +1508,7 @@ def _execute_remaining_rounds(
                 "sample_seed": sample_seed,
                 "sample_seed_hex": sample_seed_hex,
                 "rounds_per_iter": int(cfg["rounds_per_iter"]),
+                "matches_per_iter": matches_per_iter,
             },
         )
         if rc != 0:
@@ -1683,8 +1704,10 @@ def main() -> int:
     parser.add_argument("--base-sample-seed", type=int, default=202612072000)
     parser.add_argument("--seed-stride", type=int, default=1000)
     parser.add_argument("--train-seed", type=int, default=2026120731)
-    parser.add_argument("--rounds-per-iter", type=int, default=16)
-    parser.add_argument("--export-workers", type=int, default=4)
+    rollout_units = parser.add_mutually_exclusive_group()
+    rollout_units.add_argument("--matches-per-iter", type=int, help="Complete East-South matches per iteration (fresh default: 4).")
+    rollout_units.add_argument("--rounds-per-iter", type=int, help="Use the legacy single-hand score objective.")
+    parser.add_argument("--export-workers", type=int, default=4, help="Rollout workers for legacy single-hand sampling.")
     parser.add_argument("--onnx-intra-op-threads", type=int, default=None,
                         help="CPU inference threads per rollout worker (fresh default: 1, resume: saved count).")
     parser.add_argument("--seat-profiles", type=str, default="onnx-cpu,onnx-cpu,onnx-cpu,onnx-cpu")
@@ -1700,8 +1723,8 @@ def main() -> int:
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--ent-coef", type=float, default=0.01)
-    parser.add_argument("--gamma", type=float, default=0.99)
-    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--gamma", type=float, help="Discount (half-match default 1.0, single-hand default 0.99).")
+    parser.add_argument("--gae-lambda", type=float, help="GAE lambda (half-match default 1.0, single-hand default 0.95).")
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--logit-reg-coef", type=float, default=2e-3)
     parser.add_argument("--logit-reg-threshold", type=float, default=20.0)
@@ -1726,6 +1749,10 @@ def main() -> int:
             raise PpoLoopError("INVALID_ONNX_THREADS", "--onnx-intra-op-threads must be >= 1.")
         if args.round_timeout_seconds < 1:
             raise PpoLoopError("INVALID_TIMEOUT", "--round-timeout-seconds must be >= 1.")
+        if any(count is not None and count < 1 for count in (args.rounds_per_iter, args.matches_per_iter)):
+            raise PpoLoopError("INVALID_ROLLOUT_COUNT", "Rollout count must be >= 1.")
+        if any(x is not None and not 0.0 <= x <= 1.0 for x in (args.gamma, args.gae_lambda)):
+            raise PpoLoopError("INVALID_HYPERPARAM", "Gamma and GAE lambda must be within [0, 1].")
         return run_loop(args)
     except (PpoLoopError, TimeoutError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -9,7 +9,7 @@ using Mahjong.LocalHost;
 
 namespace CheatAiBatchRunner;
 
-internal static class Program
+internal static partial class Program
 {
     private const string DefaultProfile = LocalAiProfiles.RandomCheatBasic;
     internal const string OnnxCpuProfile = "onnx-cpu";
@@ -117,7 +117,7 @@ internal static class Program
             "  CheatAiBatchRunner --rounds N [--seed N] [--output DIR] [--round-timeout-seconds N] [--overall-timeout-minutes N] [--seat-profiles P0,P1,P2,P3] [--disable-ai-cheats]\n" +
             "  CheatAiBatchRunner --plan-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--output DIR]\n" +
             "  CheatAiBatchRunner --run-pairs N [--seed N] [--candidate-profile ID] [--control-profile ID] [--opponent-profile ID] [--character-ids C0,C1,C2,C3] [--ruleset-version V] [--max-spend-per-round M] [--reserve-points R] [--disable-ai-cheats] [--model-dir DIR | --model-manifest FILE] [--onnx-model FILE] [--contract-manifest FILE] [--onnx-intra-op-threads N] [--onnx-inter-op-threads N] [--round-timeout-seconds N | --round-timeout-ms MS] [--overall-timeout-minutes N | --overall-timeout-ms MS] [--preregistration-path FILE] [--preregistration-sha256 HEX] [--output DIR]\n" +
-            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1] [--export-workers N] [--ppo-sample-seed N --model-dir DIR|--model-manifest FILE [--ppo-truncation-mode MODE]]\n" +
+            "  CheatAiBatchRunner --export-dataset --output DIR [--rounds N | --hanchan-matches N | --run-pairs N] [--seed N] [--seat-profiles P0,P1,P2,P3] [--paired-rotations] [--disable-ai-cheats] [--authorized-seats all|target|0,1,2,3] [--shard-max-samples N] [--split-ratios 0.8,0.1,0.1] [--export-workers N] [--ppo-sample-seed N --model-dir DIR|--model-manifest FILE [--ppo-truncation-mode MODE]]\n" +
             "  CheatAiBatchRunner --export-dataset --export-contract-samples FILE --output DIR\n" +
             "  CheatAiBatchRunner --export-dataset --export-ppo-fixture --output DIR [--seed N]\n" +
             "  CheatAiBatchRunner --preflight-onnx --output DIR [--model-dir DIR] [--samples-path FILE] [--iterations N]\n" +
@@ -297,6 +297,11 @@ internal static class Program
                 Console.Error.WriteLine("ERROR: --ppo-sample-seed requires --seat-profiles with at least one model profile ('onnx-cpu' or 'model-inference').");
                 return 2;
             }
+        }
+
+        if (options.HanchanMatches > 0)
+        {
+            return await RunHanchanPpoExportAsync(options, fixedAuthorized!).ConfigureAwait(false);
         }
 
         return await RunDatasetRoundsExportAsync(options, fixedAuthorized, targetSeatOnly).ConfigureAwait(false);
@@ -1035,7 +1040,8 @@ internal static class Program
         bool pairedRotations,
         int rotationCount,
         string[] baseSeatProfiles,
-        List<object> episodes)
+        List<object> episodes,
+        IReadOnlyList<object>? hanchanMatches = null)
     {
         var doc = new
         {
@@ -1056,7 +1062,17 @@ internal static class Program
             episodes,
         };
 
-        return JsonSerializer.SerializeToUtf8Bytes(doc, new JsonSerializerOptions
+        object sidecar = hanchanMatches == null
+            ? doc
+            : new
+            {
+                doc.schema_version,
+                doc.dataset_manifest_sha256,
+                doc.model_binding,
+                doc.episodes,
+                hanchan_matches = hanchanMatches,
+            };
+        return JsonSerializer.SerializeToUtf8Bytes(sidecar, new JsonSerializerOptions
         {
             WriteIndented = true,
             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -3230,6 +3246,7 @@ internal static class Program
         public int OnnxIntraOpThreads { get; private set; } = 1;
         public int OnnxInterOpThreads { get; private set; } = 1;
         public ulong? PpoSampleSeed { get; private set; }
+        public int HanchanMatches { get; private set; }
         public string PpoTruncationMode { get; private set; } = string.Empty;
         private bool HasOnnxThreadsOption { get; set; }
         public bool HasAnyOnnxOption =>
@@ -3472,6 +3489,11 @@ internal static class Program
                         options.OnnxInterOpThreads = interThreads;
                         options.HasOnnxThreadsOption = true;
                         break;
+                    case "--hanchan-matches":
+                        if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int matchCount) || matchCount < 1)
+                            return null;
+                        options.HanchanMatches = matchCount;
+                        break;
                     case "--ppo-sample-seed":
                         if (!TryParseUInt64Seed(value, out ulong ppoSeed))
                             return null;
@@ -3513,6 +3535,13 @@ internal static class Program
                                    options.RunPairs == 0 &&
                                    !options.ExportPpoFixture &&
                                    string.IsNullOrEmpty(options.ExportContractSamplesPath);
+            if (options.HanchanMatches > 0 &&
+                (!ppoDatasetExport || options.HasRoundsOption || options.PairedRotations || options.PlanPairs > 0 ||
+                 options.RulesetVersion != 1 || options.PpoTruncationMode is not ("" or "none")))
+            {
+                return null;
+            }
+
             if ((options.PpoSampleSeed.HasValue || !string.IsNullOrEmpty(options.PpoTruncationMode)) && !ppoDatasetExport)
             {
                 return null;

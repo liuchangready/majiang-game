@@ -63,6 +63,14 @@ from export_preflight_onnx import (
     sha256_file,
     verify_suit_isolation,
 )
+from hanchan_ppo import (
+    HANCHAN_EXPORT_MODE,
+    HANCHAN_OBJECTIVE,
+    ROUND_OBJECTIVE,
+    HanchanMatch,
+    build_rank_trajectories,
+    load_hanchan_matches,
+)
 from train_l1_bc import (
     CHECKPOINT_FORMAT_VERSION as BC_CHECKPOINT_FORMAT_VERSION,
     L1BcValidationError,
@@ -244,6 +252,7 @@ def _build_ppo_gae_batch(
     allowed_splits: Iterable[str],
     gamma: float,
     gae_lambda: float,
+    hanchan_matches: Optional[List[HanchanMatch]] = None,
 ) -> Dict[str, Any]:
     split_set = set(allowed_splits)
     shard_map = {s.shard_id: s for s in ds.shards}
@@ -255,8 +264,21 @@ def _build_ppo_gae_batch(
         )
 
     by_traj: Dict[Tuple[str, int], List[PpoTransition]] = {}
-    for tr in selected:
-        by_traj.setdefault((tr.episode_id, tr.seat), []).append(tr)
+    settlements = {}
+    excluded_match_seats = 0
+    if hanchan_matches is None:
+        for tr in selected:
+            by_traj.setdefault((tr.episode_id, tr.seat), []).append(tr)
+    else:
+        by_traj, settlements, excluded_match_seats = build_rank_trajectories(
+            ds, selected, [match for match in hanchan_matches if match.split in split_set],
+        )
+        if not by_traj:
+            raise L1PpoTrainingError(
+                "NO_COMPLETE_HANCHAN_TRAJECTORIES",
+                f"No uninterrupted match-seat trajectories in splits={sorted(split_set)!r}; "
+                f"excluded {excluded_match_seats} match-seats.",
+            )
 
     ordered: List[Tuple[PpoTransition, float, float]] = []
     terminal_rewards: List[float] = []
@@ -276,8 +298,11 @@ def _build_ppo_gae_batch(
             traj_items.append((tr, gae, ret))
             if tr.done:
                 terminal_rewards.append(float(tr.reward))
-                sh = shard_map[tr.shard_id]
-                terminal_scores.append(float(sh.records[tr.row_index]["seat_final_score"]))
+                if hanchan_matches is None:
+                    sh = shard_map[tr.shard_id]
+                    terminal_scores.append(float(sh.records[tr.row_index]["seat_final_score"]))
+                else:
+                    terminal_scores.append(float(settlements[key][1]))
         ordered.extend(reversed(traj_items))
 
     n = len(ordered)
@@ -314,7 +339,10 @@ def _build_ppo_gae_batch(
         "n": n,
         "splits": sorted(split_set),
         "trajectories": len(by_traj),
-        "terminal_trajectories": sum(1 for tr in selected if tr.done),
+        "terminal_trajectories": len(terminal_rewards),
+        "matches_trained": len({match_id for match_id, _ in settlements}),
+        "excluded_match_seats": excluded_match_seats,
+        "mean_final_rank": float(np.mean([rank for rank, _ in settlements.values()])) if settlements else None,
         "mean_terminal_reward": float(np.mean(terminal_rewards)) if terminal_rewards else None,
         "mean_terminal_score": float(np.mean(terminal_scores)) if terminal_scores else None,
         "advantage_raw_mean": adv_raw_mean,
@@ -405,6 +433,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     logit_mode = sampling_onnx["ordinary_logit_mode"]
 
     exp_contract = _expected_contract_dict()
+    resumed_objective = None
 
     if args.init_bc_checkpoint is not None:
         bc_ckpt_path = args.init_bc_checkpoint.resolve()
@@ -505,6 +534,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             expected_checkpoint_sha256=None,
             actual_checkpoint_sha256=resume_sha,
         )
+        resumed_objective = ppo_ckpt.get("training_objective", ROUND_OBJECTIVE)
         # The payload validation already checked architecture metadata and tensor state.
         model = build_checkpoint_model(ppo_ckpt["model_config"])
 
@@ -617,7 +647,19 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     ds = load_and_verify_dataset(dataset_dir)
     ds_manifest_sha = sha256_file(dataset_dir / "dataset_manifest.json")
     resolved_sidecar = args.ppo_sidecar.resolve() if args.ppo_sidecar is not None else _default_sidecar_path(dataset_dir)
-    sidecar_sha = sha256_file(resolved_sidecar) if resolved_sidecar.is_file() else ""
+    sidecar_bytes = resolved_sidecar.read_bytes() if resolved_sidecar.is_file() else None
+    sidecar_sha = sha256_bytes(sidecar_bytes) if sidecar_bytes is not None else ""
+    is_hanchan = ds.manifest.get("export_mode") == HANCHAN_EXPORT_MODE
+    training_objective = HANCHAN_OBJECTIVE if is_hanchan else ROUND_OBJECTIVE
+    if resumed_objective is not None and resumed_objective != training_objective:
+        raise L1PpoTrainingError(
+            "TRAINING_OBJECTIVE_MISMATCH",
+            f"Resume checkpoint objective {resumed_objective!r} differs from dataset objective {training_objective!r}.",
+        )
+    gamma = args.gamma if args.gamma is not None else (1.0 if is_hanchan else 0.99)
+    gae_lambda = args.gae_lambda if args.gae_lambda is not None else (1.0 if is_hanchan else 0.95)
+    if not (0.0 <= gamma <= 1.0 and 0.0 <= gae_lambda <= 1.0):
+        raise L1PpoTrainingError("INVALID_HYPERPARAM", "Gamma and GAE lambda must be within [0, 1].")
 
     for prev in prior_lineage:
         if prev["dataset_manifest_sha256"] == ds_manifest_sha or (sidecar_sha and prev["sidecar_sha256"] == sidecar_sha):
@@ -626,7 +668,9 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
                 f"Rollout dataset {dataset_dir} (manifest={ds_manifest_sha}) was already consumed in round {prev['ppo_round']}.",
             )
 
-    sidecar_doc = json.loads(resolved_sidecar.read_text(encoding="utf-8")) if resolved_sidecar.is_file() else {}
+    sidecar_doc = json.loads(sidecar_bytes) if sidecar_bytes is not None else {}
+    if not is_hanchan and isinstance(sidecar_doc, dict) and "hanchan_matches" in sidecar_doc:
+        raise L1PpoTrainingError("ROLLOUT_MODE_MISMATCH", "Half-match settlements require the half-match dataset export mode.")
     mb = sidecar_doc.get("model_binding", {}) if isinstance(sidecar_doc, dict) else {}
     observed_sample_seed_hex = str(mb.get("master_ppo_sample_seed_hex") or "")
     if args.expected_sampling_seed is not None:
@@ -667,6 +711,10 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     if not observed_sample_seed_hex:
         raise L1PpoTrainingError("MISSING_SAMPLING_SEED", "Verified sidecar lacks master_ppo_sample_seed_hex.")
 
+    if sha256_file(resolved_sidecar) != sidecar_sha:
+        raise L1PpoTrainingError("PPO_SIDECAR_CHANGED", "The PPO sidecar changed during verification.")
+    hanchan_matches = load_hanchan_matches(ds, sidecar_doc) if is_hanchan else None
+
     all_group_ids = sorted({str(rec["group_id"]) for sh in ds.shards for rec in sh.records})
     rollout_group_ids_sha = sha256_bytes(("\n".join(all_group_ids) + "\n").encode("utf-8"))
 
@@ -680,8 +728,9 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
         ds,
         report,
         allowed_splits=allowed_splits,
-        gamma=args.gamma,
-        gae_lambda=args.gae_lambda,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        hanchan_matches=hanchan_matches,
     )
 
     inp = batch["inputs"]
@@ -846,6 +895,8 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
         "total_samples": int(parity_summary["total_samples"]),
         "valid_transitions_all_splits": int(parity_summary["valid_transitions"]),
         "valid_transitions_trained": n_samples,
+        "training_objective": training_objective,
+        "matches_sampled": len(hanchan_matches) if hanchan_matches is not None else 0,
         "trained_splits": allowed_splits,
         "terminal_trajectories_all_splits": int(parity_summary["terminal_trajectories"]),
         "truncated_trajectories": int(parity_summary["truncated_trajectories"]),
@@ -861,6 +912,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
 
     ckpt_payload = {
         "checkpoint_format_version": PPO_CHECKPOINT_FORMAT_VERSION,
+        "training_objective": training_objective,
         "ordinary_logit_mode": logit_mode,
         "base_model_id": base_model_id,
         "model_id": round_model_id,
@@ -877,8 +929,8 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             "clip_eps": float(args.clip_eps),
             "vf_coef": float(args.vf_coef),
             "ent_coef": float(args.ent_coef),
-            "gamma": float(args.gamma),
-            "gae_lambda": float(args.gae_lambda),
+            "gamma": float(gamma),
+            "gae_lambda": float(gae_lambda),
             "max_grad_norm": float(args.max_grad_norm),
             "logit_reg_coef": float(args.logit_reg_coef),
             "logit_reg_threshold": float(args.logit_reg_threshold),
@@ -922,6 +974,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
         return {
             "mode": "ppo_init_from_bc" if args.init_bc_checkpoint is not None else "ppo_resume",
             "status": "PASS",
+            "training_objective": training_objective,
             "base_model_id": base_model_id,
             "model_id": round_model_id,
             "ppo_round": ppo_round,
@@ -935,6 +988,9 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
                 "trajectories_trained": batch["trajectories"],
                 "terminal_trajectories_trained": batch["terminal_trajectories"],
                 "transitions_trained": n_samples,
+                "matches_trained": batch["matches_trained"],
+                "excluded_match_seats": batch["excluded_match_seats"],
+                "mean_final_rank": batch["mean_final_rank"],
                 "mean_terminal_reward": batch["mean_terminal_reward"],
                 "mean_terminal_score": batch["mean_terminal_score"],
                 "advantage_raw_mean": batch["advantage_raw_mean"],
@@ -1017,8 +1073,8 @@ def main() -> int:
     parser.add_argument("--clip-eps", type=float, default=0.2)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--ent-coef", type=float, default=0.01)
-    parser.add_argument("--gamma", type=float, default=0.99)
-    parser.add_argument("--gae-lambda", type=float, default=0.95)
+    parser.add_argument("--gamma", type=float, help="Discount (half-match default 1.0, single-hand default 0.99).")
+    parser.add_argument("--gae-lambda", type=float, help="GAE lambda (half-match default 1.0, single-hand default 0.95).")
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--logit-reg-coef", type=float, default=2e-3)
     parser.add_argument("--logit-reg-threshold", type=float, default=20.0)

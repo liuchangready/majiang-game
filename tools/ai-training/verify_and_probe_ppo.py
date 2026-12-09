@@ -25,6 +25,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from hanchan_ppo import HANCHAN_EXPORT_MODE
 from dataset_reader import (
     DatasetValidationError,
     LoadedDataset,
@@ -346,7 +347,9 @@ def _load_and_verify_sidecar(
             if needed not in ds_sha_entries or ds_sha_entries[needed] != sha256_file(needed_path).lower():
                 raise PpoProbeError("PPO_SIDECAR_SHA256_MISMATCH", f"Dataset sha256.txt missing/mismatched entry for {needed}")
     ds_manifest_doc = json.loads(ds_manifest_path.read_text(encoding="utf-8"))
-    expected_rotation_count = 4 if "rotated" in str(ds_manifest_doc.get("export_mode") or "") else 1
+    export_mode = str(ds_manifest_doc.get("export_mode") or "")
+    expected_rotation_count = 4 if "rotated" in export_mode else 1
+    is_hanchan = export_mode == HANCHAN_EXPORT_MODE
 
     mb = doc.get("model_binding")
     if not isinstance(mb, dict):
@@ -383,13 +386,19 @@ def _load_and_verify_sidecar(
 
         room_id = str(ep.get("room_id") or "")
         m_room = re.match(r"^ds-(\d{4})-r(\d+)$", room_id)
-        if m_room:
+        expected_round_ordinal = None
+        if is_hanchan:
+            if re.fullmatch(r"hc-\d{4,}-r\d+", room_id) is None or room_id != ep_id:
+                raise PpoProbeError("PPO_SIDECAR_SEED_DERIVATION_MISMATCH", f"Unexpected half-match room for {ep_id!r}")
+            expected_round_ordinal = _ep_idx
+        elif m_room:
             ord_idx = int(m_room.group(1))
             rot_idx = int(m_room.group(2))
             if rot_idx != rotation_idx or ord_idx < 1:
                 raise PpoProbeError("PPO_SIDECAR_ROTATION_MISMATCH", f"Episode {ep_id} room_id={room_id!r} disagrees with rotation_index={rotation_idx}")
             expected_round_ordinal = ((ord_idx - 1) * expected_rotation_count) + rot_idx + 1
-            if "round_sample_ordinal" in ep and _require_strict_int(ep.get("round_sample_ordinal"), f"Episode {ep_id}.round_sample_ordinal", "PPO_SIDECAR_SEED_DERIVATION_MISMATCH") != expected_round_ordinal:
+        if expected_round_ordinal is not None:
+            if (is_hanchan or "round_sample_ordinal" in ep) and _require_strict_int(ep.get("round_sample_ordinal"), f"Episode {ep_id}.round_sample_ordinal", "PPO_SIDECAR_SEED_DERIVATION_MISMATCH") != expected_round_ordinal:
                 raise PpoProbeError(
                     "PPO_SIDECAR_SEED_DERIVATION_MISMATCH",
                     f"Episode {ep_id} round_sample_ordinal={ep.get('round_sample_ordinal')!r} != expected {expected_round_ordinal}",
@@ -401,6 +410,8 @@ def _load_and_verify_sidecar(
                     f"Episode {ep_id} round_sample_seed_hex={round_seed_hex} != expected 0x{expected_round_seed:016X}",
                 )
 
+        if ep_id in episodes_by_id:
+            raise PpoProbeError("PPO_SIDECAR_DUPLICATE_EPISODE", f"Duplicate sidecar episode {ep_id}")
         episodes_by_id[ep_id] = ep
         for srec in ep.get("records", []):
             key = (ep_id, int(srec["seat"]), int(srec["step_index_in_seat_episode"]))
@@ -1346,6 +1357,8 @@ def _build_gae_batch(
     gamma: float = 0.99,
     gae_lambda: float = 0.95,
 ) -> Dict[str, Any]:
+    if ds.manifest.get("export_mode") == HANCHAN_EXPORT_MODE:
+        raise PpoProbeError("SINGLE_HAND_PROBE_REQUIRED", "Use train_l1_ppo.py for half-match PPO verification and updates.")
     shard_map = {s.shard_id: s for s in ds.shards}
     split_transitions = [t for t in report.transitions if shard_map[t.shard_id].split == split]
     if not split_transitions:
