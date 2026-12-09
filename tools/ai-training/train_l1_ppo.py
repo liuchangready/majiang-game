@@ -52,7 +52,10 @@ from export_l1_ppo_onnx import (
 )
 from export_preflight_onnx import (
     INPUT_SPECS,
-    MahjongPreflightSmallNet,
+    MahjongV5Policy,
+    batched_policy_forward,
+    begin_ppo_updates,
+    build_checkpoint_model,
     OUTPUT_SPECS,
     canonicalize_f32,
     decode_sample_tensor,
@@ -207,7 +210,7 @@ def _build_contract_fixed_probe(samples_path: Path) -> Tuple[Dict[str, np.ndarra
     return probe, probe_ids, hasher.hexdigest()
 
 
-def _run_probe_forward(model: MahjongPreflightSmallNet, probe: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+def _run_probe_forward(model: MahjongV5Policy, probe: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
     was_training = model.training
     model.eval()
     with torch.no_grad():
@@ -401,8 +404,6 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     sampling_onnx = _load_and_verify_onnx_dir(args.sampling_onnx_dir)
     logit_mode = sampling_onnx["ordinary_logit_mode"]
 
-    model = MahjongPreflightSmallNet()
-    expected_cfg = _model_config_dict(model)
     exp_contract = _expected_contract_dict()
 
     if args.init_bc_checkpoint is not None:
@@ -423,8 +424,10 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             )
         if bc_ckpt.get("contract") != exp_contract:
             raise L1PpoTrainingError("CHECKPOINT_CONTRACT_MISMATCH", f"BC checkpoint contract mismatch: {bc_ckpt.get('contract')!r}")
-        if bc_ckpt.get("model_config") != expected_cfg:
-            raise L1PpoTrainingError("CHECKPOINT_MODEL_CONFIG_MISMATCH", "BC checkpoint model_config mismatch.")
+        try:
+            model = build_checkpoint_model(bc_ckpt.get("model_config"))
+        except ValueError as exc:
+            raise L1PpoTrainingError("CHECKPOINT_MODEL_CONFIG_MISMATCH", str(exc)) from exc
 
         init_onnx = _load_and_verify_onnx_dir(args.init_onnx_dir)
         if init_onnx["source_checkpoint_sha256"] != bc_ckpt_sha.lower():
@@ -502,8 +505,8 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             expected_checkpoint_sha256=None,
             actual_checkpoint_sha256=resume_sha,
         )
-        if ppo_ckpt["model_config"] != expected_cfg:
-            raise L1PpoTrainingError("CHECKPOINT_MODEL_CONFIG_MISMATCH", "PPO checkpoint model_config mismatch.")
+        # The payload validation already checked architecture metadata and tensor state.
+        model = build_checkpoint_model(ppo_ckpt["model_config"])
 
         base_model_id = str(ppo_ckpt["base_model_id"])
         if args.ppo_model_id != DEFAULT_PPO_BASE_MODEL_ID and args.ppo_model_id != base_model_id:
@@ -641,7 +644,8 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     ort_sess = ort.InferenceSession(str(sampling_onnx["onnx_path"]), sess_options=sess_opts, providers=["CPUExecutionProvider"])
 
     # verify_dataset_model_parity uses sampling_model in eval mode against recorded behavior_log_prob / value_estimate.
-    sampling_model = MahjongPreflightSmallNet(center_ordinary_logits=model.center_ordinary_logits)
+    model_config = _model_config_dict(model)
+    sampling_model = build_checkpoint_model(model_config, center_ordinary_logits=model.center_ordinary_logits)
     sampling_model.load_state_dict(model.state_dict(), strict=True)
     sampling_model.eval()
     report, parity_summary = verify_dataset_model_parity(
@@ -692,7 +696,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     # Step-0 pre-update ratio & value check
     model.eval()
     with torch.no_grad():
-        ord0, _, val0 = model(*model_inputs)
+        ord0, val0 = batched_policy_forward(model, model_inputs)
         if not (bool(torch.all(torch.isfinite(ord0)).item()) and bool(torch.all(torch.isfinite(val0)).item())):
             raise L1PpoTrainingError("NON_FINITE_MODEL_OUTPUT", "Pre-update forward yielded non-finite outputs.")
         lp_vec0 = _compute_masked_log_probs_torch(ord0, mask)
@@ -713,7 +717,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
     eff_mb = min(args.minibatch_size, n_samples)
     global_update_step = prev_global_update_step
     epoch_logs: List[Dict[str, Any]] = []
-    model.train()
+    begin_ppo_updates(model)
     train_t0 = time.perf_counter()
 
     for epoch_idx in range(1, args.ppo_epochs + 1):
@@ -817,7 +821,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
 
     model.eval()
     with torch.no_grad():
-        _, _, val_after = model(*model_inputs)
+        _, val_after = batched_policy_forward(model, model_inputs)
         ret_np = rets.numpy()
         val_after_np = val_after.squeeze(-1).numpy()
         var_y = float(np.var(ret_np))
@@ -879,7 +883,7 @@ def run_ppo_round_step(args: argparse.Namespace) -> int:
             "logit_reg_coef": float(args.logit_reg_coef),
             "logit_reg_threshold": float(args.logit_reg_threshold),
         },
-        "model_config": expected_cfg,
+        "model_config": model_config,
         "progress": {
             "ppo_round": ppo_round,
             "global_update_step": global_update_step,

@@ -49,8 +49,12 @@ from dataset_reader import (
 from npy_io import NPY_MAGIC, NpyFormatError, parse_npy_bytes
 from export_preflight_onnx import (
     INPUT_SPECS,
-    MASKED_LOGIT_VALUE,
-    MahjongPreflightSmallNet,
+    LEGACY_ARCHITECTURE,
+    MORTAL_S42_ARCHITECTURE,
+    MahjongV5Policy,
+    build_checkpoint_model,
+    build_policy_model,
+    model_config_dict as _model_config_dict,
     OUTPUT_SPECS,
     canonicalize_f32,
     decode_sample_tensor,
@@ -732,7 +736,7 @@ def build_fixed_probe(
 
 
 @torch.no_grad()
-def run_probe_forward(model: MahjongPreflightSmallNet, probe: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+def run_probe_forward(model: MahjongV5Policy, probe: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
     was_training = model.training
     model.eval()
     inputs = tuple(torch.from_numpy(probe[name].copy()) for name, _ in INPUT_SPECS)
@@ -748,7 +752,7 @@ def run_probe_forward(model: MahjongPreflightSmallNet, probe: Dict[str, np.ndarr
 
 @torch.no_grad()
 def evaluate_split(
-    model: MahjongPreflightSmallNet,
+    model: MahjongV5Policy,
     split_tensors: Dict[str, np.ndarray],
     batch_size: int = 128,
     *,
@@ -824,7 +828,7 @@ def _param_l2_delta(params_a: Sequence[torch.Tensor], model_b: torch.nn.Module) 
 
 
 def _train_steps(
-    model: MahjongPreflightSmallNet,
+    model: MahjongV5Policy,
     optimizer: torch.optim.Optimizer,
     train_tensors: Dict[str, np.ndarray],
     *,
@@ -929,23 +933,10 @@ def _contract_header(manifest: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _model_config_dict(model: MahjongPreflightSmallNet) -> Dict[str, Any]:
-    return {
-        "arch": "MahjongPreflightSmallNet",
-        "channels": 64,
-        "d_state": 128,
-        "num_res_blocks": 2,
-        "num_attn_blocks": 2,
-        "attn_heads": 2,
-        "masked_logit_value": MASKED_LOGIT_VALUE,
-        "parameter_count": sum(int(p.numel()) for p in model.parameters()),
-    }
-
-
 def _build_checkpoint_payload(
     *,
     model_id: str,
-    model: MahjongPreflightSmallNet,
+    model: MahjongV5Policy,
     optimizer: torch.optim.Optimizer,
     lr: float,
     weight_decay: float,
@@ -1126,7 +1117,8 @@ def run_fresh_train(args: argparse.Namespace) -> int:
         n_train = int(split_data["train"]["labels"].shape[0])
         order_perm = batch_rng.permutation(n_train)
 
-        model = MahjongPreflightSmallNet()
+        architecture = args.architecture or MORTAL_S42_ARCHITECTURE
+        model = build_policy_model(architecture)
         non_man_diff = verify_suit_isolation(model)
         init_params = _clone_params(model)
 
@@ -1368,12 +1360,14 @@ def run_resume_train(args: argparse.Namespace) -> int:
             shard_sha256s=shard_sha256s,
         )
 
-        model = MahjongPreflightSmallNet()
-        expected_cfg = _model_config_dict(model)
-        if ckpt["model_config"] != expected_cfg:
+        try:
+            model = build_checkpoint_model(ckpt["model_config"])
+        except ValueError as exc:
+            raise L1BcValidationError("CHECKPOINT_MODEL_CONFIG_MISMATCH", str(exc)) from exc
+        if args.architecture is not None and args.architecture != ckpt["model_config"]["arch"]:
             raise L1BcValidationError(
                 "CHECKPOINT_MODEL_CONFIG_MISMATCH",
-                f"Checkpoint model_config={ckpt['model_config']!r} != {expected_cfg!r}",
+                f"--architecture={args.architecture!r} differs from checkpoint {ckpt['model_config']['arch']!r}.",
             )
 
         set_deterministic_cpu(int(ckpt["rng_state"]["seed"]), args.num_threads)
@@ -1615,7 +1609,9 @@ def main() -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--samples-path", type=Path, default=Path("tests/ai-tensor-contract-v1/samples.v1.json"))
-    parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID)
+    parser.add_argument("--model-id", type=str)
+    parser.add_argument("--architecture", choices=(MORTAL_S42_ARCHITECTURE, LEGACY_ARCHITECTURE),
+                        help="Fresh training defaults to MortalS42V5Net. Resume uses checkpoint metadata.")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--max-steps", type=int, default=24)
     parser.add_argument("--additional-steps", type=int, default=8)
@@ -1637,6 +1633,8 @@ def main() -> int:
             raise L1BcValidationError("INVALID_HEARTBEAT", "--heartbeat-seconds must be > 0.")
         if args.resume is not None:
             return run_resume_train(args)
+        if args.model_id is None:
+            args.model_id = DEFAULT_MODEL_ID if args.architecture == LEGACY_ARCHITECTURE else "mahjong-l1-bc-mortal-s42-v1"
         return run_fresh_train(args)
     except (DatasetValidationError, L1BcValidationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

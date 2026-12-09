@@ -35,12 +35,15 @@ from dataset_reader import (
 )
 from export_preflight_onnx import (
     INPUT_SPECS,
-    MahjongPreflightSmallNet,
+    MahjongV5Policy,
+    batched_policy_forward,
+    begin_ppo_updates,
+    build_checkpoint_model,
     sha256_bytes,
     sha256_file,
 )
 from npy_io import encode_npy_bytes, parse_npy_bytes
-from train_l1_bc import CHECKPOINT_FORMAT_VERSION, _model_config_dict
+from train_l1_bc import CHECKPOINT_FORMAT_VERSION
 
 _MASK64 = (1 << 64) - 1
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -530,7 +533,7 @@ def _verify_dataset_model_identity(
 
 def verify_dataset_model_parity(
     ds: LoadedDataset,
-    model: MahjongPreflightSmallNet,
+    model: MahjongV5Policy,
     ort_sess: Any,
     *,
     expected_model_id: str,
@@ -989,7 +992,7 @@ def _resign_all_hashes_and_sidecar(case_dir: Path, sidecar_path: Path) -> None:
 def run_real_ppo_negative_matrix(
     real_ppo_dir: Path,
     truncated_ppo_dir: Path,
-    model: MahjongPreflightSmallNet,
+    model: MahjongV5Policy,
     ort_sess: ort.InferenceSession,
     expected_model_id: str,
     expected_onnx_sha256: str,
@@ -1437,9 +1440,10 @@ def run_bounded_ppo_probe(
     if ckpt.get("checkpoint_format_version") != CHECKPOINT_FORMAT_VERSION:
         raise PpoProbeError("CHECKPOINT_FORMAT_MISMATCH", f"Unexpected format {ckpt.get('checkpoint_format_version')!r}")
 
-    model = MahjongPreflightSmallNet()
-    if ckpt.get("model_config") != _model_config_dict(model):
-        raise PpoProbeError("CHECKPOINT_CONFIG_MISMATCH", "Checkpoint model_config mismatch")
+    try:
+        model = build_checkpoint_model(ckpt.get("model_config"))
+    except ValueError as exc:
+        raise PpoProbeError("CHECKPOINT_CONFIG_MISMATCH", str(exc)) from exc
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
 
     _heartbeat("ppo_probe:build_batch", hb_state, hb_interval, deadline, timeout_seconds)
@@ -1460,7 +1464,7 @@ def run_bounded_ppo_probe(
 
     model.eval()
     with torch.no_grad():
-        ord0, _, val0 = model(*model_inputs)
+        ord0, val0 = batched_policy_forward(model, model_inputs)
         if not (bool(torch.all(torch.isfinite(ord0)).item()) and bool(torch.all(torch.isfinite(val0)).item())):
             raise PpoProbeError("NON_FINITE_MODEL_OUTPUT", "Step 0 pre-update check yielded non-finite outputs")
         lp_vec0 = _compute_masked_log_probs_torch(ord0, mask)
@@ -1482,34 +1486,48 @@ def run_bounded_ppo_probe(
     if step0_ratio_max_dev > 1e-4:
         raise PpoProbeError("STEP0_RATIO_MISMATCH", f"Pre-update ratio deviated from 1.0 by {step0_ratio_max_dev}")
 
-    model.train()
+    begin_ppo_updates(model)
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     step_logs: List[Dict[str, Any]] = []
 
     for step_idx in range(1, steps + 1):
         _heartbeat(f"ppo_probe:step_{step_idx}_start", hb_state, hb_interval, deadline, timeout_seconds)
         optimizer.zero_grad(set_to_none=True)
-        ord_logits, _, values = model(*model_inputs)
-        if not (bool(torch.all(torch.isfinite(ord_logits)).item()) and bool(torch.all(torch.isfinite(values)).item())):
-            raise PpoProbeError("NON_FINITE_MODEL_OUTPUT", f"Step {step_idx} emitted non-finite forward outputs")
-        lp_vec = _compute_masked_log_probs_torch(ord_logits, mask)
-        probs = torch.where(mask == 1.0, torch.exp(lp_vec), torch.zeros_like(lp_vec))
-        entropy = -(probs * torch.where(mask == 1.0, lp_vec, torch.zeros_like(lp_vec))).sum(dim=-1).mean()
+        # Accumulate a full-batch gradient while releasing each chunk's activations.
+        metrics = torch.zeros(4, dtype=torch.float64)
+        log_ratios = []
+        for start in range(0, len(actions), 128):
+            _heartbeat(f"ppo_probe:step_{step_idx}_batch", hb_state, hb_interval, deadline, timeout_seconds)
+            chunk = slice(start, min(start + 128, len(actions)))
+            ord_logits, _, values = model(*(tensor[chunk] for tensor in model_inputs))
+            if not (bool(torch.all(torch.isfinite(ord_logits)).item()) and bool(torch.all(torch.isfinite(values)).item())):
+                raise PpoProbeError("NON_FINITE_MODEL_OUTPUT", f"Step {step_idx} emitted non-finite forward outputs")
+            chunk_mask = mask[chunk]
+            lp_vec = _compute_masked_log_probs_torch(ord_logits, chunk_mask)
+            probs = torch.where(chunk_mask == 1.0, torch.exp(lp_vec), torch.zeros_like(lp_vec))
+            entropy = -(probs * torch.where(chunk_mask == 1.0, lp_vec, torch.zeros_like(lp_vec))).sum(dim=-1).mean()
 
-        new_lp = lp_vec.gather(1, actions.unsqueeze(1)).squeeze(1)
-        log_ratio = new_lp - old_lps
+            new_lp = lp_vec.gather(1, actions[chunk].unsqueeze(1)).squeeze(1)
+            log_ratio = new_lp - old_lps[chunk]
+            ratio = torch.exp(log_ratio)
+
+            surr1 = ratio * adv[chunk]
+            surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv[chunk]
+            policy_loss = -torch.min(surr1, surr2).mean()
+            value_loss = 0.5 * F.mse_loss(values.squeeze(-1), rets[chunk])
+            loss = policy_loss + vf_coef * value_loss - ent_coef * entropy
+
+            if not torch.isfinite(loss):
+                raise PpoProbeError("NON_FINITE_PPO_LOSS", f"Step {step_idx} produced non-finite loss={loss.item()}")
+
+            fraction = (chunk.stop - chunk.start) / len(actions)
+            (loss * fraction).backward()
+            metrics += torch.stack((policy_loss, value_loss, entropy, loss)).detach().double() * fraction
+            log_ratios.append(log_ratio.detach())
+
+        policy_loss, value_loss, entropy, loss = metrics.tolist()
+        log_ratio = torch.cat(log_ratios)
         ratio = torch.exp(log_ratio)
-
-        surr1 = ratio * adv
-        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv
-        policy_loss = -torch.min(surr1, surr2).mean()
-        value_loss = 0.5 * F.mse_loss(values.squeeze(-1), rets)
-        loss = policy_loss + vf_coef * value_loss - ent_coef * entropy
-
-        if not torch.isfinite(loss):
-            raise PpoProbeError("NON_FINITE_PPO_LOSS", f"Step {step_idx} produced non-finite loss={loss.item()}")
-
-        loss.backward()
         for p_name, param in model.named_parameters():
             if param.grad is not None and not torch.all(torch.isfinite(param.grad)):
                 raise PpoProbeError("NON_FINITE_PPO_GRAD", f"Step {step_idx} non-finite grad in {p_name}")
@@ -1528,10 +1546,10 @@ def run_bounded_ppo_probe(
                 "ratio_mean": float(ratio.mean().item()),
                 "ratio_min": float(ratio.min().item()),
                 "ratio_max": float(ratio.max().item()),
-                "policy_loss": float(policy_loss.item()),
-                "value_loss": float(value_loss.item()),
-                "entropy": float(entropy.item()),
-                "total_loss": float(loss.item()),
+                "policy_loss": policy_loss,
+                "value_loss": value_loss,
+                "entropy": entropy,
+                "total_loss": loss,
                 "grad_norm": grad_norm,
                 "approx_kl": approx_kl,
                 "clip_fraction": clip_frac,
@@ -1623,7 +1641,10 @@ def main() -> int:
             raise PpoProbeError("ONNX_SHA_MISMATCH", "ONNX sha256 mismatch")
 
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        model = MahjongPreflightSmallNet()
+        try:
+            model = build_checkpoint_model(ckpt.get("model_config"))
+        except ValueError as exc:
+            raise PpoProbeError("CHECKPOINT_CONFIG_MISMATCH", str(exc)) from exc
         model.load_state_dict(ckpt["model_state_dict"], strict=True)
         model.eval()
 

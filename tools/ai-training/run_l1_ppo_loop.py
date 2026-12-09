@@ -53,8 +53,8 @@ from dataset_reader import (
     EXPECTED_SCHEMA_VERSION,
 )
 from export_l1_ppo_onnx import L1PpoExportError, validate_ppo_checkpoint_payload
-from export_preflight_onnx import MahjongPreflightSmallNet, sha256_bytes, sha256_file
-from train_l1_bc import CHECKPOINT_FORMAT_VERSION as BC_CHECKPOINT_FORMAT_VERSION, _model_config_dict
+from export_preflight_onnx import build_checkpoint_model, sha256_bytes, sha256_file
+from train_l1_bc import CHECKPOINT_FORMAT_VERSION as BC_CHECKPOINT_FORMAT_VERSION
 
 LOOP_STATE_SCHEMA = "mahjong-l1-ppo-loop-state-v1"
 LOCK_FILENAME = ".l1_ppo_loop.lock"
@@ -877,11 +877,14 @@ def _verify_initial_bc_and_onnx(cfg: Dict[str, Any]) -> Dict[str, str]:
 
     bc_ckpt = torch.load(bc_ckpt_path, map_location="cpu", weights_only=False)
     expected_contract = _expected_contract_dict()
-    expected_model_cfg = _model_config_dict(MahjongPreflightSmallNet())
     if not isinstance(bc_ckpt, dict) or bc_ckpt.get("checkpoint_format_version") != BC_CHECKPOINT_FORMAT_VERSION:
         raise PpoLoopError("CHECKPOINT_FORMAT_MISMATCH", "Initial BC checkpoint format mismatch.")
-    if bc_ckpt.get("contract") != expected_contract or bc_ckpt.get("model_config") != expected_model_cfg:
-        raise PpoLoopError("CHECKPOINT_CONTRACT_MISMATCH", "Initial BC checkpoint contract/model_config mismatch.")
+    if bc_ckpt.get("contract") != expected_contract:
+        raise PpoLoopError("CHECKPOINT_CONTRACT_MISMATCH", "Initial BC checkpoint contract mismatch.")
+    try:
+        build_checkpoint_model(bc_ckpt.get("model_config"))
+    except ValueError as exc:
+        raise PpoLoopError("CHECKPOINT_CONTRACT_MISMATCH", f"Initial BC checkpoint: {exc}") from exc
 
     manifest_sha = sha256_file(init_manifest_path).lower()
     if cfg.get("init_onnx_manifest_sha256") and manifest_sha != str(cfg["init_onnx_manifest_sha256"]).lower():
@@ -1245,6 +1248,11 @@ def run_loop(args: argparse.Namespace) -> int:
             state = json.loads(state_path.read_text(encoding="utf-8"))
             cfg = state["config"]
             _validate_cfg_timeouts(cfg)
+            rollout_threads = cfg.get("onnx_intra_op_threads", 1)
+            if type(rollout_threads) is not int or rollout_threads < 1:
+                raise PpoLoopError("INVALID_ONNX_THREADS", "Saved ONNX inference thread count must be a positive integer.")
+            if args.onnx_intra_op_threads is not None and args.onnx_intra_op_threads != rollout_threads:
+                raise PpoLoopError("ONNX_THREADS_MISMATCH", "Resume uses the rollout thread count saved in the loop configuration.")
             init_info = _verify_initial_bc_and_onnx(cfg)
             _verify_sealed_rounds(run_dir, state, init_info)
             sealed_rounds: List[Dict[str, Any]] = list(state["sealed_rounds"])
@@ -1319,6 +1327,7 @@ def run_loop(args: argparse.Namespace) -> int:
         "train_seed": int(args.train_seed),
         "rounds_per_iter": int(args.rounds_per_iter),
         "export_workers": int(args.export_workers),
+        "onnx_intra_op_threads": args.onnx_intra_op_threads or 1,
         "seat_profiles": args.seat_profiles,
         "character_ids": args.character_ids,
         "authorized_seats": args.authorized_seats,
@@ -1459,6 +1468,9 @@ def _execute_remaining_rounds(
             "--overall-timeout-minutes",
             str(max(1, int(math.ceil(rollout_timeout_s / 60.0)))) if rollout_timeout_s > 0.0 else "60",
         ]
+        rollout_threads = cfg.get("onnx_intra_op_threads", 1)
+        if rollout_threads != 1:
+            rollout_cmd.extend(["--onnx-intra-op-threads", str(rollout_threads)])
         rc = _run_subprocess_with_heartbeat(
             rollout_cmd,
             cwd=repo_root,
@@ -1673,6 +1685,8 @@ def main() -> int:
     parser.add_argument("--train-seed", type=int, default=2026120731)
     parser.add_argument("--rounds-per-iter", type=int, default=16)
     parser.add_argument("--export-workers", type=int, default=4)
+    parser.add_argument("--onnx-intra-op-threads", type=int, default=None,
+                        help="CPU inference threads per rollout worker (fresh default: 1, resume: saved count).")
     parser.add_argument("--seat-profiles", type=str, default="onnx-cpu,onnx-cpu,onnx-cpu,onnx-cpu")
     parser.add_argument("--character-ids", type=str, default="octopus,octopus,octopus,octopus")
     parser.add_argument("--authorized-seats", type=str, default="all")
@@ -1708,6 +1722,8 @@ def main() -> int:
         ):
             if not math.isfinite(float(t_val)) or float(t_val) < 0.0:
                 raise PpoLoopError("INVALID_TIMEOUT", f"{t_name} must be finite and >= 0, got {t_val!r}.")
+        if args.onnx_intra_op_threads is not None and args.onnx_intra_op_threads < 1:
+            raise PpoLoopError("INVALID_ONNX_THREADS", "--onnx-intra-op-threads must be >= 1.")
         if args.round_timeout_seconds < 1:
             raise PpoLoopError("INVALID_TIMEOUT", "--round-timeout-seconds must be >= 1.")
         return run_loop(args)

@@ -41,7 +41,9 @@ from export_preflight_onnx import (
     DEFAULT_OPSET,
     INPUT_SPECS,
     MASKED_LOGIT_VALUE,
-    MahjongPreflightSmallNet,
+    MahjongV5Policy,
+    build_checkpoint_model,
+    trained_architecture_manifest,
     OUTPUT_SPECS,
     REL_TOLERANCE,
     canonicalize_f32,
@@ -52,7 +54,6 @@ from export_preflight_onnx import (
     sha256_file,
     verify_suit_isolation,
 )
-from train_l1_bc import _model_config_dict
 
 PPO_CHECKPOINT_FORMAT_VERSION = "mahjong-l1-ppo-checkpoint-v1"
 RAW_ORDINARY_LOGITS = "raw-v1"
@@ -106,7 +107,7 @@ def _is_non_neg_int(value: Any) -> bool:
     return type(value) is int and value >= 0
 
 
-def _validate_model_state_dict(sd: Any, ref_model: MahjongPreflightSmallNet) -> None:
+def _validate_model_state_dict(sd: Any, ref_model: MahjongV5Policy) -> None:
     if not isinstance(sd, dict):
         raise L1PpoExportError("MODEL_STATE_INVALID", "Checkpoint model_state_dict must be a dict.")
     ref_sd = ref_model.state_dict()
@@ -138,7 +139,7 @@ def _validate_model_state_dict(sd: Any, ref_model: MahjongPreflightSmallNet) -> 
 def _validate_optimizer_config_and_state(
     opt_cfg: Any,
     opt_sd: Any,
-    ref_model: MahjongPreflightSmallNet,
+    ref_model: MahjongV5Policy,
     *,
     global_update_step: int,
 ) -> None:
@@ -467,13 +468,10 @@ def validate_ppo_checkpoint_payload(
         if not _is_non_neg_int(prog.get(non_neg)):
             raise L1PpoExportError("CHECKPOINT_PROGRESS_INVALID", f"Checkpoint progress.{non_neg} invalid: {prog.get(non_neg)!r}")
 
-    ref_model = MahjongPreflightSmallNet()
-    expected_cfg = _model_config_dict(ref_model)
-    if ckpt.get("model_config") != expected_cfg:
-        raise L1PpoExportError(
-            "CHECKPOINT_MODEL_CONFIG_MISMATCH",
-            f"Checkpoint model_config={ckpt.get('model_config')!r} != {expected_cfg!r}",
-        )
+    try:
+        ref_model = build_checkpoint_model(ckpt.get("model_config"))
+    except ValueError as exc:
+        raise L1PpoExportError("CHECKPOINT_MODEL_CONFIG_MISMATCH", str(exc)) from exc
     _validate_model_state_dict(ckpt.get("model_state_dict"), ref_model)
     _validate_optimizer_config_and_state(
         ckpt.get("optimizer_config"),
@@ -532,13 +530,10 @@ def export_ppo_checkpoint_to_onnx(
     contract_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     samples_doc = json.loads(samples_path.read_text(encoding="utf-8"))
 
-    model = MahjongPreflightSmallNet(center_ordinary_logits=True)
-    expected_cfg = _model_config_dict(model)
-    if ckpt["model_config"] != expected_cfg:
-        raise L1PpoExportError(
-            "CHECKPOINT_MODEL_CONFIG_MISMATCH",
-            f"Checkpoint model_config={ckpt['model_config']!r} != {expected_cfg!r}",
-        )
+    try:
+        model = build_checkpoint_model(ckpt["model_config"], center_ordinary_logits=True)
+    except ValueError as exc:
+        raise L1PpoExportError("CHECKPOINT_MODEL_CONFIG_MISMATCH", str(exc)) from exc
 
     model.load_state_dict(ckpt["model_state_dict"], strict=True)
     model.eval()
@@ -553,7 +548,6 @@ def export_ppo_checkpoint_to_onnx(
     onnx_sha = sha256_bytes(onnx_bytes_a)
     onnx_model = onnx.load_from_string(onnx_bytes_a)
     op_counts = Counter(node.op_type for node in onnx_model.graph.node)
-    param_count = sum(int(p.numel()) for p in model.parameters())
 
     sess_opts = ort.SessionOptions()
     sess_opts.intra_op_num_threads = 1
@@ -793,21 +787,7 @@ def export_ppo_checkpoint_to_onnx(
                 "provider": "CPUExecutionProvider",
             },
         },
-        "architecture": {
-            "parameter_count": param_count,
-            "suit_partition_type_index": {
-                "man": [0, 9],
-                "sou": [9, 18],
-                "pin": [18, 27],
-                "honor": [27, 34],
-            },
-            "stem_channels": 64,
-            "res_blocks": 2,
-            "attn_blocks": 2,
-            "attn_heads": 2,
-            "state_dim": 128,
-            "masked_logit_value": MASKED_LOGIT_VALUE,
-        },
+        "architecture": trained_architecture_manifest(model),
         "onnx_artifact": {
             "file": onnx_filename,
             "size_bytes": len(onnx_bytes_a),

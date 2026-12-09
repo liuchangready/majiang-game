@@ -131,31 +131,15 @@ class LightweightSelfAttentionBlock(nn.Module):
         return self.norm2(x + ffn_out)
 
 
-class MahjongPreflightSmallNet(nn.Module):
-    """Representative small FP32 network matching ai-tensor-contract-v1."""
+class MahjongV5Policy(nn.Module):
+    """V5 candidate policies and PPO value with a replaceable board encoder."""
 
-    def __init__(
-        self,
-        channels: int = 64,
-        d_state: int = 128,
-        num_res_blocks: int = 2,
-        num_attn_blocks: int = 2,
-        *,
-        center_ordinary_logits: bool = False,
-    ) -> None:
+    def __init__(self, *, center_ordinary_logits: bool = False) -> None:
         super().__init__()
         self.center_ordinary_logits = center_ordinary_logits
-        self.stem = SuitIsolatedConv1d(76, channels)
-        self.res_blocks = nn.ModuleList(
-            [SuitIsolatedResBlock(channels, 5) for _ in range(num_res_blocks)]
-        )
-        self.pos_embed = nn.Parameter(torch.randn(1, 34, channels) * 0.05)
-        self.attn_blocks = nn.ModuleList(
-            [LightweightSelfAttentionBlock(channels, num_heads=2, ffn_dim=channels * 2) for _ in range(num_attn_blocks)]
-        )
-        self.board_pool_proj = nn.Linear(channels, d_state)
 
-        # L2 Cheat Residual Adapter (seeded random weights for preflight)
+    def _init_policy_heads(self, d_state: int) -> None:
+        # L2 Cheat Residual Adapter
         self.cheat_adapter_in = nn.Linear(d_state + 20, 64)
         self.cheat_adapter_out = nn.Linear(64, d_state)
 
@@ -172,6 +156,9 @@ class MahjongPreflightSmallNet(nn.Module):
         # Head 3: Value
         self.value_head = nn.Linear(d_state, 1)
 
+    def encode_board(self, board: torch.Tensor, style: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
     def forward(
         self,
         board_features: torch.Tensor,
@@ -182,17 +169,7 @@ class MahjongPreflightSmallNet(nn.Module):
         cheat_option_features: torch.Tensor,
         cheat_option_mask: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # 1. Suit-isolated stem + 1D-ResNet + FiLM
-        x = F.relu(self.stem(board_features))
-        for block in self.res_blocks:
-            x = block(x, character_style)
-
-        # 2. 34-tile-type Self-Attention
-        tokens = x.transpose(1, 2) + self.pos_embed
-        for attn in self.attn_blocks:
-            tokens = attn(tokens)
-        pooled = tokens.mean(dim=1)
-        h_board = F.relu(self.board_pool_proj(pooled))
+        h_board = self.encode_board(board_features, character_style)
 
         # 3. Cheat context residual adapter
         cheat_in = torch.cat([h_board, cheat_context], dim=-1)
@@ -219,6 +196,204 @@ class MahjongPreflightSmallNet(nn.Module):
         # 6. Head 3: Value
         value = self.value_head(h_state)
         return ordinary_logits, cheat_logits, value
+
+
+
+class MahjongPreflightSmallNet(MahjongV5Policy):
+    """Original small model used by M2-05 and historical L1 checkpoints."""
+
+    def __init__(
+        self,
+        channels: int = 64,
+        d_state: int = 128,
+        num_res_blocks: int = 2,
+        num_attn_blocks: int = 2,
+        *,
+        center_ordinary_logits: bool = False,
+    ) -> None:
+        super().__init__(center_ordinary_logits=center_ordinary_logits)
+        self.channels = channels
+        self.d_state = d_state
+        self.num_res_blocks = num_res_blocks
+        self.num_attn_blocks = num_attn_blocks
+        self.attn_heads = 2
+        self.stem = SuitIsolatedConv1d(76, channels)
+        self.res_blocks = nn.ModuleList(
+            [SuitIsolatedResBlock(channels, 5) for _ in range(num_res_blocks)]
+        )
+        self.pos_embed = nn.Parameter(torch.randn(1, 34, channels) * 0.05)
+        self.attn_blocks = nn.ModuleList(
+            [LightweightSelfAttentionBlock(channels, num_heads=2, ffn_dim=channels * 2) for _ in range(num_attn_blocks)]
+        )
+        self.board_pool_proj = nn.Linear(channels, d_state)
+        self._init_policy_heads(d_state)
+
+    def encode_board(self, board_features: torch.Tensor, character_style: torch.Tensor) -> torch.Tensor:
+        # 1. Suit-isolated stem + 1D-ResNet + FiLM
+        x = F.relu(self.stem(board_features))
+        for block in self.res_blocks:
+            x = block(x, character_style)
+
+        # 2. 34-tile-type Self-Attention
+        tokens = x.transpose(1, 2) + self.pos_embed
+        for attn in self.attn_blocks:
+            tokens = attn(tokens)
+        pooled = tokens.mean(dim=1)
+        return F.relu(self.board_pool_proj(pooled))
+
+
+class SharedSuitStem(nn.Module):
+    """One shared convolution kernel with the V5 suit boundaries at its input."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(76, channels, 3, padding=1, bias=False)
+
+    def forward(self, board: torch.Tensor) -> torch.Tensor:
+        # A one-tile zero separator prevents the radius-one stem from seeing another suit.
+        separator = torch.zeros_like(board[:, :, :1])
+        separated = torch.cat((
+            board[:, :, :9], separator,
+            board[:, :, 9:18], separator,
+            board[:, :, 18:27], separator,
+            board[:, :, 27:],
+        ), dim=-1)
+        encoded = self.conv(separated)
+        return torch.cat((
+            encoded[:, :, :9], encoded[:, :, 10:19],
+            encoded[:, :, 20:29], encoded[:, :, 30:],
+        ), dim=-1)
+
+
+class MortalChannelAttentionBlock(nn.Module):
+    """Pre-activation 1D residual block gated by mean and max tile features."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.norm1 = nn.BatchNorm1d(channels, eps=1e-3, momentum=0.01)
+        self.conv1 = nn.Conv1d(channels, channels, 3, padding=1, bias=False)
+        self.norm2 = nn.BatchNorm1d(channels, eps=1e-3, momentum=0.01)
+        self.conv2 = nn.Conv1d(channels, channels, 3, padding=1, bias=False)
+        self.channel_gate = nn.Sequential(
+            nn.Linear(channels, channels // 16),
+            nn.Mish(),
+            nn.Linear(channels // 16, channels),
+        )
+        nn.init.zeros_(self.channel_gate[0].bias)
+        nn.init.zeros_(self.channel_gate[2].bias)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        residual = self.conv1(F.mish(self.norm1(features)))
+        residual = self.conv2(F.mish(self.norm2(residual)))
+        mean_gate = self.channel_gate(residual.mean(dim=-1))
+        max_gate = self.channel_gate(residual.amax(dim=-1))
+        gate = torch.sigmoid(mean_gate + max_gate).unsqueeze(-1)
+        return features + residual * gate
+
+
+class MortalS42V5Net(MahjongV5Policy):
+    """Mortal v4 residual board encoder at S42 width/depth, adapted to V5 tensors."""
+
+    channels = 192
+    num_res_blocks = 40
+    d_state = 1024
+    readout_channels = 32
+    num_attn_blocks = 0
+    attn_heads = 0
+
+    def __init__(self, *, center_ordinary_logits: bool = False) -> None:
+        super().__init__(center_ordinary_logits=center_ordinary_logits)
+        self.stem = SharedSuitStem(self.channels)
+        self.res_blocks = nn.Sequential(*(MortalChannelAttentionBlock(self.channels) for _ in range(self.num_res_blocks)))
+        self.readout_norm = nn.BatchNorm1d(self.channels, eps=1e-3, momentum=0.01)
+        self.readout_conv = nn.Conv1d(self.channels, self.readout_channels, 3, padding=1)
+        self.state_proj = nn.Linear(self.readout_channels * 34, self.d_state)
+        self.style_proj = nn.Linear(5, self.d_state, bias=False)
+        self._init_policy_heads(self.d_state)
+
+    def encode_board(self, board_features: torch.Tensor, character_style: torch.Tensor) -> torch.Tensor:
+        features = self.res_blocks(self.stem(board_features))
+        features = F.mish(self.readout_conv(F.mish(self.readout_norm(features))))
+        return F.mish(self.state_proj(features.flatten(start_dim=1)) + self.style_proj(character_style))
+
+
+LEGACY_ARCHITECTURE = "MahjongPreflightSmallNet"
+MORTAL_S42_ARCHITECTURE = "MortalS42V5Net"
+
+
+def build_policy_model(architecture: str, *, center_ordinary_logits: bool = False) -> MahjongV5Policy:
+    if architecture == LEGACY_ARCHITECTURE:
+        return MahjongPreflightSmallNet(center_ordinary_logits=center_ordinary_logits)
+    if architecture == MORTAL_S42_ARCHITECTURE:
+        return MortalS42V5Net(center_ordinary_logits=center_ordinary_logits)
+    raise ValueError(f"Unsupported L1 architecture: {architecture!r}")
+
+
+def model_config_dict(model: MahjongV5Policy) -> Dict[str, Any]:
+    return {
+        "arch": type(model).__name__,
+        "channels": model.channels,
+        "d_state": model.d_state,
+        "num_res_blocks": model.num_res_blocks,
+        "num_attn_blocks": model.num_attn_blocks,
+        "attn_heads": model.attn_heads,
+        "masked_logit_value": MASKED_LOGIT_VALUE,
+        "parameter_count": sum(p.numel() for p in model.parameters()),
+    }
+
+
+def build_checkpoint_model(config: Any, *, center_ordinary_logits: bool = False) -> MahjongV5Policy:
+    if not isinstance(config, dict):
+        raise ValueError("Checkpoint model_config must be a dictionary.")
+    model = build_policy_model(config.get("arch"), center_ordinary_logits=center_ordinary_logits)
+    expected = model_config_dict(model)
+    if config != expected:
+        raise ValueError(f"Checkpoint model_config={config!r} != {expected!r}")
+    return model
+
+
+def trained_architecture_manifest(model: MahjongV5Policy) -> Dict[str, Any]:
+    config = model_config_dict(model)
+    manifest = {
+        "parameter_count": config["parameter_count"],
+        "suit_partition_type_index": {
+            "man": [0, 9],
+            "sou": [9, 18],
+            "pin": [18, 27],
+            "honor": [27, 34],
+        },
+        "stem_channels": config["channels"],
+        "res_blocks": config["num_res_blocks"],
+        "attn_blocks": config["num_attn_blocks"],
+        "attn_heads": config["attn_heads"],
+        "state_dim": config["d_state"],
+        "masked_logit_value": MASKED_LOGIT_VALUE,
+    }
+    if isinstance(model, MortalS42V5Net):
+        manifest.update(arch=config["arch"], channel_attention_blocks=model.num_res_blocks)
+    return manifest
+
+
+def begin_ppo_updates(model: MahjongV5Policy) -> None:
+    model.train()
+    # Keep behavior-policy normalization independent of each shuffled PPO minibatch.
+    for layer in model.modules():
+        if isinstance(layer, nn.BatchNorm1d):
+            layer.eval()
+
+
+def batched_policy_forward(
+    model: MahjongV5Policy,
+    inputs: Tuple[torch.Tensor, ...],
+    batch_size: int = 128,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Bound pre-update activation memory for large rollouts."""
+    policies, values = [], []
+    for start in range(0, inputs[0].shape[0], batch_size):
+        policy, _, value = model(*(tensor[start : start + batch_size] for tensor in inputs))
+        policies.append(policy)
+        values.append(value)
+    return torch.cat(policies), torch.cat(values)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -262,7 +437,7 @@ def build_seeded_model(seed: int) -> MahjongPreflightSmallNet:
     return model
 
 
-def export_onnx_bytes(model: MahjongPreflightSmallNet, opset: int) -> bytes:
+def export_onnx_bytes(model: MahjongV5Policy, opset: int) -> bytes:
     dummy_inputs = tuple(
         torch.zeros((1,) + shape, dtype=torch.float32) for _, shape in INPUT_SPECS
     )
@@ -297,7 +472,7 @@ def export_onnx_bytes(model: MahjongPreflightSmallNet, opset: int) -> bytes:
         return single_path.read_bytes()
 
 
-def verify_suit_isolation(model: MahjongPreflightSmallNet) -> float:
+def verify_suit_isolation(model: MahjongV5Policy) -> float:
     """Verify Man [0:9] input perturbation produces strictly zero diff on Sou/Pin/Honor stem channels."""
     base = torch.zeros((1, 76, 34), dtype=torch.float32)
     pert = base.clone()
