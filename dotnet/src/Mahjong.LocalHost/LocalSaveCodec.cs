@@ -196,6 +196,15 @@ namespace Mahjong.LocalHost
                     WriteAudit(writer, save.RecoveryAudits[i]);
                 }
 
+                if (save.FileFormatVersion >= 2)
+                {
+                    WriteNullableString(writer, save.MortalOpeningRoundId);
+                    writer.Write(save.MortalOpeningDealerSeat.HasValue);
+                    if (save.MortalOpeningDealerSeat.HasValue) writer.Write(save.MortalOpeningDealerSeat.Value);
+                    writer.Write(save.MortalOpeningDealerDraw.HasValue);
+                    if (save.MortalOpeningDealerDraw.HasValue) writer.Write(save.MortalOpeningDealerDraw.Value);
+                }
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -301,6 +310,13 @@ namespace Mahjong.LocalHost
                     save.RecoveryAudits.Add(ReadAudit(reader));
                 }
 
+                if (save.FileFormatVersion == 2)
+                {
+                    save.MortalOpeningRoundId = ReadNullableString(reader);
+                    save.MortalOpeningDealerSeat = reader.ReadBoolean() ? reader.ReadInt32() : (int?)null;
+                    save.MortalOpeningDealerDraw = reader.ReadBoolean() ? reader.ReadInt32() : (int?)null;
+                }
+
                 if (stream.Position != stream.Length)
                 {
                     throw new InvalidDataException("Local save payload has trailing bytes.");
@@ -313,7 +329,7 @@ namespace Mahjong.LocalHost
 
         private static void ValidateLogicalShape(LocalSave save)
         {
-            if (save.FileFormatVersion != 1)
+            if (save.FileFormatVersion != 1 && save.FileFormatVersion != 2)
             {
                 throw new InvalidDataException(
                     "Local save file format version " + save.FileFormatVersion.ToString(CultureInfo.InvariantCulture) + " is not supported.");
@@ -339,6 +355,13 @@ namespace Mahjong.LocalHost
             {
                 throw new InvalidDataException("Local save base checkpoint digest does not match.");
             }
+
+            if (save.FileFormatVersion == 2 &&
+                (string.IsNullOrWhiteSpace(save.MortalOpeningRoundId) || !save.MortalOpeningDealerSeat.HasValue ||
+                 save.MortalOpeningDealerSeat.Value < 0 || save.MortalOpeningDealerSeat.Value > 3 ||
+                 !save.MortalOpeningDealerDraw.HasValue || save.MortalOpeningDealerDraw.Value < 0 ||
+                 save.MortalOpeningDealerDraw.Value >= TileId.Count))
+                throw new InvalidDataException("Local authority opening identity is invalid.");
 
             if (save.LatestTimingPayload.Length == 0 || save.LatestTimingPayloadSha256.IsEmpty ||
                 TablePayloadSha256.Compute(save.LatestTimingPayload) != save.LatestTimingPayloadSha256)

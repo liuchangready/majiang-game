@@ -113,6 +113,11 @@ namespace Mahjong.LocalHost
         public byte[] BaseCheckpointBlob { get; set; } = Array.Empty<byte>();
         public TablePayloadSha256 CheckpointSha256 { get; set; }
 
+        // V2 authority-only opening fact. No seat request, other hand, wall or seed is stored here.
+        public string? MortalOpeningRoundId { get; set; }
+        public int? MortalOpeningDealerSeat { get; set; }
+        public int? MortalOpeningDealerDraw { get; set; }
+
         public byte[] LatestTimingPayload { get; set; } = Array.Empty<byte>();
         public TablePayloadSha256 LatestTimingPayloadSha256 { get; set; }
 
@@ -181,6 +186,9 @@ namespace Mahjong.LocalHost
                 CurrentState = CloneState(),
                 BaseCheckpointBlob = (byte[])BaseCheckpointBlob.Clone(),
                 CheckpointSha256 = CheckpointSha256,
+                MortalOpeningRoundId = MortalOpeningRoundId,
+                MortalOpeningDealerSeat = MortalOpeningDealerSeat,
+                MortalOpeningDealerDraw = MortalOpeningDealerDraw,
                 LatestTimingPayload = (byte[])LatestTimingPayload.Clone(),
                 LatestTimingPayloadSha256 = LatestTimingPayloadSha256,
                 LatestCommittedFactsPayload = LatestCommittedFactsPayload == null

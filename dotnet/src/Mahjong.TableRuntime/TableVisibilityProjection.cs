@@ -267,11 +267,13 @@ namespace Mahjong.TableRuntime
             string? windowId,
             long deadlineMillis,
             long createdAtMillis,
-            string? bootId = null)
+            string? bootId = null,
+            uint? thirdTileId = null)
         {
             OfferId = ProtocolText.RequireId(offerId, nameof(offerId));
             FirstTileId = TableProjectionCopy.Tile(firstTileId, nameof(firstTileId));
             SecondTileId = TableProjectionCopy.Tile(secondTileId, nameof(secondTileId));
+            if (thirdTileId.HasValue) ThirdTileId = TableProjectionCopy.Tile(thirdTileId.Value, nameof(thirdTileId));
             WindowId = TableProjectionCopy.OptionalId(windowId);
             DrawKind = drawKind;
             CreatedTurnNumber = createdTurnNumber;
@@ -288,6 +290,8 @@ namespace Mahjong.TableRuntime
         public uint FirstTileId { get; }
 
         public uint SecondTileId { get; }
+
+        public uint? ThirdTileId { get; }
 
         public int CreatedTurnNumber { get; }
 
@@ -807,7 +811,7 @@ namespace Mahjong.TableRuntime
             }
 
             CheatPrivateView cheatView = RequireCheat(cheat).ViewFor(seat);
-            TableOwnerCheatView ownerCheat = BuildOwnerCheat(cheatView, seat);
+            TableOwnerCheatView ownerCheat = BuildOwnerCheat(cheatView, seat, context);
             return new TableOwnerPrivateView(
                 seat,
                 closed,
@@ -1268,7 +1272,7 @@ namespace Mahjong.TableRuntime
             PrivateCheatView contractCheat = BuildContractCheat(
                 cheatView,
                 privateFacts != null && privateFacts.HasPreparation,
-                seat);
+                seat, context);
 
             PlayerControlView? contractControl = control == null
                 ? null
@@ -1290,7 +1294,7 @@ namespace Mahjong.TableRuntime
                 contractControl);
         }
 
-        private static PrivateCheatView BuildContractCheat(CheatPrivateView view, bool hasPreparation, int seat)
+        private static PrivateCheatView BuildContractCheat(CheatPrivateView view, bool hasPreparation, int seat, TableProjectionContext context)
         {
             if (view.Seat != seat)
             {
@@ -1317,10 +1321,10 @@ namespace Mahjong.TableRuntime
                     StableReason(entry.Reason)));
             }
 
-            bool hasSleeve = view.ImmediateOffer != null ||
+            bool hasSleeve = (!context.HideImmediateSleeveOffer && view.ImmediateOffer != null) ||
                              view.OffTurnOffer != null ||
                              view.Reservation != null ||
-                             !string.IsNullOrEmpty(view.WindowId);
+                             (!context.HideOffTurnSleeveWindow && !string.IsNullOrEmpty(view.WindowId));
             return new PrivateCheatView(
                 view.Balance,
                 ledger,
@@ -1330,7 +1334,7 @@ namespace Mahjong.TableRuntime
                 hasPreparation);
         }
 
-        private static TableOwnerCheatView BuildOwnerCheat(CheatPrivateView view, int seat)
+        private static TableOwnerCheatView BuildOwnerCheat(CheatPrivateView view, int seat, TableProjectionContext context)
         {
             if (view.Seat != seat)
             {
@@ -1382,10 +1386,10 @@ namespace Mahjong.TableRuntime
                 view.Balance,
                 ledger,
                 marks,
-                MapOffer(view.ImmediateOffer),
+                context.HideImmediateSleeveOffer ? null : MapOffer(view.ImmediateOffer),
                 MapOffer(view.OffTurnOffer),
                 MapReservation(view.Reservation),
-                view.WindowId,
+                context.HideOffTurnSleeveWindow ? null : view.WindowId,
                 MapBeamOffer(view.BeamSwapOffer));
         }
 
@@ -1406,7 +1410,8 @@ namespace Mahjong.TableRuntime
                 offer.WindowId,
                 offer.DeadlineMillis,
                 offer.CreatedAtMillis,
-                offer.BootId);
+                offer.BootId,
+                offer.ThirdTile.HasValue ? unchecked((uint)offer.ThirdTile.Value.Value) : (uint?)null);
         }
 
         private static TableOwnerSleeveBloomReservationView? MapReservation(SleeveBloomReservation? reservation)

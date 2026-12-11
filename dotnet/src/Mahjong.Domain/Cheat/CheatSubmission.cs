@@ -253,7 +253,32 @@ namespace Mahjong.Domain.Cheat
             SleeveBloomConfig sleeveConfig,
             int seat,
             string requestId,
-            SleeveBloomActivationInput activationInput)
+            SleeveBloomActivationInput activationInput) =>
+            ActivateSleeveBloomWithFrozenInput(
+                state,
+                map,
+                context,
+                economy,
+                sleeveConfig,
+                seat,
+                requestId,
+                activationInput,
+                protectOffTurnThird: true);
+
+        /// <summary>
+        /// Immediate sleeve bloom activation with configurable off-turn third protection for legacy v5 journal recovery.
+        /// </summary>
+        public static CheatTransition ActivateSleeveBloomWithFrozenInput(
+            CheatState state,
+            TilePositionMap map,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            int seat,
+            string requestId,
+            SleeveBloomActivationInput activationInput,
+            bool protectOffTurnThird,
+            bool confirmedDraw = false)
         {
             if (state == null) throw new ArgumentNullException(nameof(state));
             if (map == null) throw new ArgumentNullException(nameof(map));
@@ -299,12 +324,15 @@ namespace Mahjong.Domain.Cheat
             }
 
             TileId secondTile;
+            TileId? thirdTile = null;
+            // A confirmed draw uses authoritative tile evidence instead of a client-selected request ID.
+            string traitInput = confirmedDraw ? TileStateHash.Format(map.StateHash) : requestId;
             if (drawKind == SleeveBloomDrawKind.Normal)
             {
                 if (activationInput.IsFrozen)
                 {
                     CheatTransition? frozenFailure = ResolveFrozenNormalWallCandidate(
-                        map, sleeve, activationInput, out secondTile);
+                        map, sleeve, activationInput, out secondTile, protectOffTurnThird);
                     if (frozenFailure != null)
                     {
                         return frozenFailure;
@@ -312,13 +340,20 @@ namespace Mahjong.Domain.Cheat
                 }
                 else
                 {
-                    int secondIndex = FindFirstAvailableWallIndex(map, sleeve);
+                    int secondIndex = FindFirstAvailableWallIndex(map, sleeve, protectOffTurnThird);
                     if (secondIndex < 0)
                     {
                         return CheatTransition.Rejected(CheatErrorCode.NoWallCandidate, "No available live-wall tile for the second candidate.");
                     }
 
                     secondTile = map.TileAt(TilePosition.Wall(secondIndex));
+                }
+
+                IReadOnlyList<int> available = AvailableWallIndices(map, sleeve, protectOffTurnThird);
+                if (available.Count > 1 && seat == 0 && PlayerCharacterRules.GrantsThirdSleeveCandidate(
+                    state.PlayerCharacterId, state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, traitInput))
+                {
+                    thirdTile = map.TileAt(TilePosition.Wall(available[1]));
                 }
             }
             else
@@ -330,6 +365,13 @@ namespace Mahjong.Domain.Cheat
                 }
 
                 secondTile = map.TileAt(TilePosition.DeadWall(map.RinshanPointer));
+                if (confirmedDraw && seat == 0 && map.RinshanPointer < 3 &&
+                    map.TryGetTileAt(TilePosition.DeadWall(map.RinshanPointer + 1), out TileId extra) &&
+                    PlayerCharacterRules.GrantsThirdSleeveCandidate(
+                        state.PlayerCharacterId, state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, traitInput))
+                {
+                    thirdTile = extra;
+                }
             }
 
             CheatState? charged = Charge(state, economy, seat, EntryId("bloom", seat, requestId), cost, "SLEEVE_BLOOM", out CheatEvent chargeEvent, out CheatTransition? chargeFailure);
@@ -346,7 +388,8 @@ namespace Mahjong.Domain.Cheat
                 secondTile,
                 context.TurnNumber,
                 SleeveBloomOfferMode.Immediate,
-                bootId: context.BootId);
+                bootId: context.BootId,
+                thirdTile: thirdTile);
             CheatState next = charged
                 .WithSleeveBloom(sleeve.WithImmediateOffer(offer).WithUsedOnTurn(context.TurnNumber));
             return CheatTransition.Applied(next, null, new[] { chargeEvent });
@@ -366,7 +409,20 @@ namespace Mahjong.Domain.Cheat
             CheatTurnContext context,
             int seat,
             string offerId,
-            SleeveBloomKeep keep)
+            SleeveBloomKeep keep) =>
+            ChooseSleeveBloom(state, map, context, seat, offerId, keep, protectOffTurnThird: true);
+
+        /// <summary>
+        /// Resolves the immediate offer with configurable off-turn third protection for legacy v5 journal recovery.
+        /// </summary>
+        public static CheatTransition ChooseSleeveBloom(
+            CheatState state,
+            TilePositionMap map,
+            CheatTurnContext context,
+            int seat,
+            string offerId,
+            SleeveBloomKeep keep,
+            bool protectOffTurnThird)
         {
             if (state == null) throw new ArgumentNullException(nameof(state));
             if (map == null) throw new ArgumentNullException(nameof(map));
@@ -384,6 +440,8 @@ namespace Mahjong.Domain.Cheat
             {
                 return CheatTransition.Rejected(CheatErrorCode.OfferMismatch, "Offer id does not match the pending offer.");
             }
+            if (keep != SleeveBloomKeep.First && keep != SleeveBloomKeep.Second && keep != SleeveBloomKeep.Third)
+                return CheatTransition.Rejected(CheatErrorCode.InvalidSelection, "The sleeve bloom choice is invalid.");
 
             if (offer.CreatedTurnNumber != context.TurnNumber)
             {
@@ -402,16 +460,25 @@ namespace Mahjong.Domain.Cheat
             }
 
             TilePositionMap? nextMap = null;
-            if (keep == SleeveBloomKeep.Second)
+            if (keep == SleeveBloomKeep.Third && !offer.ThirdTile.HasValue)
+            {
+                return CheatTransition.Rejected(CheatErrorCode.InvalidSelection, "The third sleeve bloom candidate is unavailable.");
+            }
+
+            if (keep == SleeveBloomKeep.Second || keep == SleeveBloomKeep.Third)
             {
                 if (offer.DrawKind == SleeveBloomDrawKind.Normal)
                 {
-                    int candidateIndex = WallSlotOfTile(map, offer.SecondTile);
+                    TileId candidate = keep == SleeveBloomKeep.Second ? offer.SecondTile : offer.ThirdTile!.Value;
+                    int candidateOrdinal = keep == SleeveBloomKeep.Second ? 0 : 1;
+                    IReadOnlyList<int> available = AvailableWallIndices(map, state.SleeveBloom, protectOffTurnThird);
+                    int candidateIndex = WallSlotOfTile(map, candidate);
                     if (candidateIndex < 0 || candidateIndex >= map.WallEndExclusive ||
-                        map.PositionOf(offer.SecondTile).Zone != TileZone.Wall ||
-                        candidateIndex != FindFirstAvailableWallIndex(map, state.SleeveBloom))
+                        map.PositionOf(candidate).Zone != TileZone.Wall ||
+                        available.Count <= candidateOrdinal || candidateIndex != available[candidateOrdinal] ||
+                        !map.TileAt(TilePosition.Wall(candidateIndex)).Equals(candidate))
                     {
-                        return ClearStaleSleeveOffer(state, seat, offer.OfferId, "The frozen second candidate drifted from the live wall.");
+                        return ClearStaleSleeveOffer(state, seat, offer.OfferId, "The selected candidate drifted from the live wall.");
                     }
 
                     TransitionResult move = map.SwapHandWithWall(seat, drawnTile, candidateIndex);
@@ -432,12 +499,14 @@ namespace Mahjong.Domain.Cheat
                             : failure;
                     }
 
-                    if (!map.TileAt(TilePosition.DeadWall(map.RinshanPointer)).Equals(offer.SecondTile))
+                    int slot = map.RinshanPointer + (keep == SleeveBloomKeep.Third ? 1 : 0);
+                    TileId expected = keep == SleeveBloomKeep.Third ? offer.ThirdTile!.Value : offer.SecondTile;
+                    if (slot >= 4 || !map.TryGetTileAt(TilePosition.DeadWall(slot), out TileId candidate) || candidate != expected)
                     {
                         return ClearStaleSleeveOffer(state, seat, offer.OfferId, "The frozen rinshan candidate drifted.");
                     }
 
-                    TransitionResult move = map.SwapDrawnWithNextRinshan(seat, drawnTile);
+                    TransitionResult move = map.SwapDrawnWithRinshan(seat, drawnTile, slot);
                     if (!move.IsSuccess)
                     {
                         return CheatTransition.Rejected(CheatErrorCode.PhysicalMoveFailed, "Rinshan swap failed: " + move.Error!.Message);
@@ -488,7 +557,31 @@ namespace Mahjong.Domain.Cheat
             SleeveBloomConfig sleeveConfig,
             int seat,
             string requestId,
-            string requestWindowId)
+            string requestWindowId) =>
+            ActivateOffTurnSleeveBloom(
+                state,
+                map,
+                context,
+                economy,
+                sleeveConfig,
+                seat,
+                requestId,
+                requestWindowId,
+                protectOffTurnThird: true);
+
+        /// <summary>
+        /// Activates an off-turn sleeve bloom with configurable off-turn third protection for legacy v5 journal recovery.
+        /// </summary>
+        public static CheatTransition ActivateOffTurnSleeveBloom(
+            CheatState state,
+            TilePositionMap map,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            int seat,
+            string requestId,
+            string requestWindowId,
+            bool protectOffTurnThird)
         {
             if (state == null) throw new ArgumentNullException(nameof(state));
             if (map == null) throw new ArgumentNullException(nameof(map));
@@ -533,7 +626,7 @@ namespace Mahjong.Domain.Cheat
 
             if (state.BeamSwap.Offer != null) return CheatTransition.Rejected(CheatErrorCode.OtherOfferPending, "A beam swap offer is already pending.");
 
-            IReadOnlyList<int> available = AvailableWallIndices(map, state.SleeveBloom);
+            IReadOnlyList<int> available = AvailableWallIndices(map, state.SleeveBloom, protectOffTurnThird);
             if (available.Count < 2)
             {
                 return CheatTransition.Rejected(CheatErrorCode.WallEmpty, "Fewer than two live-wall tiles are available.");
@@ -541,6 +634,10 @@ namespace Mahjong.Domain.Cheat
 
             TileId firstTile = map.TileAt(TilePosition.Wall(available[0]));
             TileId secondTile = map.TileAt(TilePosition.Wall(available[1]));
+            TileId? thirdTile = available.Count > 2 && seat == 0 && PlayerCharacterRules.GrantsThirdSleeveCandidate(
+                state.PlayerCharacterId, state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, requestId)
+                ? map.TileAt(TilePosition.Wall(available[2]))
+                : (TileId?)null;
 
             CheatState? charged = Charge(state, economy, seat, EntryId("bloom-offturn", seat, requestId), cost, "SLEEVE_BLOOM", out CheatEvent chargeEvent, out CheatTransition? chargeFailure);
             if (charged == null)
@@ -559,7 +656,8 @@ namespace Mahjong.Domain.Cheat
                 issuedWindowId,
                 context.NowMillis + sleeveConfig.OffTurnChoiceMillis,
                 context.NowMillis,
-                context.BootId);
+                context.BootId,
+                thirdTile);
             CheatState next = charged.WithSleeveBloom(charged.SleeveBloom.WithOffTurnOffer(offer));
             return CheatTransition.Applied(next, null, new[] { chargeEvent });
         }
@@ -601,11 +699,18 @@ namespace Mahjong.Domain.Cheat
                 }
             }
 
+            if (keep != SleeveBloomKeep.First && keep != SleeveBloomKeep.Second && keep != SleeveBloomKeep.Third)
+                return CheatTransition.Rejected(CheatErrorCode.InvalidSelection, "The sleeve bloom choice is invalid.");
+            if (keep == SleeveBloomKeep.Third && !offer.ThirdTile.HasValue)
+                return CheatTransition.Rejected(CheatErrorCode.InvalidSelection, "The third sleeve bloom candidate is unavailable.");
+
             int firstSlot = WallSlotOfTile(map, offer.FirstTile);
             int secondSlot = WallSlotOfTile(map, offer.SecondTile);
             bool firstLive = firstSlot >= 0 && map.PositionOf(offer.FirstTile).Zone == TileZone.Wall;
             bool secondLive = secondSlot >= 0 && map.PositionOf(offer.SecondTile).Zone == TileZone.Wall;
-            if (!firstLive || !secondLive)
+            bool thirdLive = !offer.ThirdTile.HasValue ||
+                (WallSlotOfTile(map, offer.ThirdTile.Value) >= 0 && map.PositionOf(offer.ThirdTile.Value).Zone == TileZone.Wall);
+            if (!firstLive || !secondLive || !thirdLive)
             {
                 // V4 (golden sbo-choose-stale-*): off-turn drift is a plain rejection — the
                 // offer stays pending until the deadline sweep forces FIRST.
@@ -796,7 +901,29 @@ namespace Mahjong.Domain.Cheat
             CheatEconomyConfig economy,
             SleeveBloomConfig sleeveConfig,
             string requestId,
-            int seat)
+            int seat) =>
+            ActivateBeamSwap(
+                state,
+                map,
+                context,
+                economy,
+                sleeveConfig,
+                requestId,
+                seat,
+                protectOffTurnThird: true);
+
+        /// <summary>
+        /// Activates beam swap with configurable off-turn third protection for legacy v5 journal recovery.
+        /// </summary>
+        public static CheatTransition ActivateBeamSwap(
+            CheatState state,
+            TilePositionMap map,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            string requestId,
+            int seat,
+            bool protectOffTurnThird)
         {
             if (state == null) throw new ArgumentNullException(nameof(state));
             if (map == null) throw new ArgumentNullException(nameof(map));
@@ -867,7 +994,10 @@ namespace Mahjong.Domain.Cheat
                         return CheatTransition.Rejected(CheatErrorCode.NoWallCandidate, "Live-wall slot " + i + " is not a wall tile.");
                     }
 
-                    if (state.SleeveBloom.IsProtectedTile(tile))
+                    bool protectedTile = protectOffTurnThird
+                        ? state.SleeveBloom.IsProtectedTile(tile)
+                        : state.SleeveBloom.IsProtectedTileWithoutOffTurnThird(tile);
+                    if (protectedTile)
                     {
                         continue;
                     }
@@ -1184,7 +1314,7 @@ namespace Mahjong.Domain.Cheat
             phase == RoundPhase.ResponseWindow ||
             phase == RoundPhase.ChankanWindow;
 
-        private static SleeveBloomDrawKind DrawKindOf(TilePositionMap map)
+        internal static SleeveBloomDrawKind DrawKindOf(TilePositionMap map)
         {
             if (!map.DrawnTile.HasValue)
             {
@@ -1237,7 +1367,8 @@ namespace Mahjong.Domain.Cheat
             TilePositionMap map,
             SleeveBloomState sleeve,
             SleeveBloomActivationInput activationInput,
-            out TileId candidate)
+            out TileId candidate,
+            bool protectOffTurnThird)
         {
             candidate = default;
 
@@ -1259,7 +1390,10 @@ namespace Mahjong.Domain.Cheat
                     "The frozen next-wall candidate " + frozen + " is outside the live wall bounds.");
             }
 
-            if (sleeve.IsProtectedTile(frozen))
+            bool frozenProtected = protectOffTurnThird
+                ? sleeve.IsProtectedTile(frozen)
+                : sleeve.IsProtectedTileWithoutOffTurnThird(frozen);
+            if (frozenProtected)
             {
                 return CheatTransition.Rejected(
                     CheatErrorCode.NoWallCandidate,
@@ -1267,7 +1401,7 @@ namespace Mahjong.Domain.Cheat
             }
 
             if (!SleeveBloomActivationInput.TryResolveFirstAvailableWallCandidate(
-                    map, sleeve, out TileId authoritative, out int authoritativeIndex) ||
+                    map, sleeve, out TileId authoritative, out int authoritativeIndex, protectOffTurnThird) ||
                 !authoritative.Equals(frozen) ||
                 authoritativeIndex != position.Index)
             {
@@ -1288,15 +1422,27 @@ namespace Mahjong.Domain.Cheat
             return null;
         }
 
-        private static int FindFirstAvailableWallIndex(TilePositionMap map, SleeveBloomState sleeve)
+        private static int FindFirstAvailableWallIndex(
+            TilePositionMap map,
+            SleeveBloomState sleeve,
+            bool protectOffTurnThird = true)
         {
             return SleeveBloomActivationInput.TryResolveFirstAvailableWallCandidate(
-                map, sleeve, out _, out int index)
+                map, sleeve, out _, out int index, protectOffTurnThird)
                 ? index
                 : -1;
         }
 
-        private static IReadOnlyList<int> AvailableWallIndices(TilePositionMap map, SleeveBloomState sleeve)
+        public static IReadOnlyList<int> AvailableWallIndices(TilePositionMap map, SleeveBloomState sleeve) =>
+            AvailableWallIndices(map, sleeve, protectOffTurnThird: true);
+
+        /// <summary>
+        /// Enumerates available live-wall slot indices with configurable off-turn third protection.
+        /// </summary>
+        public static IReadOnlyList<int> AvailableWallIndices(
+            TilePositionMap map,
+            SleeveBloomState sleeve,
+            bool protectOffTurnThird)
         {
             var indices = new List<int>();
             for (int i = 0; i < map.WallEndExclusive; i++)
@@ -1311,7 +1457,10 @@ namespace Mahjong.Domain.Cheat
                     continue;
                 }
 
-                if (sleeve.IsProtectedTile(tile))
+                bool protectedTile = protectOffTurnThird
+                    ? sleeve.IsProtectedTile(tile)
+                    : sleeve.IsProtectedTileWithoutOffTurnThird(tile);
+                if (protectedTile)
                 {
                     continue;
                 }

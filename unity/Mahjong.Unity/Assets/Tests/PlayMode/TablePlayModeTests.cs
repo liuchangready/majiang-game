@@ -891,6 +891,54 @@ namespace Mahjong.Unity.Tests.PlayMode
             ExecuteEvents.Execute(b.gameObject, e, ExecuteEvents.pointerClickHandler);
         }
 
+        private static Vector2 ButtonScreenCenter(Canvas canvas, Button button)
+        {
+            var rect = button.GetComponent<RectTransform>();
+            var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            Vector3 worldCenter = rect.TransformPoint(rect.rect.center);
+            return RectTransformUtility.WorldToScreenPoint(camera, worldCenter);
+        }
+
+        private static bool RaycastHitsTarget(Vector2 screenPoint, GameObject target, out List<RaycastResult> results)
+        {
+            results = new List<RaycastResult>();
+            var pointer = new PointerEventData(EventSystem.current) { position = screenPoint };
+            EventSystem.current.RaycastAll(pointer, results);
+            return results.Count > 0 &&
+                   (results[0].gameObject == target || results[0].gameObject.transform.IsChildOf(target.transform));
+        }
+
+        private static void RaycastAndClickButton(Canvas canvas, Button button)
+        {
+            Vector2 center = ButtonScreenCenter(canvas, button);
+            Assert.IsTrue(
+                RaycastHitsTarget(center, button.gameObject, out var results),
+                $"Expected raycast at {center} to hit {button.name}, top hit was {(results.Count > 0 ? results[0].gameObject.name : "<none>")}");
+            var pointer = new PointerEventData(EventSystem.current)
+            {
+                button = PointerEventData.InputButton.Left,
+                pointerId = -1,
+                position = center
+            };
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerClickHandler);
+        }
+
+        private static void AssertButtonContainedInPanel(Canvas canvas, RectTransform panel, RectTransform button)
+        {
+            var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            var corners = new Vector3[4];
+            button.GetWorldCorners(corners);
+            for (int i = 0; i < corners.Length; i++)
+            {
+                Vector2 screenCorner = RectTransformUtility.WorldToScreenPoint(camera, corners[i]);
+                Assert.IsTrue(
+                    RectTransformUtility.RectangleContainsScreenPoint(panel, screenCorner, camera),
+                    $"Corner {i} ({screenCorner}) of {button.name} extends outside {panel.name}.");
+            }
+        }
+
         [UnityTest]
         public IEnumerator R2FormalProbe01_RealAppliedReceipt_MustReleasePresenterPending()
         {
@@ -1233,6 +1281,242 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.IsTrue(dialog.activeInHierarchy);
             _presenter.OnSessionViewChanged(this, FormalProbeView(snap, false, TableConnectionState.Closed));
             Assert.IsFalse(dialog.activeInHierarchy, "dialog must close when authorization is lost");
+        }
+
+        [UnityTest]
+        public IEnumerator LiteSleevePreselectionCanBeCancelledBeforeAnOrdinaryDraw() => LiteConfirmDraw(cancel: true);
+
+        [UnityTest]
+        public IEnumerator LiteArmedKanDrawSubmitsSleeveBloomOnlyOnDrawConfirmation() => LiteConfirmDraw(cancel: false);
+
+        [UnityTest]
+        public IEnumerator LiteRiichiPreselectionWaitsForTheOwnersDraw() => LiteConfirmDraw(cancel: false, preselectOffTurn: true);
+
+        private IEnumerator LiteConfirmDraw(bool cancel, bool preselectOffTurn = false)
+        {
+            yield return LoadAndBindTableSceneAsync(false);
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-confirm-draw-" + Guid.NewGuid().ToString("N")), "test", "test", "test");
+            try
+            {
+                Button sleeve = FormalButton("SleeveBloomButton");
+                if (preselectOffTurn)
+                {
+                    var foreignDiscard = CreatePlayerBaselineEnvelope(stateVersion: 2, hasDecision: false).SyncResponse.Player;
+                    foreignDiscard.Cursor.ProjectionSeq = 2;
+                    foreignDiscard.PublicView.Board.CurrentSeat = 1;
+                    foreignDiscard.PublicView.Board.Players[0].Riichi = true;
+                    foreignDiscard.PrivateView.ClearDrawnTileId();
+                    _presenter!.OnSessionViewChanged(this, FormalProbeView(foreignDiscard));
+                    yield return null;
+                    Canvas.ForceUpdateCanvases();
+                    RaycastAndClickButton(_canvas!, sleeve);
+                    Assert.AreEqual(0, GetUnresolvedOutboxCount());
+
+                    var awaitingDecision = foreignDiscard.Clone();
+                    awaitingDecision.StateVersion = 3;
+                    awaitingDecision.Cursor.ProjectionSeq = 3;
+                    awaitingDecision.PublicView.Board.CurrentSeat = 0;
+                    awaitingDecision.PublicView.Board.Phase = GamePhase.Draw;
+                    _presenter.OnSessionViewChanged(this, FormalProbeView(awaitingDecision));
+                }
+
+                ulong version = preselectOffTurn ? 4UL : 2UL;
+                var snapshot = CreatePlayerBaselineEnvelope(stateVersion: version).SyncResponse.Player;
+                snapshot.Cursor.ProjectionSeq = version;
+                snapshot.PublicView.Board.Phase = cancel || preselectOffTurn ? GamePhase.Draw : GamePhase.KanDraw;
+                snapshot.PublicView.Board.Players[0].Riichi = preselectOffTurn;
+                snapshot.PrivateView.ClearDrawnTileId();
+                snapshot.PrivateView.Decision.Actions.Clear();
+                snapshot.PrivateView.Decision.Actions.Add(new LegalActionView
+                {
+                    ActionType = (uint)ProtocolActionType.DrawTile,
+                    OptionId = "draw"
+                });
+                _presenter!.OnSessionViewChanged(this, FormalProbeView(snapshot));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                Button draw = FormalButton("DiscardButton");
+                Assert.IsTrue(sleeve.gameObject.activeInHierarchy);
+                Assert.IsTrue(draw.gameObject.activeInHierarchy);
+                if (!preselectOffTurn)
+                {
+                    RaycastAndClickButton(_canvas!, sleeve);
+                    yield return null;
+                }
+                if (cancel)
+                {
+                    RaycastAndClickButton(_canvas!, sleeve);
+                    yield return null;
+                }
+                Assert.AreEqual(0, GetUnresolvedOutboxCount(), "Preselection and cancellation must not submit a paid command.");
+                RaycastAndClickButton(_canvas!, draw);
+                for (int i = 0; i < 30; i++) yield return null;
+
+                Assert.AreEqual(1, GetUnresolvedOutboxCount());
+                Assert.AreEqual(cancel ? CommandKind.SubmitAction : CommandKind.SubmitSleeveBloom,
+                    _presenter.InteractionState.Pending!.Intent.Kind);
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator OctopusThirdSleeveCandidate_IsShownAndClickedThroughClientOutbox()
+        {
+            yield return LoadAndBindTableSceneAsync(false);
+            var snap = CreatePlayerBaselineEnvelope(stateVersion: 2, hasDecision: false).SyncResponse.Player;
+            snap.Cursor.ProjectionSeq = 2;
+            snap.PrivateView.Cheat.SleeveBloom = new SleeveBloomView
+            {
+                OfferId = "octopus-third-offer",
+                Mode = "IMMEDIATE",
+                DrawKind = SleeveBloomDrawKind.Normal,
+                FirstTileId = 0,
+                SecondTileId = 4,
+                ThirdTileId = 8
+            };
+            _presenter!.OnSessionViewChanged(this, FormalProbeView(snap));
+            _presenter.OpenSleeveBloomDialog();
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            var dialog = FormalField<GameObject>("_sleeveBloomDialog");
+            Button third = FormalButton("SleeveBloomCandidate3");
+            Assert.IsTrue(dialog.activeInHierarchy);
+            Assert.IsTrue(third.gameObject.activeInHierarchy, "third choice should only appear for a confirmed third candidate");
+            AssertButtonContainedInPanel(_canvas!, dialog.GetComponent<RectTransform>(), third.GetComponent<RectTransform>());
+            RaycastAndClickButton(_canvas!, third);
+            for (int i = 0; i < 30; i++) yield return null;
+
+            Assert.AreEqual(1, GetUnresolvedOutboxCount(), "third choice must submit through the canonical Client outbox");
+            TableCommandIntent intent = _presenter.InteractionState.Pending!.Intent;
+            Assert.AreEqual(CommandKind.SubmitSleeveBloomChoice, intent.Kind);
+            Assert.AreEqual(
+                CommandPayloadFactory.SubmitSleeveBloomChoice("octopus-third-offer", SleeveBloomChoice.Third).Digest,
+                intent.Command.Payload.Digest);
+        }
+
+        [UnityTest]
+        public IEnumerator SleeveBloomThirdCandidate_IsHiddenAndRejectedWhenProjectionOmitsIt()
+        {
+            yield return LoadAndBindTableSceneAsync(false);
+            var snap = CreatePlayerBaselineEnvelope(stateVersion: 2, hasDecision: false).SyncResponse.Player;
+            snap.Cursor.ProjectionSeq = 2;
+            snap.PrivateView.Cheat.SleeveBloom = new SleeveBloomView
+            {
+                OfferId = "two-candidate-offer",
+                Mode = "IMMEDIATE",
+                DrawKind = SleeveBloomDrawKind.Normal,
+                FirstTileId = 0,
+                SecondTileId = 4
+            };
+            _presenter!.OnSessionViewChanged(this, FormalProbeView(snap));
+            _presenter.OpenSleeveBloomDialog();
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            Button third = FormalButton("SleeveBloomCandidate3");
+            Assert.IsFalse(third.gameObject.activeInHierarchy, "third choice must remain hidden when the confirmed offer has two candidates");
+            Vector2 hiddenCenter = ButtonScreenCenter(_canvas!, third);
+            Assert.IsFalse(
+                RaycastHitsTarget(hiddenCenter, third.gameObject, out _),
+                "hidden third candidate button must not intercept pointer raycasts");
+            _presenter.OnSleeveChoiceClicked(SleeveBloomChoice.Third);
+            for (int i = 0; i < 20; i++) yield return null;
+            Assert.AreEqual(0, GetUnresolvedOutboxCount(), "unavailable third choice must not reach the Client outbox");
+        }
+
+        private sealed class RecordingLiteMenuNavigation : IAppNavigation, ILocalLiteNavigation
+        {
+            public string? StartedScenarioId { get; private set; }
+            public string? StartedCharacterId { get; private set; }
+            public bool IsLocalGameStartAvailable => true;
+            public void OpenLobby() { }
+            public void BackToMenu() { }
+            public void RequestQuit() { }
+            public Task<LocalGameStartResult> StartLocalGameAsync() => StartLocalGameAsync(null);
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId) =>
+                StartLocalGameAsync(scenarioId, "player");
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId)
+            {
+                StartedScenarioId = scenarioId;
+                StartedCharacterId = characterId;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
+            public Task<LocalGameStartResult> RestartLocalGameAsync() => Task.FromResult(LocalGameStartResult.Started());
+            public Task<bool> ReturnToMenuLiteAsync() => Task.FromResult(true);
+        }
+
+        [UnityTest]
+        public IEnumerator LiteMenu_CharacterButtonsAndPlayButton_AreIndependentRaycastTargets_AndOctopusStartsLocalGame()
+        {
+            foreach (AppRoot existing in UnityEngine.Object.FindObjectsByType<AppRoot>(
+                         FindObjectsInactive.Include,
+                         FindObjectsSortMode.None))
+            {
+                UnityEngine.Object.DestroyImmediate(existing.gameObject);
+            }
+
+            var root = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true });
+            Task<bool> loadTask = root.Router.LoadAsync(SceneId.Menu);
+            while (!loadTask.IsCompleted) yield return null;
+            Assert.IsTrue(loadTask.Result, "Failed to load real Menu scene");
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            var menu = UnityEngine.Object.FindFirstObjectByType<MenuPresenter>();
+            Assert.IsNotNull(menu, "MenuPresenter must exist in Menu scene");
+            var canvas = menu!.GetComponentInParent<Canvas>();
+            Assert.IsNotNull(canvas, "Menu Canvas must exist");
+
+            var recordingNav = new RecordingLiteMenuNavigation();
+            menu.Initialize(recordingNav, true);
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            Button[] canvasButtons = canvas!.GetComponentsInChildren<Button>(true);
+            Button playButton = Array.Find(canvasButtons, b => b.name == "PlayButton")!;
+            Button testButton = Array.Find(canvasButtons, b => b.name == "LocalLiteTestButton")!;
+            Button quitButton = Array.Find(canvasButtons, b => b.name == "QuitButton")!;
+            Button playerBtn = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacter-player")!;
+            Button octopusBtn = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacter-octopus")!;
+            Assert.IsNotNull(playButton);
+            Assert.IsNotNull(testButton);
+            Assert.IsNotNull(quitButton);
+            Assert.IsNotNull(playerBtn);
+            Assert.IsNotNull(octopusBtn);
+
+            foreach (Button target in new[] { playButton, testButton, quitButton, playerBtn, octopusBtn })
+            {
+                Vector2 center = ButtonScreenCenter(canvas!, target);
+                Assert.IsTrue(
+                    RaycastHitsTarget(center, target.gameObject, out var hits),
+                    $"Expected raycast at {center} on {target.name}, actual top={(hits.Count > 0 ? hits[0].gameObject.name : "<none>")}");
+            }
+
+            // Switch player -> octopus via genuine EventSystem raycast+pointer click, then click PlayButton center.
+            RaycastAndClickButton(canvas!, octopusBtn);
+            yield return null;
+            RaycastAndClickButton(canvas!, playerBtn);
+            yield return null;
+            RaycastAndClickButton(canvas!, octopusBtn);
+            yield return null;
+
+            RaycastAndClickButton(canvas!, playButton);
+            yield return null;
+            Assert.AreEqual("octopus", recordingNav.StartedCharacterId);
+            Assert.IsNull(recordingNav.StartedScenarioId);
+
+            foreach (AppRoot existing in UnityEngine.Object.FindObjectsByType<AppRoot>(
+                         FindObjectsInactive.Include,
+                         FindObjectsSortMode.None))
+            {
+                UnityEngine.Object.DestroyImmediate(existing.gameObject);
+            }
         }
 
         [UnityTest]
