@@ -94,6 +94,7 @@ namespace Mahjong.Unity.Table
         [SerializeField] private Button? _sleeveSwapButton;
         [SerializeField] private Button? _sleevePassButton;
         [SerializeField] private Button? _cancelSleeveButton;
+        private Button? _sleeveThirdButton;
 
         [Header("BeamSwap Sub-dialog")]
         [SerializeField] private GameObject? _beamSwapDialog;
@@ -156,6 +157,7 @@ namespace Mahjong.Unity.Table
         private PlayerBeamSwapCandidateState? _selectedBeamCandidate;
         private bool _seeThrough;
         private string? _currentSleeveOfferId;
+        private bool _sleeveBeforeDraw;
         private string? _currentBeamOfferId;
 
         // Context tracking for decision & cheat invalidation
@@ -347,6 +349,7 @@ namespace Mahjong.Unity.Table
         {
             Unbind();
             ClearAll();
+            if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
         }
 
         private void OnApplicationPause(bool paused)
@@ -1002,7 +1005,10 @@ namespace Mahjong.Unity.Table
                     _ => "大厅/未知"
                 };
                 string authStr = view.Identity.IsPrivateAuthorized ? "已授权" : "公开流";
-                _sessionInfoText.text = $"{roleStr} | {authStr}";
+            bool lite = LocalLiteRunContext.Enabled;
+                _sessionInfoText.text = lite
+                ? $"G2 Local Lite v{Application.version} | case:{LocalLiteRunContext.CurrentCaseId} | stage:{LocalLiteRunContext.CurrentStage} | seat:{view.Identity.Seat}"
+                    : $"{roleStr} | {authStr}";
             }
 
             if (_roundStatusText != null)
@@ -1205,7 +1211,10 @@ namespace Mahjong.Unity.Table
             bool discardSelected = _interactionState.Selection.Kind == TableSelectionKind.Action &&
                                    _interactionState.Selection.Action != null &&
                                    _interactionState.Selection.Action.Action == PlayerActionKind.DiscardTile;
-            SetButtonActive(_discardButton, canDiscard && discardSelected);
+            bool canDraw = FindDrawOption(view) != null;
+            SetButtonActive(_discardButton, canDraw || (canDiscard && discardSelected));
+            if (LocalLiteRunContext.Enabled)
+                SetActionLabel(_discardButton, canDraw ? "摸牌" : "出牌");
             SetButtonActive(_chiButton, canChi);
             SetButtonActive(_ponButton, canPon);
             SetButtonActive(_kanButton, canKan);
@@ -1226,6 +1235,30 @@ namespace Mahjong.Unity.Table
 
         private void RenderCheats(PlayerTableViewState view)
         {
+            if (LocalLiteRunContext.Enabled)
+            {
+                var own = view.Own;
+                bool human = view.Identity.IsPrivateAuthorized && own?.Control?.ControlledByComputer == false &&
+                             !HasPendingControl();
+                var offer = human ? own?.Cheat?.ImmediateSleeveBloom : null;
+                bool canSelect = human && CanPreselectSleeve(view);
+                if (!human || view.Board.Phase == PlayerGamePhase.RoundEnd || view.Board.Phase == PlayerGamePhase.MatchEnd ||
+                    (view.Board.CurrentSeat == view.Identity.Seat && own?.DrawnTileId.HasValue == true))
+                    _sleeveBeforeDraw = false;
+                if (_cheatPanelRoot != null) _cheatPanelRoot.SetActive(canSelect || offer != null);
+                if (_cheatPointsText != null)
+                    _cheatPointsText.text = own?.Cheat == null ? string.Empty : $"出千点数: {own.Cheat.CheatPoints}";
+                SetButtonActive(_tileMarkButton, false);
+                SetButtonActive(_sleeveBloomButton, canSelect || offer != null);
+                SetActionLabel(_sleeveBloomButton, offer != null ? "选择袖牌" :
+                    _sleeveBeforeDraw ? "取消袖里藏花" : "预选袖里藏花");
+                SetButtonActive(_beamSwapButton, false);
+                SetButtonActive(_preparationButton, false);
+                if (offer != null && _sleeveBloomDialog != null) _sleeveBloomDialog.SetActive(true);
+                UpdateSleeveBloomDialog(offer);
+                return;
+            }
+
             bool canCheat = view.Identity.IsPrivateAuthorized &&
                             view.Own?.Cheat != null &&
                             view.Own.Control != null &&
@@ -1266,6 +1299,32 @@ namespace Mahjong.Unity.Table
             UpdatePreparationDialog(cheat.Preparation);
         }
 
+        private static PlayerLegalActionState? FindDrawOption(PlayerTableViewState view)
+        {
+            if (!LocalLiteRunContext.Enabled || view.Board.CurrentSeat != view.Identity.Seat ||
+                (view.Board.Phase != PlayerGamePhase.Draw && view.Board.Phase != PlayerGamePhase.KanDraw) ||
+                view.Own?.Decision == null)
+                return null;
+
+            foreach (PlayerLegalActionState choice in view.Own.Decision.Candidates)
+                if (choice.Action == PlayerActionKind.DrawTile) return choice;
+            return null;
+        }
+
+        private static bool CanPreselectSleeve(PlayerTableViewState view) =>
+            view.Own?.Cheat != null &&
+            (FindDrawOption(view) != null ||
+             (view.Seat(view.Identity.Seat)?.Riichi == true &&
+              view.Board.CurrentSeat != view.Identity.Seat &&
+              (view.Board.Phase == PlayerGamePhase.CheatWindow || view.Board.Phase == PlayerGamePhase.Discard ||
+               view.Board.Phase == PlayerGamePhase.ResponseWindow)));
+
+        private static void SetActionLabel(Button? button, string value)
+        {
+            TMP_Text? label = button != null ? button.GetComponentInChildren<TMP_Text>(true) : null;
+            if (label != null && label.text != value) label.text = value;
+        }
+
         private void RenderSettlementNavigation(PlayerTableViewState view)
         {
             bool isRoundEnd = view.Board.Phase == PlayerGamePhase.RoundEnd;
@@ -1273,7 +1332,7 @@ namespace Mahjong.Unity.Table
 
             if (_nextRoundButton != null)
             {
-                _nextRoundButton.gameObject.SetActive(isRoundEnd && !isMatchFinished);
+            _nextRoundButton.gameObject.SetActive(!LocalLiteRunContext.Enabled && isRoundEnd && !isMatchFinished);
             }
 
             if (_viewSettlementButton != null)
@@ -1486,6 +1545,8 @@ namespace Mahjong.Unity.Table
             if (_cancelSleeveButton != null)
                 _cancelSleeveButton.onClick.AddListener(CloseSleeveBloomDialog);
 
+            EnsureSleeveThirdButton();
+
             for (int b = 0; b < _beamSlotButtons.Length; b++)
             {
                 int slotIndex = b;
@@ -1669,9 +1730,20 @@ namespace Mahjong.Unity.Table
             var ownerContext = BuildOwnerContext();
             if (ownerContext == null) return;
 
-            var outcome = _interactionState.BuildIntent(TableIntentKind.SubmitAction, ownerContext);
+            TableIntentKind intent = TableIntentKind.SubmitAction;
+            PlayerLegalActionState? draw = FindDrawOption(_latestView);
+            if (draw != null)
+            {
+                if (_sleeveBeforeDraw)
+                    intent = TableIntentKind.SubmitSleeveBloom;
+                else if (!_interactionState.SelectAction(draw).Accepted)
+                    return;
+            }
+
+            var outcome = _interactionState.BuildIntent(intent, ownerContext);
             if (outcome.Accepted && outcome.Intent != null)
             {
+                if (draw != null) _sleeveBeforeDraw = false;
                 SubmitIntentAsync(outcome.Intent);
             }
             else
@@ -1942,6 +2014,16 @@ namespace Mahjong.Unity.Table
             var cheat = _latestView?.Own?.Cheat;
             if (cheat == null) return;
 
+            if (LocalLiteRunContext.Enabled && cheat.ImmediateSleeveBloom == null)
+            {
+                if (_latestView != null && CanPreselectSleeve(_latestView))
+                {
+                    _sleeveBeforeDraw = !_sleeveBeforeDraw;
+                    RenderCheats(_latestView);
+                }
+                return;
+            }
+
             var sleeve = cheat.ImmediateSleeveBloom ?? cheat.OffTurnSleeveBloom;
             if (sleeve == null)
             {
@@ -1980,7 +2062,15 @@ namespace Mahjong.Unity.Table
             {
                 string first = sleeve.FirstTileId.HasValue ? TileTextHelper.FormatTile(sleeve.FirstTileId.Value) : "无";
                 string second = sleeve.SecondTileId.HasValue ? TileTextHelper.FormatTile(sleeve.SecondTileId.Value) : "无";
-                _sleeveTileDisplayText.text = $"袖牌1: {first} | 袖牌2: {second}";
+                string third = sleeve.ThirdTileId.HasValue ? " | 候选3: " + TileTextHelper.FormatTile(sleeve.ThirdTileId.Value) : string.Empty;
+                _sleeveTileDisplayText.text = $"候选1: {first} | 候选2: {second}{third}";
+            }
+            SetSleeveChoiceButtonLabel(_sleeveStoreButton, sleeve.FirstTileId, "候选1");
+            SetSleeveChoiceButtonLabel(_sleeveSwapButton, sleeve.SecondTileId, "候选2");
+            if (_sleeveThirdButton != null)
+            {
+                _sleeveThirdButton.gameObject.SetActive(sleeve.ThirdTileId.HasValue);
+                SetSleeveChoiceButtonLabel(_sleeveThirdButton, sleeve.ThirdTileId, "候选3");
             }
 
             if (_sleeveBloomStatusText != null)
@@ -1997,7 +2087,9 @@ namespace Mahjong.Unity.Table
 
         public void OnSleeveChoiceClicked(string choice)
         {
-            var enumChoice = string.Equals(choice, "SWAP", StringComparison.OrdinalIgnoreCase) ||
+            var enumChoice = string.Equals(choice, "THIRD", StringComparison.OrdinalIgnoreCase)
+                ? SleeveBloomChoice.Third
+                : string.Equals(choice, "SWAP", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(choice, "SECOND", StringComparison.OrdinalIgnoreCase)
                 ? SleeveBloomChoice.Second
                 : SleeveBloomChoice.First;
@@ -2006,7 +2098,13 @@ namespace Mahjong.Unity.Table
 
         public void OnSleeveChoiceClicked(SleeveBloomChoice choice)
         {
-            GameObject? btnTarget = choice == SleeveBloomChoice.First ? _sleeveStoreButton?.gameObject : _sleeveSwapButton?.gameObject;
+            GameObject? btnTarget = choice switch
+            {
+                SleeveBloomChoice.First => _sleeveStoreButton?.gameObject,
+                SleeveBloomChoice.Second => _sleeveSwapButton?.gameObject,
+                SleeveBloomChoice.Third => _sleeveThirdButton?.gameObject,
+                _ => null
+            };
             if (!ConsumeInputLifecycle(btnTarget)) return;
             var cheat = _latestView?.Own?.Cheat;
             var sleeve = cheat?.ImmediateSleeveBloom ?? cheat?.OffTurnSleeveBloom;
@@ -2058,13 +2156,49 @@ namespace Mahjong.Unity.Table
             {
                 string first = sleeve.FirstTileId.HasValue ? TileTextHelper.FormatTile(sleeve.FirstTileId.Value) : "无";
                 string second = sleeve.SecondTileId.HasValue ? TileTextHelper.FormatTile(sleeve.SecondTileId.Value) : "无";
-                _sleeveTileDisplayText.text = $"袖牌1: {first} | 袖牌2: {second}";
+                string third = sleeve.ThirdTileId.HasValue ? " | 候选3: " + TileTextHelper.FormatTile(sleeve.ThirdTileId.Value) : string.Empty;
+                _sleeveTileDisplayText.text = $"候选1: {first} | 候选2: {second}{third}";
+                SetSleeveChoiceButtonLabel(_sleeveStoreButton, sleeve.FirstTileId, "候选1");
+                SetSleeveChoiceButtonLabel(_sleeveSwapButton, sleeve.SecondTileId, "候选2");
+                if (_sleeveThirdButton != null)
+                {
+                    _sleeveThirdButton.gameObject.SetActive(sleeve.ThirdTileId.HasValue);
+                    SetSleeveChoiceButtonLabel(_sleeveThirdButton, sleeve.ThirdTileId, "候选3");
+                }
             }
 
             if (_sleeveBloomStatusText != null && _sleeveBloomDialog != null && _sleeveBloomDialog.activeSelf)
             {
                 _sleeveBloomStatusText.text = $"绝技类型: {FormatSleeveMode(sleeve.Mode)} ({FormatSleeveDrawKind(sleeve.DrawKind)})";
             }
+        }
+
+        private void EnsureSleeveThirdButton()
+        {
+            if (_sleeveBloomDialog != null)
+            {
+                RectTransform? dialogRect = _sleeveBloomDialog.GetComponent<RectTransform>();
+                if (dialogRect != null && dialogRect.sizeDelta.y < 240f)
+                {
+                    dialogRect.sizeDelta = new Vector2(dialogRect.sizeDelta.x, 240f);
+                }
+            }
+            if (_sleeveThirdButton != null || _sleeveSwapButton == null) return;
+            _sleeveThirdButton = Instantiate(_sleeveSwapButton, _sleeveSwapButton.transform.parent);
+            _sleeveThirdButton.name = "SleeveBloomCandidate3";
+            _sleeveThirdButton.onClick.RemoveAllListeners();
+            _sleeveThirdButton.onClick.AddListener(() => OnSleeveChoiceClicked(SleeveBloomChoice.Third));
+            RectTransform rect = _sleeveThirdButton.GetComponent<RectTransform>();
+            RectTransform source = _sleeveSwapButton.GetComponent<RectTransform>();
+            if (rect != null && source != null) rect.anchoredPosition = source.anchoredPosition + new Vector2(0f, -46f);
+            _sleeveThirdButton.gameObject.SetActive(false);
+        }
+
+        private static void SetSleeveChoiceButtonLabel(Button? button, uint? tileId, string prefix)
+        {
+            if (button == null || !tileId.HasValue) return;
+            TextMeshProUGUI? label = button.GetComponentInChildren<TextMeshProUGUI>();
+            if (label != null) label.text = prefix + ": " + TileTextHelper.FormatTile(tileId.Value);
         }
 
         public void OpenBeamSwapDialog()
@@ -2438,7 +2572,19 @@ namespace Mahjong.Unity.Table
         public void OnBackButtonClicked()
         {
             if (!ConsumeInputLifecycle(_backButton?.gameObject)) return;
+            if (LocalLiteRunContext.Enabled)
+            {
+                _ = ReturnLiteToMenuAsync();
+                return;
+            }
             _navigation?.BackToMenu();
+        }
+
+        private async Task ReturnLiteToMenuAsync()
+        {
+            if (_navigation is not ILocalLiteNavigation lite) return;
+            bool returned = await lite.ReturnToMenuLiteAsync();
+            if (!returned) UpdateStatusText("旧局未能安全关闭；新局已阻止启动。请保留本次数据与记录后退出。");
         }
 
         public void OnViewSettlementClicked()
@@ -2833,6 +2979,7 @@ namespace Mahjong.Unity.Table
             _lastDecisionId = null;
             _lastControlEpoch = null;
             _lastRoundId = null;
+            _sleeveBeforeDraw = false;
             _lastOwnerEpoch = null;
             SetControlButtons(visible: false, claimInteractable: false, releaseInteractable: false);
             SetControlStatus(string.Empty);
@@ -2956,7 +3103,7 @@ namespace Mahjong.Unity.Table
             if (_seatNameText != null)
             {
                 string dealer = isDealer ? " [庄]" : "";
-                string turn = isCurrentTurn ? " ◀" : "";
+                string turn = isCurrentTurn ? " >" : "";
                 _seatNameText.text = $"{seatLabel}{dealer}{turn}";
             }
 

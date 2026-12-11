@@ -43,6 +43,57 @@ namespace Mahjong.LocalHost.CrashWorker
     {
         private static async Task<int> Main(string[] args)
         {
+            // A separate real process used to test the local inference transport.
+            // It never receives a real hand or writes a request to disk.
+            if (args.Length == 3 && args[0] == "-B")
+            {
+                string workerMode = Path.GetFileNameWithoutExtension(args[1]);
+                if (workerMode == "bad-identity")
+                {
+                    Console.WriteLine("{\"status\":\"ready\",\"model_sha256\":\"wrong\"}");
+                    Console.Out.Flush();
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                }
+                if (workerMode == "bad-encoder")
+                {
+                    Console.WriteLine("{\"status\":\"ready\",\"model_sha256\":\"9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0\",\"encoder_sha256\":\"wrong\",\"python_bits\":64}");
+                    Console.Out.Flush();
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                }
+                if (workerMode == "bad-architecture")
+                {
+                    Console.WriteLine("{\"status\":\"ready\",\"model_sha256\":\"9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0\",\"encoder_sha256\":\"" + Environment.GetEnvironmentVariable("LOCAL_AI1300_EXPECT_ENCODER_SHA256") + "\",\"python_bits\":32}");
+                    Console.Out.Flush();
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                }
+                Console.WriteLine("{\"status\":\"ready\",\"model_sha256\":\"9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0\",\"encoder_sha256\":\"" + Environment.GetEnvironmentVariable("LOCAL_AI1300_EXPECT_ENCODER_SHA256") + "\",\"python_bits\":64}");
+                Console.Out.Flush();
+                int received = 0;
+                while (await Console.In.ReadLineAsync() != null)
+                {
+                    received++;
+                    if (workerMode == "hang") { await Task.Delay(Timeout.InfiniteTimeSpan); }
+                    if (workerMode == "eof-after-one" && received == 2) return 23;
+                    if (workerMode == "request-error" || workerMode == "request-secret")
+                    {
+                        Console.WriteLine(workerMode == "request-error"
+                            ? "{\"status\":\"error\",\"reason\":\"hand_mismatch\"}"
+                            : "{\"status\":\"error\",\"reason\":\"private-test-payload\"}");
+                        Console.Out.Flush();
+                        continue;
+                    }
+                    if (workerMode == "bad-inference")
+                    {
+                        Console.WriteLine("{\"status\":\"ok\",\"index\":0,\"inferred\":true,\"inference_calls\":0}");
+                        Console.Out.Flush();
+                        continue;
+                    }
+                    Console.WriteLine("{\"status\":\"ok\",\"index\":0,\"inferred\":true,\"inference_calls\":1}");
+                    Console.Out.Flush();
+                }
+                return 0;
+            }
+
             if (args.Length < 3)
             {
                 Console.Error.WriteLine("usage: <saveDir> <roomId> <markerPath> [mode]");

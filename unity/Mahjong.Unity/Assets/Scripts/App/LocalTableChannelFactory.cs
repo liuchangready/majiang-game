@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
@@ -46,6 +47,11 @@ namespace Mahjong.Unity.App
         Task CloseRoomAsync(CancellationToken cancellationToken);
     }
 
+    public interface ILocalLiteOutboxScope
+    {
+        string CurrentOutboxDirectory { get; }
+    }
+
     public enum LocalRoomViewerRole : byte
     {
         Player = 0,
@@ -78,7 +84,7 @@ namespace Mahjong.Unity.App
     /// host; the normal application never enables it.
     /// </para>
     /// </summary>
-    public sealed class LocalTableChannelFactory : ITableChannelFactory, ILocalMatchControl, ILocalRoomViewerFactory
+    public sealed class LocalTableChannelFactory : ITableChannelFactory, ILocalMatchControl, ILocalRoomViewerFactory, ILocalLiteOutboxScope
     {
         public const string DefaultRoomId = "local-main";
         public const string ClientBuild = "unity-p42b-localhost";
@@ -87,22 +93,51 @@ namespace Mahjong.Unity.App
         private static int _privacyRoomModeEnabled;
         private static string? _playerActionScenario;
 
-        private readonly string _roomId;
+        private string _roomId;
         private readonly string _ownerInstanceId;
         private readonly string _saveDirectory;
+        private readonly string _outboxRoot;
+        private readonly bool _localLiteMode;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private readonly string _localAiRoot;
+        private static readonly long[] LiteModelCalls = new long[4];
+        private static readonly long[] LiteModelApplied = new long[4];
+        private static readonly long[] LiteModelFallbacks = new long[4];
+        private static readonly long[] LiteForcedSelected = new long[4];
+        private static readonly long[] LiteForcedApplied = new long[4];
+        private static readonly long[] LiteFallbackApplied = new long[4];
+        internal static long ModelCallsForSeat(int seat) => Interlocked.Read(ref LiteModelCalls[seat]);
+        internal static long ModelAppliedForSeat(int seat) => Interlocked.Read(ref LiteModelApplied[seat]);
+        internal static long ModelFallbacksForSeat(int seat) => Interlocked.Read(ref LiteModelFallbacks[seat]);
+        internal static long ForcedSelectedForSeat(int seat) => Interlocked.Read(ref LiteForcedSelected[seat]);
+        internal static long ForcedAppliedForSeat(int seat) => Interlocked.Read(ref LiteForcedApplied[seat]);
+        internal static long FallbackAppliedForSeat(int seat) => Interlocked.Read(ref LiteFallbackApplied[seat]);
+#endif
         private readonly TimeSpan _leaseDuration;
+#if UNITY_EDITOR
+        private readonly Func<ITableChannel, ITableChannel>? _channelDecoratorForTest;
+        private readonly Func<Func<Task>, Task>? _roomDisposeForTest;
+#endif
         private readonly SemaphoreSlim _matchGate = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _roomGate = new SemaphoreSlim(1, 1);
 
         private LocalMatchCoordinator? _match;
         private LocalTableRoom? _room;
+        private Task? _roomCloseTask;
+        private string? _nextScenario;
+        private string _nextCharacterId = "player";
 
         public LocalTableChannelFactory(
             AppConfig config,
             UnityAppPaths paths,
             string? roomId = null,
             string? ownerInstanceId = null,
-            TimeSpan? leaseDuration = null)
+            TimeSpan? leaseDuration = null
+#if UNITY_EDITOR
+            , Func<ITableChannel, ITableChannel>? channelDecoratorForTest = null,
+            Func<Func<Task>, Task>? roomDisposeForTest = null
+#endif
+            )
         {
             if (config == null) throw new ArgumentNullException(nameof(config));
             if (paths == null) throw new ArgumentNullException(nameof(paths));
@@ -112,7 +147,16 @@ namespace Mahjong.Unity.App
                 ? "unity-local-" + Guid.NewGuid().ToString("N")
                 : ownerInstanceId!;
             _saveDirectory = paths.LocalSaveDirectory;
+            _outboxRoot = paths.OutboxDirectory;
+            _localLiteMode = config.localLiteMode;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            _localAiRoot = Path.Combine(UnityEngine.Application.streamingAssetsPath, "LocalAi1300");
+#endif
             _leaseDuration = leaseDuration ?? TimeSpan.FromMinutes(10);
+#if UNITY_EDITOR
+            _channelDecoratorForTest = channelDecoratorForTest;
+            _roomDisposeForTest = roomDisposeForTest;
+#endif
         }
 
         /// <summary>
@@ -177,6 +221,11 @@ namespace Mahjong.Unity.App
 
         /// <summary>Absolute directory the pure .NET host owns; never the outbox.</summary>
         public string SaveDirectory => _saveDirectory;
+
+        /// <summary>Every Lite round gets a separate durable outbox scope; prior evidence is retained.</summary>
+        public string CurrentOutboxDirectory => _localLiteMode
+            ? System.IO.Path.Combine(_outboxRoot, _roomId)
+            : _outboxRoot;
 
         /// <summary>
         /// Diagnostic/read-only lifecycle probe: true while this factory still owns a cached
@@ -291,6 +340,9 @@ namespace Mahjong.Unity.App
             LocalTableRoom room = await GetOrOpenRoomAsync(cancellationToken).ConfigureAwait(false);
             LocalTableConnectionTicket ticket = room.CreatePlayerTicket(0);
             ITableChannel channel = await room.ConnectAsync(ticket, cancellationToken).ConfigureAwait(false);
+#if UNITY_EDITOR
+            if (_channelDecoratorForTest != null) channel = _channelDecoratorForTest(channel);
+#endif
             return new LocalTableTicketChannel(channel, ticket.Value);
         }
 
@@ -304,17 +356,57 @@ namespace Mahjong.Unity.App
                 ? room.CreateSpectatorTicket()
                 : room.CreatePlayerTicket(seatId);
             ITableChannel channel = await room.ConnectAsync(ticket, cancellationToken).ConfigureAwait(false);
+#if UNITY_EDITOR
+            if (_channelDecoratorForTest != null) channel = _channelDecoratorForTest(channel);
+#endif
             return new LocalTableTicketChannel(channel, ticket.Value);
         }
 
         public async Task CloseRoomAsync(CancellationToken cancellationToken)
         {
-            await _roomGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (!await _roomGate.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false))
+                throw new TimeoutException("Local room is still opening; refusing to overlap another host.");
             try
             {
                 LocalTableRoom? room = _room;
+                if (room == null) return;
+                Task close = _roomCloseTask ??= BeginRoomDisposeAsync(room);
+                Task completed = await Task.WhenAny(close, Task.Delay(TimeSpan.FromSeconds(3), cancellationToken)).ConfigureAwait(false);
+                if (!ReferenceEquals(completed, close))
+                    throw new TimeoutException("Local room shutdown exceeded 3000 ms; the host remains quarantined.");
+                await close.ConfigureAwait(false);
                 _room = null;
-                if (room != null) await room.DisposeAsync().ConfigureAwait(false);
+                _roomCloseTask = null;
+            }
+            finally { _roomGate.Release(); }
+        }
+
+        private Task BeginRoomDisposeAsync(LocalTableRoom room)
+        {
+#if UNITY_EDITOR
+            if (_roomDisposeForTest != null)
+                return _roomDisposeForTest(() => room.DisposeAsync().AsTask());
+#endif
+            return room.DisposeAsync().AsTask();
+        }
+
+        /// <summary>Bind the next standalone Lite game to a fresh room and optional manual fixture.</summary>
+        public Task PrepareLocalLiteGameAsync(string? scenarioId, CancellationToken cancellationToken) =>
+            PrepareLocalLiteGameAsync(scenarioId, "player", cancellationToken);
+
+        public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, CancellationToken cancellationToken)
+        {
+            if (scenarioId != null) LocalPlayerActionScenario.ValidateScenario(scenarioId);
+            if (characterId != "player" && characterId != "octopus") throw new ArgumentOutOfRangeException(nameof(characterId));
+            await _roomGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_room != null)
+                    throw new InvalidOperationException("The previous local room is still open; refusing to create a second host.");
+                Interlocked.Exchange(ref _playerActionScenario, null);
+                _roomId = "local-lite-" + Guid.NewGuid().ToString("N");
+                _nextScenario = scenarioId;
+                _nextCharacterId = characterId;
             }
             finally { _roomGate.Release(); }
         }
@@ -331,20 +423,86 @@ namespace Mahjong.Unity.App
                     RoomId = _roomId,
                     RulesetVersion = 1,
                     OwnerInstanceId = _ownerInstanceId,
+                    PlayerCharacterId = _nextCharacterId,
+                    ConfirmSeatZeroDraw = _localLiteMode,
                     LeaseDuration = _leaseDuration,
                     AutoFlushInterval = TimeSpan.FromMilliseconds(500),
+                    Ai = new LocalAiOptions
+                    {
+                        ProfileId = ConfiguredProfile,
+                        AllowCheats = false
+                    },
                     SeatPlan = Volatile.Read(ref _privacyRoomModeEnabled) == 1
                         ? LocalTableSeatPlan.AllFourHumanSeats
                         : LocalTableSeatPlan.SingleHumanSeatZero
                 };
-                string? scenario = Volatile.Read(ref _playerActionScenario);
-                if (!string.IsNullOrEmpty(scenario)) LocalPlayerActionScenario.ConfigureHostOptions(options, scenario!);
+                string? scenario = _nextScenario ?? Interlocked.Exchange(ref _playerActionScenario, null);
+                _nextScenario = null;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                if (_localLiteMode && Volatile.Read(ref _privacyRoomModeEnabled) != 1 && !MatchModeEnabled && string.IsNullOrEmpty(scenario))
+                {
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        Interlocked.Exchange(ref LiteModelCalls[seat], 0);
+                        Interlocked.Exchange(ref LiteModelApplied[seat], 0);
+                        Interlocked.Exchange(ref LiteModelFallbacks[seat], 0);
+                        Interlocked.Exchange(ref LiteForcedSelected[seat], 0);
+                        Interlocked.Exchange(ref LiteForcedApplied[seat], 0);
+                        Interlocked.Exchange(ref LiteFallbackApplied[seat], 0);
+                    }
+                    options.Ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
+                        Path.Combine(_localAiRoot, "python", "python.exe"),
+                        Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+                    options.AiDecisionObserver = new LiteModelDiagnostics();
+                }
+#endif
+                if (!string.IsNullOrEmpty(scenario))
+                {
+                    if (_localLiteMode)
+                    {
+                        string uniqueRoundId = "c04-" + scenario + "-lite-" + Guid.NewGuid().ToString("N");
+                        LocalPlayerActionScenario.ConfigureHostOptions(options, scenario!, uniqueRoundId);
+                    }
+                    else
+                    {
+                        LocalPlayerActionScenario.ConfigureHostOptions(options, scenario!);
+                    }
+                }
                 cancellationToken.ThrowIfCancellationRequested();
                 _room = await LocalTableHost.OpenRoomAsync(options, cancellationToken).ConfigureAwait(false);
                 return _room;
             }
             finally { _roomGate.Release(); }
         }
+
+        private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
+
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private sealed class LiteModelDiagnostics : ILocalAiDecisionObserver
+        {
+            public void OnDecision(LocalAiDecisionRecord record)
+            {
+                if (record.Seat >= 0 && record.Seat < 4)
+                {
+                    if (record.ReasonCode == "ORDINARY_MODEL_CALLS" && long.TryParse(record.Detail, out long calls)) Interlocked.Add(ref LiteModelCalls[record.Seat], calls);
+                    if (record.ReasonCode == "ORDINARY_MODEL_APPLIED") Interlocked.Increment(ref LiteModelApplied[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_POLICY_FALLBACK") Interlocked.Increment(ref LiteModelFallbacks[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FORCED_SELECTED") Interlocked.Increment(ref LiteForcedSelected[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FORCED_APPLIED") Interlocked.Increment(ref LiteForcedApplied[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FALLBACK_APPLIED") Interlocked.Increment(ref LiteFallbackApplied[record.Seat]);
+                }
+                if (record.ReasonCode == "ORDINARY_MODEL_INFERRED" || record.ReasonCode == "ORDINARY_MODEL_CALLS" || record.ReasonCode == "ORDINARY_MODEL_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_FORCED_SELECTED" || record.ReasonCode == "ORDINARY_FORCED_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_POLICY_FALLBACK" || record.ReasonCode == "ORDINARY_POLICY_STALE" ||
+                    record.ReasonCode == "ORDINARY_POLICY_NOT_APPLIED" || record.ReasonCode == "ORDINARY_FALLBACK_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_FALLBACK_NOT_APPLIED")
+                    UnityEngine.Debug.Log("LOCAL_AI1300 seat=" + record.Seat + " version=" + record.StateVersion +
+                        " reason=" + record.ReasonCode + " detail=" + record.Detail +
+                        (record.ReasonCode == "ORDINARY_MODEL_INFERRED"
+                            ? " verified_model_sha256=9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0 verified_encoder_sha256=3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076" : string.Empty));
+            }
+        }
+#endif
 
         private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource
         {

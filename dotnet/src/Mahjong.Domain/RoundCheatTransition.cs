@@ -509,7 +509,21 @@ namespace Mahjong.Domain
             RoundCheatCommand command,
             CheatTurnContext context,
             CheatEconomyConfig economy,
-            SleeveBloomConfig sleeveConfig)
+            SleeveBloomConfig sleeveConfig) =>
+            Prepare(round, cheat, command, context, economy, sleeveConfig, protectOffTurnThird: true);
+
+        /// <summary>
+        /// Prepares a cheat command using configurable off-turn third protection.
+        /// Passing <c>protectOffTurnThird: false</c> is reserved exclusively for legacy v5 journal recovery.
+        /// </summary>
+        public static RoundCheatPreparation Prepare(
+            RoundStateMachine round,
+            CheatState? cheat,
+            RoundCheatCommand command,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            bool protectOffTurnThird)
         {
             if (round == null) throw new ArgumentNullException(nameof(round));
             if (command == null) throw new ArgumentNullException(nameof(command));
@@ -524,6 +538,13 @@ namespace Mahjong.Domain
             }
 
             CheatState before = cheat!;
+            if (round.Spec.ConfirmSeatZeroDraw && command.Action == RoundCheatAction.SubmitSleeveBloomOffTurn)
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, CheatErrorCode.Disabled,
+                    "This table activates sleeve bloom on the player's confirmed draw.");
+
+            if (round.Spec.ConfirmsDraw(command.Seat) && command.Action == RoundCheatAction.SubmitSleeveBloom)
+                return PrepareConfirmedSleeveDraw(round, before, command, context, economy, sleeveConfig, protectOffTurnThird);
+
             CheatTransition transition;
             switch (command.Action)
             {
@@ -545,7 +566,10 @@ namespace Mahjong.Domain
                     // second search; the rinshan path already carries full dead-wall evidence.
                     SleeveBloomActivationInput activationInput =
                         context.LastDrawKind == SleeveBloomDrawKind.Normal
-                            ? SleeveBloomActivationInput.FromAuthoritativeState(round.Tiles, before.SleeveBloom)
+                            ? SleeveBloomActivationInput.FromAuthoritativeState(
+                                round.Tiles,
+                                before.SleeveBloom,
+                                protectOffTurnThird)
                             : SleeveBloomActivationInput.Unspecified;
                     transition = CheatSubmission.ActivateSleeveBloomWithFrozenInput(
                         before,
@@ -555,7 +579,8 @@ namespace Mahjong.Domain
                         sleeveConfig,
                         command.Seat,
                         command.RequestId,
-                        activationInput);
+                        activationInput,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitSleeveBloomChoice:
                     transition = CheatSubmission.ChooseSleeveBloom(
@@ -564,7 +589,8 @@ namespace Mahjong.Domain
                         context,
                         command.Seat,
                         command.Payload.OfferId!,
-                        command.Payload.Keep!.Value);
+                        command.Payload.Keep!.Value,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitSleeveBloomOffTurn:
                     transition = CheatSubmission.ActivateOffTurnSleeveBloom(
@@ -575,7 +601,8 @@ namespace Mahjong.Domain
                         sleeveConfig,
                         command.Seat,
                         command.RequestId,
-                        command.Payload.WindowId!);
+                        command.Payload.WindowId!,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitSleeveBloomOffTurnChoice:
                     transition = CheatSubmission.ChooseOffTurnSleeveBloom(
@@ -594,7 +621,8 @@ namespace Mahjong.Domain
                         economy,
                         sleeveConfig,
                         command.RequestId,
-                        command.Seat);
+                        command.Seat,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitBeamSwapChoice:
                     transition = CheatSubmission.ChooseBeamSwap(
@@ -615,6 +643,50 @@ namespace Mahjong.Domain
             }
 
             return Materialize(round, before, command, context, transition);
+        }
+
+        private static RoundCheatPreparation PrepareConfirmedSleeveDraw(
+            RoundStateMachine round,
+            CheatState cheat,
+            RoundCheatCommand command,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig config,
+            bool protectOffTurnThird)
+        {
+            if (round.Phase != RoundPhase.Draw && round.Phase != RoundPhase.KanDraw)
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, CheatErrorCode.WrongPhase,
+                    "Sleeve bloom must be confirmed before the draw.");
+
+            RoundPreparation draw = round.Prepare(RoundCommand.Draw(round.RoundId, command.Seat), cheat.SleeveBloom.IsProtectedTile);
+            if (!draw.IsReady)
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, CheatErrorCode.WrongPhase, draw.Error!.Message);
+
+            RoundStateMachine drawn = draw.Change!.NextState;
+            var drawnContext = new CheatTurnContext(command.Seat, drawn.Phase, false, drawn.RiichiDeclared,
+                CountDrawTurns(drawn), drawn.RoundId, context.RoundOrdinal, CheatSubmission.DrawKindOf(drawn.Tiles),
+                context.NowMillis, context.BootId);
+            CheatTransition activation = CheatSubmission.ActivateSleeveBloomWithFrozenInput(
+                cheat, drawn.Tiles, drawnContext, economy, config, command.Seat, command.RequestId,
+                SleeveBloomActivationInput.Unspecified, protectOffTurnThird, confirmedDraw: true);
+            if (!activation.Success)
+            {
+                if (activation.Error == CheatErrorCode.NoWallCandidate || activation.Error == CheatErrorCode.InsufficientFunds)
+                    return RoundCheatPreparation.Ready(new RoundCheatChange(draw.Change, cheat, Array.Empty<RoundCheatEvent>(),
+                        true, CheatErrorCode.None, string.Empty));
+
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, activation.Error, activation.Message!);
+            }
+
+            var events = new List<RoundEvent>(draw.Change.AddedEvents)
+            {
+                new RoundEvent(RoundEventType.CheatApplied, 0, command.Seat, null, "SubmitSleeveBloom:OK")
+            };
+            RoundPreparation composed = round.PrepareCheatComposed(drawn.Tiles, drawn.Phase, command.Seat, null, events);
+            var privateEvents = new List<RoundCheatEvent>(activation.Events.Count);
+            foreach (CheatEvent value in activation.Events) privateEvents.Add(Wrap(value, command, cheat, drawnContext));
+            return RoundCheatPreparation.Ready(new RoundCheatChange(composed.Change!, activation.State!, privateEvents,
+                true, CheatErrorCode.None, string.Empty));
         }
 
         /// <summary>
@@ -1379,7 +1451,13 @@ namespace Mahjong.Domain
 
                 if (offer != null)
                 {
-                    resultTile = keep == SleeveBloomKeep.Second ? offer.SecondTile : offer.FirstTile;
+                    resultTile = keep switch
+                    {
+                        SleeveBloomKeep.First => offer.FirstTile,
+                        SleeveBloomKeep.Second => offer.SecondTile,
+                        SleeveBloomKeep.Third => offer.ThirdTile,
+                        _ => null
+                    };
                 }
             }
 
