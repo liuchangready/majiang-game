@@ -115,6 +115,9 @@ namespace Mahjong.TableRuntime
         /// </summary>
         public Action<TableFuritenSnapshot>? FuritenCommitted { get; set; }
 
+        /// <summary>Trusted host-only seat request projection, invoked inside the actor capture.</summary>
+        public ITableAiRequestSource? AiRequestSource { get; set; }
+
         internal void Validate()
         {
             if (string.IsNullOrWhiteSpace(RoomId))

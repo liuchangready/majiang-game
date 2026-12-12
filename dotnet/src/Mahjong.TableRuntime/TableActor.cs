@@ -6792,12 +6792,22 @@ namespace Mahjong.TableRuntime
                 {
                     _aiObservationGenerations.Add(observation, new ObservationGeneration(_recoveryGeneration));
                 }
+                string? seatRequest = null;
+                string? seatRequestError = null;
+                if (_options.AiRequestSource != null)
+                {
+                    try { seatRequest = _options.AiRequestSource.Capture(_round, observation); }
+                    catch (TableAiRequestCaptureException exception) { seatRequestError = exception.Reason; }
+                    catch (Exception) { seatRequestError = "CAPTURE_FAILED"; }
+                }
                 return new TableAiObservationResult(
                     TableAiObservationStatus.Captured,
                     string.Empty,
                     string.Empty,
                     true,
-                    observation);
+                    observation,
+                    seatRequest,
+                    seatRequestError);
             }
             catch (Exception exception)
             {

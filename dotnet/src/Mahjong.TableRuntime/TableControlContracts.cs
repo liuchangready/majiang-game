@@ -562,6 +562,22 @@ namespace Mahjong.TableRuntime
     /// opponent closed hand or complete Domain state. Reasoning over it must happen outside
     /// the actor; <see cref="TableActor.CompleteAiAsync"/> revalidates the result.
     /// </summary>
+    /// <summary>Trusted host adapter; it must return only the observing seat's authorized facts.</summary>
+    public interface ITableAiRequestSource
+    {
+        string Capture(RoundStateMachine round, AiObservation observation);
+    }
+
+    public sealed class TableAiRequestCaptureException : Exception
+    {
+        public TableAiRequestCaptureException(string reason) : base("Seat request capture unavailable.")
+        {
+            Reason = reason == "OPENING_UNAVAILABLE" || reason == "CHEAT_HISTORY" || reason == "UNSUPPORTED_HISTORY" ||
+                     reason == "UNSUPPORTED_CANDIDATE" || reason == "IDENTITY_MISMATCH" ? reason : "CAPTURE_FAILED";
+        }
+        public string Reason { get; }
+    }
+
     public sealed class TableAiObservationResult
     {
         public TableAiObservationResult(
@@ -569,13 +585,17 @@ namespace Mahjong.TableRuntime
             string reasonCode,
             string detail,
             bool admitted,
-            AiObservation? observation)
+            AiObservation? observation,
+            string? seatRequest = null,
+            string? seatRequestError = null)
         {
             Status = status;
             ReasonCode = reasonCode ?? string.Empty;
             Detail = detail ?? string.Empty;
             Admitted = admitted;
             Observation = observation;
+            SeatRequest = seatRequest;
+            SeatRequestError = seatRequestError;
         }
 
         public TableAiObservationStatus Status { get; }
@@ -587,6 +607,11 @@ namespace Mahjong.TableRuntime
         public bool Admitted { get; }
 
         public AiObservation? Observation { get; }
+
+        /// <summary>Only the captured seat's request, when the trusted source is configured.</summary>
+        public string? SeatRequest { get; }
+
+        public string? SeatRequestError { get; }
 
         public bool IsCaptured => Status == TableAiObservationStatus.Captured;
     }

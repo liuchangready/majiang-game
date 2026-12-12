@@ -79,7 +79,7 @@ namespace Mahjong.Unity.App
             // real menu route instead of the window manager.
             for (int i = 0; i < args.Length; i++)
             {
-                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle")
+                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle" || args[i] == "-g2-local-lite-ai-smoke")
                 {
                     Application.runInBackground = true;
                     _smokeInputOverride = true;
@@ -131,9 +131,103 @@ namespace Mahjong.Unity.App
                         StartCoroutine(RunLocalLiteLifecycleSequence());
                         break;
                     }
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                    if (args[i] == "-g2-local-lite-ai-smoke")
+                    {
+                        StartCoroutine(RunLocalLiteModelSmokeSequence());
+                        break;
+                    }
+#endif
                 }
             }
         }
+
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private IEnumerator RunLocalLiteModelSmokeSequence()
+        {
+            AppRoot? app = AppRoot.Instance;
+            if (app == null || !(app.Composition.ChannelFactory is LocalTableChannelFactory))
+            {
+                Debug.LogError("LOCAL_AI1300_PLAYER_PROBE_FAILED context");
+                Application.Quit(1);
+                yield break;
+            }
+            Task<LocalGameStartResult> start = app.Router.StartLocalGameAsync(null);
+            float deadline = Time.realtimeSinceStartup + 90f;
+            while (!start.IsCompleted && Time.realtimeSinceStartup < deadline) yield return null;
+            if (!start.IsCompleted || start.IsFaulted || start.IsCanceled || start.Result.Status != LocalGameStartStatus.Started)
+            {
+                Debug.LogError("LOCAL_AI1300_PLAYER_PROBE_FAILED start");
+                Application.Quit(1);
+                yield break;
+            }
+            var mapper = new PlayerTableProjectionMapper(new SystemTableClientClock());
+            var intents = new TableCommandIntentFactory(new SystemTableClientClock());
+            string lastDecision = string.Empty;
+            string failure = string.Empty;
+            while (Time.realtimeSinceStartup < deadline &&
+                   (LocalTableChannelFactory.ModelAppliedForSeat(1) == 0 ||
+                    LocalTableChannelFactory.ModelAppliedForSeat(2) == 0 ||
+                    LocalTableChannelFactory.ModelAppliedForSeat(3) == 0))
+            {
+                SessionCoordinator? coordinator = app.Composition.SessionCoordinator;
+                if (coordinator?.Current.PlayerSnapshot == null || coordinator.Current.Binding == null)
+                {
+                    yield return null;
+                    continue;
+                }
+                PlayerTableViewState view = mapper.Project(coordinator.Current);
+                PlayerDecisionState? decision = view.Own?.Decision;
+                if (decision == null || decision.DecisionId == lastDecision)
+                {
+                    yield return null;
+                    continue;
+                }
+                PlayerLegalActionState? action = null;
+                foreach (PlayerActionKind preferred in new[] { PlayerActionKind.DrawTile, PlayerActionKind.DiscardTile, PlayerActionKind.Pass })
+                {
+                    for (int i = 0; i < decision.Candidates.Count; i++)
+                        if (decision.Candidates[i].Action == preferred) { action = decision.Candidates[i]; break; }
+                    if (action != null) break;
+                }
+                if (action == null) { failure = "no_supported_human_action"; break; }
+                TableCommandIntent? intent = null;
+                try
+                {
+                    var owner = new TableCommandOwnerContext(new RequestId("ai1300-smoke-" + Guid.NewGuid().ToString("N")),
+                        new RequestScopeId(view.Identity.ScopeId), new StateVersion(view.Identity.StateVersion), new OwnerEpoch(view.Identity.OwnerEpoch));
+                    intent = intents.CreateSubmitAction(view, action, owner);
+                }
+                catch (Exception) { failure = "human_intent"; }
+                if (intent == null) break;
+                lastDecision = decision.DecisionId;
+                Task<CommandSubmission> submit = coordinator.SubmitAsync(intent.Command, CancellationToken.None);
+                while (!submit.IsCompleted && Time.realtimeSinceStartup < deadline) yield return null;
+                if (!submit.IsCompleted || submit.IsFaulted || submit.IsCanceled || !submit.Result.Sent)
+                { failure = "human_submit"; break; }
+                yield return null;
+            }
+            bool passed = failure.Length == 0;
+            for (int seat = 1; seat < 4; seat++)
+            {
+                long calls = LocalTableChannelFactory.ModelCallsForSeat(seat);
+                long applied = LocalTableChannelFactory.ModelAppliedForSeat(seat);
+                long fallbacks = LocalTableChannelFactory.ModelFallbacksForSeat(seat);
+                Debug.Log("LOCAL_AI1300_PLAYER_PROBE seat=" + seat + " calls=" + calls + " applied=" + applied + " fallbacks=" + fallbacks +
+                    " forced_selected=" + LocalTableChannelFactory.ForcedSelectedForSeat(seat) +
+                    " forced_applied=" + LocalTableChannelFactory.ForcedAppliedForSeat(seat) +
+                    " fallback_applied=" + LocalTableChannelFactory.FallbackAppliedForSeat(seat));
+                if (calls == 0 || applied == 0) passed = false;
+            }
+            if (!passed) Debug.LogError("LOCAL_AI1300_PLAYER_PROBE_FAILED " + (failure.Length == 0 ? "missing_seat_evidence" : failure));
+            Task<ShutdownResult> shutdown = app.Composition.ShutdownAsync("AI_SMOKE_DONE");
+            float shutdownDeadline = Time.realtimeSinceStartup + 10f;
+            while (!shutdown.IsCompleted && Time.realtimeSinceStartup < shutdownDeadline) yield return null;
+            if (!shutdown.IsCompleted || shutdown.IsFaulted) passed = false;
+            if (passed) Debug.Log("LOCAL_AI1300_PLAYER_PROBE_PASS");
+            Application.Quit(passed ? 0 : 1);
+        }
+#endif
 
         private void CaptureFrame(string path)
         {

@@ -3,6 +3,13 @@
 param(
     [string]$UnityPath = 'D:/game_dev_tools/unity/Editor/Unity.exe',
     [string]$DotnetPath = 'D:/game_dev_tools/dotnet/dotnet.exe',
+    [string]$ModelPath = 'D:/majiang-wt/evaluate-current-student-20261211/build/model.onnx',
+    [string]$PythonRuntimePath = 'D:/majiang-wt/mortal-s42-strength-20261209/build/teacher-strength-20261209/python',
+    [string]$EncoderPath = 'build/r5e4a91/libriichi.pyd',
+    [string]$EncoderSourceRoot = 'build/r5src4a91',
+    [int]$JobWorkerCount = 1,
+    [int]$BeeBuildThreads = 1,
+    [int]$BurstCompilerThreads = 1,
     [string]$RunRoot,
     [int]$TimeoutSeconds = 1500,
     [int]$MutexTimeoutSeconds = 600,
@@ -12,6 +19,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if (-not [IO.Path]::IsPathRooted($EncoderPath)) { $EncoderPath = Join-Path $repo $EncoderPath }
+if (-not [IO.Path]::IsPathRooted($EncoderSourceRoot)) { $EncoderSourceRoot = Join-Path $repo $EncoderSourceRoot }
+$EncoderPath = [IO.Path]::GetFullPath($EncoderPath)
+$EncoderSourceRoot = [IO.Path]::GetFullPath($EncoderSourceRoot)
 if (-not $RunRoot) { $RunRoot = Join-Path $repo ('build/' + [guid]::NewGuid().ToString('N')) }
 $RunRoot = [IO.Path]::GetFullPath($RunRoot)
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $repo 'build')) + [IO.Path]::DirectorySeparatorChar
@@ -19,9 +30,20 @@ if (-not $RunRoot.StartsWith($buildRoot, [StringComparison]::OrdinalIgnoreCase))
 if (Test-Path -LiteralPath $RunRoot) { throw 'RunRoot exists; refusing to overwrite evidence.' }
 if (-not (Test-Path -LiteralPath $UnityPath -PathType Leaf)) { throw "Unity executable missing: $UnityPath" }
 if (-not (Test-Path -LiteralPath $DotnetPath -PathType Leaf)) { throw ".NET executable missing: $DotnetPath" }
+if (-not (Test-Path -LiteralPath $ModelPath -PathType Leaf)) { throw 'The requested model is missing.' }
+if (-not (Test-Path -LiteralPath (Join-Path $PythonRuntimePath 'python.exe') -PathType Leaf)) { throw 'The Python runtime is missing.' }
+if (-not (Test-Path -LiteralPath $EncoderPath -PathType Leaf)) { throw 'The encoder is missing.' }
+if (-not (Test-Path -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.zip') -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.sha256') -PathType Leaf)) { throw 'Encoder corresponding-source archive is missing.' }
+if ((Get-FileHash -LiteralPath $ModelPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0') { throw 'The model SHA-256 differs from the requested 1300-step model.' }
+if ((Get-FileHash -LiteralPath $EncoderPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076') { throw 'The encoder identity differs from the tested binary.' }
+$sourceArchiveSha=(Get-Content -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.sha256') -Raw -Encoding UTF8).Trim()
+if ($sourceArchiveSha -ne '10c916164af4db95dd279c97cf510515a885a1886ccee609fc20e989f4bd6bb7' -or
+    (Get-FileHash -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sourceArchiveSha) { throw 'Encoder corresponding-source hash mismatch.' }
 if ($TimeoutSeconds -lt 60 -or $TimeoutSeconds -gt 1800) { throw 'TimeoutSeconds must be 60..1800.' }
 if ($MutexTimeoutSeconds -lt 1 -or $MutexTimeoutSeconds -gt 600) { throw 'MutexTimeoutSeconds must be 1..600.' }
 if ($MutexHeartbeatSeconds -lt 1 -or $MutexHeartbeatSeconds -gt 30) { throw 'MutexHeartbeatSeconds must be 1..30.' }
+if ($JobWorkerCount -lt 1 -or $JobWorkerCount -gt 8 -or $BeeBuildThreads -lt 1 -or $BeeBuildThreads -gt 8 -or $BurstCompilerThreads -lt 1 -or $BurstCompilerThreads -gt 8) { throw 'Worker, Bee, and Burst thread counts must be 1..8.' }
 
 $null = New-Item -ItemType Directory -Path $RunRoot
 $logs = Join-Path $RunRoot 'logs'; $player = Join-Path $RunRoot 'player'
@@ -77,6 +99,10 @@ function Invoke-Bounded([string]$file,[string]$arguments,[string]$name,[int]$tim
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $file; $startInfo.Arguments = $arguments; $startInfo.WorkingDirectory = $repo
     $startInfo.UseShellExecute = $false; $startInfo.CreateNoWindow = $true
+    if ([IO.Path]::GetFullPath($file) -eq [IO.Path]::GetFullPath($UnityPath)) {
+        $startInfo.EnvironmentVariables['BEE_BUILD_THREADS'] = [string]$BeeBuildThreads
+        $startInfo.EnvironmentVariables['UNITY_BURST_COMPILER_THREAD'] = [string]$BurstCompilerThreads
+    }
     $startInfo.RedirectStandardOutput = $true; $startInfo.RedirectStandardError = $true
     $p = New-Object System.Diagnostics.Process; $p.StartInfo = $startInfo
     if (-not $p.Start()) { throw "Could not start owned process: $name" }
@@ -114,6 +140,22 @@ try {
     if (-not $held) { throw "Timed out waiting for shared Unity mutex after $MutexTimeoutSeconds seconds." }
     Write-Stage 'MUTEX_ACQUIRED'
 
+    $stage = 'MEMORY_ADMISSION'
+    $memory = Get-CimInstance Win32_OperatingSystem
+    $freePhysicalBytes = [long]$memory.FreePhysicalMemory * 1KB
+    $freeCommitBytes = [long]$memory.FreeVirtualMemory * 1KB
+    $minimumPhysical = if ($JobWorkerCount -eq 1 -and $BeeBuildThreads -eq 1 -and $BurstCompilerThreads -eq 1) { [long]3GB } else { [long]5GB }
+    $minimumCommit = if ($JobWorkerCount -eq 1 -and $BeeBuildThreads -eq 1 -and $BurstCompilerThreads -eq 1) { [long]3.5GB } else { [long]5GB }
+    $memoryRecord = [ordered]@{ freePhysicalBytes=$freePhysicalBytes; freeCommitBytes=$freeCommitBytes;
+        minimumPhysicalBytes=$minimumPhysical; minimumCommitBytes=$minimumCommit; jobWorkerCount=$JobWorkerCount; beeBuildThreads=$BeeBuildThreads; burstCompilerThreads=$BurstCompilerThreads }
+    [IO.File]::WriteAllText((Join-Path $RunRoot 'memory-admission.json'), (($memoryRecord | ConvertTo-Json) + "`n"), (New-Object Text.UTF8Encoding($false)))
+    # The failed run had 3,187,728,384 physical and 3,645,431,808 commit bytes
+    # available while Burst defaulted to 15 compiler threads. This attempt sets
+    # its own Burst compiler to one thread and requires greater headroom than that
+    # failure in both dimensions. This admission is not a success guarantee.
+    if ($freePhysicalBytes -lt $minimumPhysical -or $freeCommitBytes -lt $minimumCommit) { throw "BLOCKED_MEMORY: physical or commit headroom is below admission ($minimumPhysical/$minimumCommit bytes)." }
+    Write-Stage "MEMORY_ADMISSION_PASS physical=$freePhysicalBytes commit=$freeCommitBytes unityWorkers=$JobWorkerCount beeThreads=$BeeBuildThreads burstThreads=$BurstCompilerThreads"
+
     $stage = 'BUILD_SHARED'
     $sharedArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $repo 'tools/unity/build-shared.ps1'),'-Configuration','Release','-DotnetPath',$DotnetPath) | ForEach-Object { Quote-Arg ([string]$_) }
     $shared = Invoke-Bounded 'powershell.exe' ($sharedArgs -join ' ') 'build-shared' 1200
@@ -127,7 +169,7 @@ try {
     $stage = 'EDITMODE_REGRESSION'
     $unityProject = Join-Path $repo 'unity/Mahjong.Unity'
     $editXml = Join-Path $RunRoot 'editmode-results.xml'
-    $editArgs = @('-batchmode','-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','EditMode',
+    $editArgs = @('-batchmode','-job-worker-count',[string]$JobWorkerCount,'-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','EditMode',
         '-testFilter','Mahjong.Unity.Tests.EditMode.AppCompositionTests','-testResults',(Quote-Arg $editXml),
         '-logFile',(Quote-Arg (Join-Path $logs 'unity-editmode.log'))) -join ' '
     $edit = Invoke-Bounded $UnityPath $editArgs 'unity-editmode' 900
@@ -143,7 +185,7 @@ try {
     Restore-UnityRunNoise
 
     $fontXml = Join-Path $RunRoot 'editmode-lite-font.xml'
-    $fontArgs = @('-batchmode','-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','EditMode',
+    $fontArgs = @('-batchmode','-job-worker-count',[string]$JobWorkerCount,'-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','EditMode',
         '-testFilter','Mahjong.Unity.Tests.EditMode.LocalLiteFontFallbackTests','-testResults',(Quote-Arg $fontXml),
         '-logFile',(Quote-Arg (Join-Path $logs 'unity-editmode-lite-font.log'))) -join ' '
     $fontTest = Invoke-Bounded $UnityPath $fontArgs 'unity-editmode-lite-font' 600
@@ -159,7 +201,7 @@ try {
 
     $stage = 'PLAYMODE_COMPONENT_REGRESSION'
     $playXml = Join-Path $RunRoot 'playmode-c04-actions.xml'
-    $playArgs = @('-batchmode','-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','PlayMode',
+    $playArgs = @('-batchmode','-job-worker-count',[string]$JobWorkerCount,'-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','PlayMode',
         '-testFilter','Mahjong.Unity.Tests.PlayMode.C04PlayerActionScenarioTests','-testResults',(Quote-Arg $playXml),
         '-logFile',(Quote-Arg (Join-Path $logs 'unity-playmode-c04.log'))) -join ' '
     $play = Invoke-Bounded $UnityPath $playArgs 'unity-playmode-c04' 900
@@ -186,7 +228,7 @@ try {
     )
     $charFilter = $requiredCharacterTests -join ';'
     $charXml = Join-Path $RunRoot 'playmode-character.xml'
-    $charArgs = @('-batchmode','-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','PlayMode',
+    $charArgs = @('-batchmode','-job-worker-count',[string]$JobWorkerCount,'-projectPath',(Quote-Arg $unityProject),'-runTests','-testPlatform','PlayMode',
         '-testFilter',(Quote-Arg $charFilter),'-testResults',(Quote-Arg $charXml),
         '-logFile',(Quote-Arg (Join-Path $logs 'unity-playmode-character.log'))) -join ' '
     $charPlay = Invoke-Bounded $UnityPath $charArgs 'unity-playmode-character' 900
@@ -234,7 +276,7 @@ try {
 
     $stage = 'BUILD_PLAYER'
     $exe = Join-Path $player 'Mahjong.exe'; $marker = Join-Path $logs 'player-build.json'
-    $unityArgs = @('-batchmode','-projectPath',(Quote-Arg $unityProject),'-executeMethod','G2LocalLitePlayerBuild.Build',
+    $unityArgs = @('-batchmode','-job-worker-count',[string]$JobWorkerCount,'-projectPath',(Quote-Arg $unityProject),'-executeMethod','G2LocalLitePlayerBuild.Build',
         '-g2-local-lite-output',(Quote-Arg $exe),'-g2-local-lite-marker',(Quote-Arg $marker),'-g2-local-lite-source',$head,
         '-g2-local-lite-diff-sha256',$diffSha,'-logFile',(Quote-Arg (Join-Path $logs 'player-build.unity.log')),'-quit') -join ' '
     $build = Invoke-Bounded $UnityPath $unityArgs 'unity-player-build' $TimeoutSeconds
@@ -244,10 +286,40 @@ try {
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Unity reported success but Player executable is missing.' }
     if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'Player build marker is missing.' }
 
+    $stage = 'PACKAGE_AI_RUNTIME'
+    $aiRoot = Join-Path $player 'Mahjong_Data/StreamingAssets/LocalAi1300'
+    if (Test-Path -LiteralPath $aiRoot) { throw 'Local AI package path already exists.' }
+    $null = New-Item -ItemType Directory -Path $aiRoot
+    $runtimeDest = Join-Path $aiRoot 'python'
+    . (Join-Path $repo 'tools/local-ai1300/stage-runtime.ps1')
+    $runtimeInputs = Copy-Ai1300Runtime $PythonRuntimePath $runtimeDest $EncoderPath
+    Copy-Item -LiteralPath $ModelPath -Destination (Join-Path $aiRoot 'model.onnx')
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/worker.py') -Destination (Join-Path $aiRoot 'worker.py')
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/diagnose-runtime.ps1') -Destination (Join-Path $aiRoot 'diagnose-runtime.ps1')
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/DEPENDENCIES.txt') -Destination (Join-Path $aiRoot 'DEPENDENCIES.txt')
+    $licenseRoot = Join-Path $aiRoot 'licenses'
+    $null = New-Item -ItemType Directory -Path $licenseRoot
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/LICENSE-lib_riichi.txt') -Destination (Join-Path $licenseRoot 'libriichi-AGPL-3.0.txt')
+    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/THIRD_PARTY_NOTICES.md') -Destination (Join-Path $licenseRoot 'THIRD_PARTY_NOTICES.md')
+    Copy-Item -LiteralPath (Join-Path $repo 'build/r5licenses4a92') -Destination (Join-Path $licenseRoot 'toolchain') -Recurse
+    Copy-Item -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.zip') -Destination (Join-Path $aiRoot 'encoder-source.zip')
+    if ((Get-FileHash -LiteralPath (Join-Path $aiRoot 'encoder-source.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sourceArchiveSha) { throw 'Copied encoder source archive differs.' }
+    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'LICENSE.txt') -Destination (Join-Path $licenseRoot 'python.txt')
+    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'numpy-2.2.6.dist-info/LICENSE.txt') -Destination (Join-Path $licenseRoot 'numpy.txt')
+    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'onnxruntime/LICENSE') -Destination (Join-Path $licenseRoot 'onnxruntime.txt')
+    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'onnxruntime/ThirdPartyNotices.txt') -Destination (Join-Path $licenseRoot 'onnxruntime-third-party.txt')
+    if ((Get-FileHash -LiteralPath (Join-Path $aiRoot 'model.onnx') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0') { throw 'Copied model differs from the requested model.' }
+    if ((Get-FileHash -LiteralPath (Join-Path $runtimeDest 'libriichi.pyd') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076') { throw 'Copied encoder differs from the tested encoder.' }
+    [IO.File]::WriteAllText((Join-Path $RunRoot 'runtime-inputs.json'), (($runtimeInputs | ConvertTo-Json -Depth 4) + "`n"), (New-Object Text.UTF8Encoding($false)))
+    Write-Stage "AI_RUNTIME_PACKAGED modelSha256=9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0"
+
     $stage = 'PACKAGE_MANIFEST'
-    $files = @(Get-ChildItem -LiteralPath $player -File -Recurse | Sort-Object FullName | ForEach-Object {
-        [ordered]@{ path=$_.FullName.Substring($player.Length + 1); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
-    })
+    $files = New-Object 'System.Collections.Generic.List[object]'
+    $manifestHeartbeat = [DateTimeOffset]::UtcNow.AddSeconds(30)
+    foreach ($file in Get-ChildItem -LiteralPath $player -File -Recurse | Sort-Object FullName) {
+        $files.Add([ordered]@{ path=$file.FullName.Substring($player.Length + 1); bytes=$file.Length; sha256=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() })
+        if ([DateTimeOffset]::UtcNow -ge $manifestHeartbeat) { Write-Stage "HEARTBEAT stage=PACKAGE_MANIFEST hashedFiles=$($files.Count)"; $manifestHeartbeat = [DateTimeOffset]::UtcNow.AddSeconds(30) }
+    }
     $buildRecord = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
     $package = [ordered]@{ schemaVersion=1; product='G2-Local-Lite'; sourceHead=$head; worktreeDiffSha256=$diffSha;
         playerDirectory=$player; executable=$exe; executableSha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant();

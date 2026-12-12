@@ -395,6 +395,8 @@ namespace Mahjong.LocalHost
                 CheatEconomy = LocalSnapshotFacts.CheatEconomy,
                 SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
                 InitialCheatState = LocalSnapshotFacts.CreateInitialCheatState(options),
+                AiRequestSource = options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy
+                    ? new LocalMortalRequestSource(round, store.MortalOpeningDealerDraw(checkpoint, round)) : null,
                 FuritenCommitted = snapshot =>
                 {
                     for (int seat = 0; seat < 4; seat++)

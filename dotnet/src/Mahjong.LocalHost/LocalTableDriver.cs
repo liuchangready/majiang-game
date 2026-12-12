@@ -172,6 +172,8 @@ namespace Mahjong.LocalHost
                 {
                 }
             }
+            if (_options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy mortalPolicy)
+                mortalPolicy.Dispose();
         }
 
         private async Task DriveAsync()
@@ -662,8 +664,71 @@ namespace Mahjong.LocalHost
 
             Mahjong.Ai.AiObservation observation = captured.Observation;
             LegalActionOption? chosen = null;
+            bool selectedByPolicy = false;
+            bool policyInferred = false;
+            bool policyFailed = false;
 
-            if (_aiStrategy != null)
+            if (_options.Ai.OrdinaryPolicy != null)
+            {
+                try
+                {
+                    var policyTimer = System.Diagnostics.Stopwatch.StartNew();
+                    using var policyCancellation = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    Task<LocalOrdinaryPolicyResult> policyTask = _options.Ai.OrdinaryPolicy
+                        .ChooseOptionAsync(observation, captured.SeatRequest, captured.SeatRequestError, policyCancellation.Token);
+                    Task deadline = Task.Delay(_options.Ai.OrdinaryPolicyTimeout, _stop.Token);
+                    if (await Task.WhenAny(policyTask, deadline).ConfigureAwait(false) != policyTask)
+                    {
+                        policyCancellation.Cancel();
+                        // Observe late exceptions without accepting a late answer.
+                        _ = policyTask.ContinueWith(t => { _ = t.Exception; },
+                            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted,
+                            TaskScheduler.Default);
+                        _stop.Token.ThrowIfCancellationRequested();
+                        throw new TimeoutException("Ordinary policy exceeded its time limit.");
+                    }
+
+                    LocalOrdinaryPolicyResult policyResult = await policyTask.ConfigureAwait(false);
+                    policyTimer.Stop();
+                    int optionIndex = policyResult.OptionIndex;
+                    if (optionIndex < 0 || optionIndex >= observation.LegalActions.Count)
+                        throw new InvalidOrdinaryPolicyResultException();
+                    chosen = observation.LegalActions[optionIndex];
+                    selectedByPolicy = true;
+                    policyInferred = policyResult.Inferred;
+                    Observe(observation.RoundId, seat, observation.Phase, (ulong)observation.StateVersion,
+                        "ordinary-policy", string.Empty, "mahjong", "selected",
+                        policyInferred ? "ORDINARY_MODEL_INFERRED" : "ORDINARY_FORCED_SELECTED",
+                        policyTimer.ElapsedMilliseconds.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    if (policyInferred)
+                        Observe(observation.RoundId, seat, observation.Phase, (ulong)observation.StateVersion,
+                            "ordinary-policy", string.Empty, "mahjong", "inferred", "ORDINARY_MODEL_CALLS",
+                            policyResult.InferenceCalls.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+                catch (Exception exception) when (!_stop.IsCancellationRequested)
+                {
+                    policyFailed = true;
+                    Observe(
+                        observation.RoundId,
+                        seat,
+                        observation.Phase,
+                        (ulong)observation.StateVersion,
+                        "ordinary-fallback",
+                        string.Empty,
+                        "mahjong",
+                        "fallback",
+                        "ORDINARY_POLICY_FALLBACK",
+                        exception is InvalidOrdinaryPolicyResultException ? "INVALID_RESULT" :
+                        exception is TimeoutException ? "TIMEOUT" :
+                        exception is OperationCanceledException ? "CANCELLED" :
+                        exception is System.IO.EndOfStreamException ? "WORKER_EOF" :
+                        exception is LocalMortalRequestException requestError ? requestError.Reason :
+                        exception is LocalMortalWorkerException workerError ? workerError.Reason :
+                        "POLICY_ERROR");
+                }
+            }
+
+            if (chosen == null && _aiStrategy != null)
             {
                 try
                 {
@@ -681,7 +746,7 @@ namespace Mahjong.LocalHost
                         "mahjong",
                         "fallback",
                         "BASIC_STRATEGY_FALLBACK",
-                        exception.GetType().Name + ": " + exception.Message);
+                        exception.GetType().Name);
                 }
             }
 
@@ -805,6 +870,21 @@ namespace Mahjong.LocalHost
             RoundStateMachine round = _actor.GetRoundStateForHost();
             TableSnapshot snapshot = await _actor.GetSnapshotAsync(_stop.Token).ConfigureAwait(false);
 
+            // An injected policy may take longer than a built-in strategy.  Never apply
+            // its answer to a later decision, even when the same physical tile remains legal.
+            if (_options.Ai.OrdinaryPolicy != null &&
+                (!string.Equals(snapshot.RoundId, observation.RoundId, StringComparison.Ordinal) ||
+                 snapshot.StateVersion.Value != (ulong)observation.StateVersion ||
+                 !string.Equals(pendingId, observation.DecisionId, StringComparison.Ordinal)))
+            {
+                Observe(
+                    observation.RoundId, seat, observation.Phase, (ulong)observation.StateVersion,
+                    "ordinary-fallback", string.Empty, "mahjong", "fallback",
+                    "ORDINARY_POLICY_STALE", "Captured decision is no longer current.");
+                return;
+            }
+
+            TableOperationStatus? submittedStatus = null;
             if (chosen.Kind == LegalActionKind.Discard && chosen.Tile.HasValue)
             {
                 IReadOnlyList<int> eligible = LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
@@ -814,12 +894,12 @@ namespace Mahjong.LocalHost
                     _temporaryFuriten,
                     _riichiFuriten);
                 RoundCommand command = RoundCommand.Discard(snapshot.RoundId, seat, chosen.Tile.Value, eligible);
-                await SubmitAsync(snapshot, seat, command, "AI_DISCARD", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_DISCARD", decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Pass)
             {
                 RoundCommand command = RoundCommand.Pass(snapshot.RoundId, seat);
-                await SubmitAsync(snapshot, seat, command, "AI_PASS", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_PASS", decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Riichi && chosen.Tile.HasValue)
             {
@@ -834,7 +914,7 @@ namespace Mahjong.LocalHost
                     seat,
                     chosen.Tile.Value,
                     eligible);
-                await SubmitAsync(snapshot, seat, command, "AI_RIICHI", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_RIICHI", decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Chi && chosen.Tiles.Count == 3)
             {
@@ -844,7 +924,7 @@ namespace Mahjong.LocalHost
                     chosen.Tiles[0],
                     chosen.Tiles[1],
                     chosen.Tiles[2]);
-                await SubmitAsync(snapshot, seat, command, "AI_CHI", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_CHI", decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Kan &&
                      chosen.OptionId != null &&
@@ -858,7 +938,7 @@ namespace Mahjong.LocalHost
                     chosen.Tiles[1],
                     chosen.Tiles[2],
                     chosen.Tiles[3]);
-                await SubmitAsync(snapshot, seat, command, "AI_CLOSED_KAN", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_CLOSED_KAN", decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Kan &&
                      chosen.OptionId != null &&
@@ -872,41 +952,24 @@ namespace Mahjong.LocalHost
                     chosen.Tiles[1],
                     chosen.Tiles[2],
                     chosen.Tiles[3]);
-                await SubmitAsync(snapshot, seat, command, "AI_OPEN_KAN", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_OPEN_KAN", decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Tsumo)
             {
-                await SubmitSettlementAsync(snapshot, seat, TableSettlementAction.Tsumo, decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitSettlementAsync(snapshot, seat, TableSettlementAction.Tsumo, decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Ron)
             {
-                await SubmitSettlementAsync(snapshot, seat, TableSettlementAction.Ron, decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitSettlementAsync(snapshot, seat, TableSettlementAction.Ron, decId).ConfigureAwait(false)).Status;
             }
             else if (chosen.Kind == LegalActionKind.Pon)
             {
                 RoundResponseWindow? window = round.Window;
-                if (window != null)
+                if (window != null && chosen.Tiles.Count == 3 && chosen.Tiles[0] == window.TargetTile)
                 {
-                    IReadOnlyList<TileId> hand = round.Tiles.TilesInZone(TileZone.Hand, seat);
-                    var matched = new List<TileId>(2);
-                    for (int i = 0; i < hand.Count && matched.Count < 2; i++)
-                    {
-                        if (hand[i].SameType(window.TargetTile))
-                        {
-                            matched.Add(hand[i]);
-                        }
-                    }
-
-                    if (matched.Count == 2)
-                    {
-                        RoundCommand command = RoundCommand.Pon(
-                            snapshot.RoundId,
-                            seat,
-                            window.TargetTile,
-                            matched[0],
-                            matched[1]);
-                        await SubmitAsync(snapshot, seat, command, "AI_PON", decId).ConfigureAwait(false);
-                    }
+                    RoundCommand command = RoundCommand.Pon(
+                        snapshot.RoundId, seat, chosen.Tiles[0], chosen.Tiles[1], chosen.Tiles[2]);
+                    submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_PON", decId).ConfigureAwait(false)).Status;
                 }
             }
             else if (chosen.Kind == LegalActionKind.Kan &&
@@ -925,17 +988,41 @@ namespace Mahjong.LocalHost
                     seat,
                     chosen.Tile.Value,
                     eligible);
-                await SubmitAsync(snapshot, seat, command, "AI_ADDED_KAN", decId).ConfigureAwait(false);
+                submittedStatus = (await SubmitAsync(snapshot, seat, command, "AI_ADDED_KAN", decId).ConfigureAwait(false)).Status;
             }
             else
             {
                 var intent = new Mahjong.Ai.CommandIntent(observation, chosen, "local-ai", 1);
                 var decision = new Mahjong.Ai.AiDecision(observation, intent, 1.0d);
-                await _actor.CompleteAiAsync(decision, _stop.Token).ConfigureAwait(false);
+                TableTickResult tick = await _actor.CompleteAiAsync(decision, _stop.Token).ConfigureAwait(false);
+                TableTickEntry? entry = tick.Entries.FirstOrDefault(value => value.Kind == TickEntryKind.AiAccepted &&
+                    value.Seat == seat && string.Equals(value.DecisionId, observation.DecisionId, StringComparison.Ordinal));
+                submittedStatus = entry?.Transition?.Status ?? TableOperationStatus.Rejected;
+            }
+
+            if (selectedByPolicy)
+            {
+                Observe(observation.RoundId, seat, observation.Phase, (ulong)observation.StateVersion,
+                    "ordinary-policy", string.Empty, "mahjong",
+                    submittedStatus == TableOperationStatus.Accepted ? "applied" : "not-applied",
+                    submittedStatus == TableOperationStatus.Accepted
+                        ? (policyInferred ? "ORDINARY_MODEL_APPLIED" : "ORDINARY_FORCED_APPLIED")
+                        : "ORDINARY_POLICY_NOT_APPLIED",
+                    (submittedStatus?.ToString() ?? "NO_SUBMISSION") + ":" + chosen.Kind);
+            }
+            else if (policyFailed)
+            {
+                Observe(observation.RoundId, seat, observation.Phase, (ulong)observation.StateVersion,
+                    "ordinary-fallback", string.Empty, "mahjong",
+                    submittedStatus == TableOperationStatus.Accepted ? "applied" : "not-applied",
+                    submittedStatus == TableOperationStatus.Accepted ? "ORDINARY_FALLBACK_APPLIED" : "ORDINARY_FALLBACK_NOT_APPLIED",
+                    (submittedStatus?.ToString() ?? "NO_SUBMISSION") + ":" + chosen.Kind);
             }
 
             _lastDecisionKeys[seat] = string.Empty;
         }
+
+        private sealed class InvalidOrdinaryPolicyResultException : Exception { }
 
         private async Task SubmitExhaustiveDrawAsync(TableSnapshot snapshot, int seat)
         {

@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
@@ -97,6 +98,21 @@ namespace Mahjong.Unity.App
         private readonly string _saveDirectory;
         private readonly string _outboxRoot;
         private readonly bool _localLiteMode;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private readonly string _localAiRoot;
+        private static readonly long[] LiteModelCalls = new long[4];
+        private static readonly long[] LiteModelApplied = new long[4];
+        private static readonly long[] LiteModelFallbacks = new long[4];
+        private static readonly long[] LiteForcedSelected = new long[4];
+        private static readonly long[] LiteForcedApplied = new long[4];
+        private static readonly long[] LiteFallbackApplied = new long[4];
+        internal static long ModelCallsForSeat(int seat) => Interlocked.Read(ref LiteModelCalls[seat]);
+        internal static long ModelAppliedForSeat(int seat) => Interlocked.Read(ref LiteModelApplied[seat]);
+        internal static long ModelFallbacksForSeat(int seat) => Interlocked.Read(ref LiteModelFallbacks[seat]);
+        internal static long ForcedSelectedForSeat(int seat) => Interlocked.Read(ref LiteForcedSelected[seat]);
+        internal static long ForcedAppliedForSeat(int seat) => Interlocked.Read(ref LiteForcedApplied[seat]);
+        internal static long FallbackAppliedForSeat(int seat) => Interlocked.Read(ref LiteFallbackApplied[seat]);
+#endif
         private readonly TimeSpan _leaseDuration;
 #if UNITY_EDITOR
         private readonly Func<ITableChannel, ITableChannel>? _channelDecoratorForTest;
@@ -142,6 +158,9 @@ namespace Mahjong.Unity.App
             _saveDirectory = paths.LocalSaveDirectory;
             _outboxRoot = paths.OutboxDirectory;
             _localLiteMode = config.localLiteMode;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            _localAiRoot = Path.Combine(UnityEngine.Application.streamingAssetsPath, "LocalAi1300");
+#endif
             _leaseDuration = leaseDuration ?? TimeSpan.FromMinutes(10);
 #if UNITY_EDITOR
             _channelDecoratorForTest = channelDecoratorForTest;
@@ -428,6 +447,24 @@ namespace Mahjong.Unity.App
                 };
                 string? scenario = _nextScenario ?? Interlocked.Exchange(ref _playerActionScenario, null);
                 _nextScenario = null;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                if (_localLiteMode && Volatile.Read(ref _privacyRoomModeEnabled) != 1 && !MatchModeEnabled && string.IsNullOrEmpty(scenario))
+                {
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        Interlocked.Exchange(ref LiteModelCalls[seat], 0);
+                        Interlocked.Exchange(ref LiteModelApplied[seat], 0);
+                        Interlocked.Exchange(ref LiteModelFallbacks[seat], 0);
+                        Interlocked.Exchange(ref LiteForcedSelected[seat], 0);
+                        Interlocked.Exchange(ref LiteForcedApplied[seat], 0);
+                        Interlocked.Exchange(ref LiteFallbackApplied[seat], 0);
+                    }
+                    options.Ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
+                        Path.Combine(_localAiRoot, "python", "python.exe"),
+                        Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+                    options.AiDecisionObserver = new LiteModelDiagnostics();
+                }
+#endif
                 if (!string.IsNullOrEmpty(scenario))
                 {
                     if (_localLiteMode)
@@ -451,6 +488,33 @@ namespace Mahjong.Unity.App
         }
 
         private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
+
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private sealed class LiteModelDiagnostics : ILocalAiDecisionObserver
+        {
+            public void OnDecision(LocalAiDecisionRecord record)
+            {
+                if (record.Seat >= 0 && record.Seat < 4)
+                {
+                    if (record.ReasonCode == "ORDINARY_MODEL_CALLS" && long.TryParse(record.Detail, out long calls)) Interlocked.Add(ref LiteModelCalls[record.Seat], calls);
+                    if (record.ReasonCode == "ORDINARY_MODEL_APPLIED") Interlocked.Increment(ref LiteModelApplied[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_POLICY_FALLBACK") Interlocked.Increment(ref LiteModelFallbacks[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FORCED_SELECTED") Interlocked.Increment(ref LiteForcedSelected[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FORCED_APPLIED") Interlocked.Increment(ref LiteForcedApplied[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FALLBACK_APPLIED") Interlocked.Increment(ref LiteFallbackApplied[record.Seat]);
+                }
+                if (record.ReasonCode == "ORDINARY_MODEL_INFERRED" || record.ReasonCode == "ORDINARY_MODEL_CALLS" || record.ReasonCode == "ORDINARY_MODEL_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_FORCED_SELECTED" || record.ReasonCode == "ORDINARY_FORCED_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_POLICY_FALLBACK" || record.ReasonCode == "ORDINARY_POLICY_STALE" ||
+                    record.ReasonCode == "ORDINARY_POLICY_NOT_APPLIED" || record.ReasonCode == "ORDINARY_FALLBACK_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_FALLBACK_NOT_APPLIED")
+                    UnityEngine.Debug.Log("LOCAL_AI1300 seat=" + record.Seat + " version=" + record.StateVersion +
+                        " reason=" + record.ReasonCode + " detail=" + record.Detail +
+                        (record.ReasonCode == "ORDINARY_MODEL_INFERRED"
+                            ? " verified_model_sha256=9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0 verified_encoder_sha256=3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076" : string.Empty));
+            }
+        }
+#endif
 
         private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource
         {
