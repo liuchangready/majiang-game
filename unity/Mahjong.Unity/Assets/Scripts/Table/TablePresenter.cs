@@ -53,6 +53,10 @@ namespace Mahjong.Unity.Table
         [SerializeField] private Button? _drawnTileButton;
         [SerializeField] private TextMeshProUGUI? _drawnTileText;
         [SerializeField] private GameObject? _drawnTileMarkBadge;
+        private Button? _handSortButton;
+        private readonly List<uint> _displayedClosedTiles = new List<uint>();
+        private bool _autoSortHand = true;
+        private const string AutoSortHandPreferenceKey = "LocalLite.AutoSortHand";
 
         [Header("Action Candidates")]
         [SerializeField] private GameObject? _actionPanelRoot;
@@ -163,6 +167,9 @@ namespace Mahjong.Unity.Table
         // Context tracking for decision & cheat invalidation
         private string? _lastRoundId;
         private string? _lastDecisionId;
+        private uint? _lastLiteClickedTile;
+        private string? _lastLiteClickDecisionId;
+        private float _lastLiteClickAt;
         private ulong? _lastControlEpoch;
         private ulong? _lastOwnerEpoch;
         private string? _tileMarkSelectionRoundId;
@@ -189,8 +196,11 @@ namespace Mahjong.Unity.Table
 
         private void Start()
         {
+            if (LocalLiteRunContext.Enabled && Application.platform == RuntimePlatform.WindowsPlayer)
+                _autoSortHand = PlayerPrefs.GetInt(AutoSortHandPreferenceKey, 1) != 0;
             WireButtons();
             WireControlButtons();
+            EnsureHandSortButton();
             ResetAllViews();
         }
 
@@ -350,6 +360,7 @@ namespace Mahjong.Unity.Table
             Unbind();
             ClearAll();
             if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
+            if (_handSortButton != null) Destroy(_handSortButton.gameObject);
         }
 
         private void OnApplicationPause(bool paused)
@@ -867,6 +878,8 @@ namespace Mahjong.Unity.Table
 
             if (decisionInvalidated)
             {
+                _lastLiteClickedTile = null;
+                _lastLiteClickDecisionId = null;
                 CloseCandidateSelectionPanel();
                 _presentedActionOptions.Clear();
             }
@@ -1073,7 +1086,12 @@ namespace Mahjong.Unity.Table
             }
 
             var own = view.Own!;
-            var closed = own.ClosedTiles;
+            _displayedClosedTiles.Clear();
+            for (int i = 0; i < own.ClosedTiles.Count; i++)
+                _displayedClosedTiles.Add(own.ClosedTiles[i]);
+            if (LocalLiteRunContext.Enabled && _autoSortHand)
+                _displayedClosedTiles.Sort();
+            var closed = _displayedClosedTiles;
             uint? selectedTileId = SelectedHandEntity();
 
             for (int i = 0; i < _handTileButtons.Length; i++)
@@ -1086,16 +1104,20 @@ namespace Mahjong.Unity.Table
                 {
                     uint tileId = closed[i];
                     if (btn != null) btn.gameObject.SetActive(true);
+                    bool faceRendered = LocalLiteRunContext.Enabled && btn != null &&
+                                        TileFaceSprites.Render(btn.transform, tileId,
+                                            selectedTileId.HasValue && selectedTileId.Value == tileId);
                     if (txt != null)
                     {
                         bool isSelected = selectedTileId.HasValue && selectedTileId.Value == tileId;
                         string markStr = (own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId)) ? "★" : "";
-                        txt.text = $"{markStr}{TileTextHelper.FormatTile(tileId)}";
+                        txt.text = faceRendered ? string.Empty : $"{markStr}{TileTextHelper.FormatTile(tileId)}";
                         txt.color = isSelected ? Color.yellow : Color.white;
                     }
                     if (badge != null)
                     {
                         badge.SetActive(own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId));
+                        if (badge.activeSelf) badge.transform.SetAsLastSibling();
                     }
                 }
                 else
@@ -1114,15 +1136,18 @@ namespace Mahjong.Unity.Table
                     uint tileId = own.DrawnTileId.Value;
                     bool isSelected = selectedTileId.HasValue && selectedTileId.Value == tileId;
                     bool isMarked = own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId);
+                    bool faceRendered = LocalLiteRunContext.Enabled &&
+                                        TileFaceSprites.Render(_drawnTileButton.transform, tileId, isSelected);
                     if (_drawnTileText != null)
                     {
                         string markStr = isMarked ? "★" : "";
-                        _drawnTileText.text = $"摸牌:{markStr}{TileTextHelper.FormatTile(tileId)}";
+                        _drawnTileText.text = faceRendered ? string.Empty : $"摸牌:{markStr}{TileTextHelper.FormatTile(tileId)}";
                         _drawnTileText.color = isSelected ? Color.yellow : Color.white;
                     }
                     if (_drawnTileMarkBadge != null)
                     {
                         _drawnTileMarkBadge.SetActive(isMarked);
+                        if (isMarked) _drawnTileMarkBadge.transform.SetAsLastSibling();
                     }
                 }
                 else
@@ -1573,6 +1598,53 @@ namespace Mahjong.Unity.Table
                 _cancelPreparationButton.onClick.AddListener(ClosePreparationDialog);
         }
 
+        private void EnsureHandSortButton()
+        {
+            if (!LocalLiteRunContext.Enabled || _handSortButton != null ||
+                _ownHandPanelRoot == null || _cancelSelectionButton == null) return;
+            _handSortButton = Instantiate(_cancelSelectionButton, _ownHandPanelRoot.transform);
+            _handSortButton.name = "LocalLiteHandSortButton";
+            _handSortButton.onClick.RemoveAllListeners();
+            _handSortButton.onClick.AddListener(OnHandSortClicked);
+            RectTransform rect = _handSortButton.GetComponent<RectTransform>();
+            rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0.5f);
+            rect.anchoredPosition = new Vector2(535f, 0f);
+            rect.sizeDelta = new Vector2(100f, 54f);
+            _handSortButton.gameObject.SetActive(true);
+            UpdateHandSortLabel();
+        }
+
+        public void OnHandSortClicked()
+        {
+            if (_handSortButton == null || !ConsumeInputLifecycle(_handSortButton.gameObject)) return;
+            _autoSortHand = !_autoSortHand;
+            if (Application.platform == RuntimePlatform.WindowsPlayer)
+            {
+                PlayerPrefs.SetInt(AutoSortHandPreferenceKey, _autoSortHand ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+            ResetLiteDoubleClick();
+            UpdateHandSortLabel();
+            if (_latestView != null) RenderOwnHand(_latestView);
+        }
+
+        private void UpdateHandSortLabel() =>
+            SetActionLabel(_handSortButton, _autoSortHand ? "理牌：开" : "理牌：关");
+
+        private bool TryGetDisplayedClosedTile(int index, out uint tileId)
+        {
+            tileId = 0;
+            if (index < 0 || index >= _displayedClosedTiles.Count || _latestView?.Own == null) return false;
+            uint displayed = _displayedClosedTiles[index];
+            for (int i = 0; i < _latestView.Own.ClosedTiles.Count; i++)
+            {
+                if (_latestView.Own.ClosedTiles[i] != displayed) continue;
+                tileId = displayed;
+                return true;
+            }
+            return false;
+        }
+
         private void WireControlButtons()
         {
             if (_claimControlButton != null)
@@ -1590,40 +1662,34 @@ namespace Mahjong.Unity.Table
 
         public void OnHandTileClicked(int index)
         {
-            if (!ConsumeInputLifecycle(_handTileButtons != null && index < _handTileButtons.Length ? _handTileButtons[index]?.gameObject : null)) return;
+            if (index < 0 || index >= _handTileButtons.Length ||
+                !ConsumeInputLifecycle(_handTileButtons[index]?.gameObject)) return;
             if (_latestView == null || _latestView.Own == null) return;
+            if (!TryGetDisplayedClosedTile(index, out uint tileId)) return;
 
             if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
             {
-                if (index < _latestView.Own.ClosedTiles.Count)
-                {
-                    uint tileId = _latestView.Own.ClosedTiles[index];
-                    _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
-                    _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
-                    _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
-                    ToggleTileMarkTile(tileId);
-                }
+                ResetLiteDoubleClick();
+                _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
+                _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
+                _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
+                ToggleTileMarkTile(tileId);
                 return;
             }
 
             if (_beamSwapDialog != null && _beamSwapDialog.activeSelf)
             {
-                if (index < _latestView.Own.ClosedTiles.Count)
-                {
-                    _selectedBeamHandTile = _latestView.Own.ClosedTiles[index];
-                    UpdateBeamSwapStatus();
-                }
+                ResetLiteDoubleClick();
+                _selectedBeamHandTile = tileId;
+                UpdateBeamSwapStatus();
                 return;
             }
 
-            if (index < _latestView.Own.ClosedTiles.Count)
+            if (TrySelectConfirmedDiscardTile(tileId))
             {
-                uint tileId = _latestView.Own.ClosedTiles[index];
-                if (TrySelectConfirmedDiscardTile(tileId))
-                {
-                    RenderOwnHand(_latestView);
-                    RenderActionButtons(_latestView);
-                }
+                RenderOwnHand(_latestView);
+                RenderActionButtons(_latestView);
+                MaybeSubmitLiteDoubleClick(tileId);
             }
         }
 
@@ -1690,6 +1756,7 @@ namespace Mahjong.Unity.Table
 
             if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
             {
+                ResetLiteDoubleClick();
                 _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
                 _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
                 _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
@@ -1699,6 +1766,7 @@ namespace Mahjong.Unity.Table
 
             if (_beamSwapDialog != null && _beamSwapDialog.activeSelf)
             {
+                ResetLiteDoubleClick();
                 _selectedBeamHandTile = tileId;
                 UpdateBeamSwapStatus();
                 return;
@@ -1708,12 +1776,34 @@ namespace Mahjong.Unity.Table
             {
                 RenderOwnHand(_latestView);
                 RenderActionButtons(_latestView);
+                MaybeSubmitLiteDoubleClick(tileId);
             }
+        }
+
+        private void MaybeSubmitLiteDoubleClick(uint tileId)
+        {
+            if (!LocalLiteRunContext.Enabled || _latestView?.Own?.Decision == null) return;
+            string decisionId = _latestView.Own.Decision.DecisionId;
+            float now = Time.unscaledTime;
+            bool secondClick = _lastLiteClickedTile == tileId &&
+                               string.Equals(_lastLiteClickDecisionId, decisionId, StringComparison.Ordinal) &&
+                               now >= _lastLiteClickAt && now - _lastLiteClickAt <= 0.38f;
+            _lastLiteClickedTile = secondClick ? null : tileId;
+            _lastLiteClickDecisionId = secondClick ? null : decisionId;
+            _lastLiteClickAt = now;
+            if (secondClick) SubmitCurrentAction();
+        }
+
+        private void ResetLiteDoubleClick()
+        {
+            _lastLiteClickedTile = null;
+            _lastLiteClickDecisionId = null;
         }
 
         public void OnCancelSelectionClicked()
         {
             if (!ConsumeInputLifecycle(_cancelSelectionButton?.gameObject)) return;
+            ResetLiteDoubleClick();
             _interactionState.ClearSelection();
             if (_latestView != null)
             {
@@ -1725,6 +1815,11 @@ namespace Mahjong.Unity.Table
         public void OnDiscardButtonClicked()
         {
             if (!ConsumeInputLifecycle(_discardButton?.gameObject)) return;
+            SubmitCurrentAction();
+        }
+
+        private void SubmitCurrentAction()
+        {
             if (_latestView == null) return;
 
             var ownerContext = BuildOwnerContext();
@@ -2920,6 +3015,7 @@ namespace Mahjong.Unity.Table
 
         public void ScrubPrivateDisplay()
         {
+            _displayedClosedTiles.Clear();
             if (_handTileButtons != null)
             {
                 for (int i = 0; i < _handTileButtons.Length; i++)
@@ -3025,6 +3121,8 @@ namespace Mahjong.Unity.Table
         [SerializeField] private TextMeshProUGUI? _discardsText;
         [SerializeField] private TextMeshProUGUI? _meldsText;
         [SerializeField] private TextMeshProUGUI? _ankanText;
+        private GameObject? _riverImagesRoot;
+        private readonly List<Image> _riverTileImages = new List<Image>();
 
         public GameObject? Root => _root;
         public TextMeshProUGUI? SeatNameText => _seatNameText;
@@ -3053,6 +3151,8 @@ namespace Mahjong.Unity.Table
             _discardsText = discardsText;
             _meldsText = meldsText;
             _ankanText = ankanText;
+            _riverImagesRoot = null;
+            _riverTileImages.Clear();
         }
 
         public void Clear()
@@ -3064,6 +3164,7 @@ namespace Mahjong.Unity.Table
             if (_discardsText != null) _discardsText.text = string.Empty;
             if (_meldsText != null) _meldsText.text = string.Empty;
             if (_ankanText != null) _ankanText.text = string.Empty;
+            if (_riverImagesRoot != null) _riverImagesRoot.SetActive(false);
         }
 
         public void RenderSeat(PlayerSeatState seat, PlayerTableViewState view, bool isOwnSeat)
@@ -3091,6 +3192,72 @@ namespace Mahjong.Unity.Table
             {
                 UpdateOpponentSeat(seat, seatLabel, isCurrentTurn, isDealer, scorePoints);
             }
+            if (LocalLiteRunContext.Enabled && RenderRiverImages(seat))
+            {
+                if (_discardsText != null) _discardsText.text = string.Empty;
+            }
+        }
+
+        private bool RenderRiverImages(PlayerSeatState seat)
+        {
+            if (_root == null) return false;
+            bool side = seat.Seat == 1 || seat.Seat == 3;
+            int columns = side ? 4 : 9;
+            float width = side ? 25f : 30f;
+            float height = side ? 33f : 40f;
+            float gap = 2f;
+            Vector2 size = side ? new Vector2(108f, 208f) : new Vector2(286f, 126f);
+            Vector2 offset = seat.Seat switch
+            {
+                0 => new Vector2(0f, 105f),
+                1 => new Vector2(-225f, 0f),
+                2 => new Vector2(0f, -105f),
+                _ => new Vector2(225f, 0f)
+            };
+            if (_riverImagesRoot == null)
+            {
+                _riverImagesRoot = new GameObject("SeatRiverImages", typeof(RectTransform));
+                _riverImagesRoot.transform.SetParent(_root.transform, false);
+            }
+            RectTransform rootRect = (RectTransform)_riverImagesRoot.transform;
+            rootRect.anchorMin = rootRect.anchorMax = new Vector2(0.5f, 0.5f);
+            rootRect.pivot = new Vector2(0.5f, 0.5f);
+            rootRect.anchoredPosition = offset;
+            rootRect.sizeDelta = size;
+            IReadOnlyList<PlayerDiscardState> discards = seat.Discards;
+            for (int i = 0; i < discards.Count; i++)
+            {
+                Sprite? sprite = TileFaceSprites.Get(discards[i].TileId);
+                if (sprite == null)
+                {
+                    _riverImagesRoot.SetActive(false);
+                    return false;
+                }
+                if (i >= _riverTileImages.Count)
+                {
+                    var tile = new GameObject("RiverTile_" + i, typeof(RectTransform), typeof(Image));
+                    tile.transform.SetParent(rootRect, false);
+                    _riverTileImages.Add(tile.GetComponent<Image>());
+                }
+                Image image = _riverTileImages[i];
+                image.sprite = sprite;
+                image.preserveAspect = true;
+                image.raycastTarget = false;
+                image.color = discards[i].RiichiDiscard
+                    ? new Color(1f, 0.89f, 0.42f)
+                    : discards[i].Tsumogiri ? new Color(0.83f, 0.86f, 0.9f) : Color.white;
+                RectTransform tileRect = (RectTransform)image.transform;
+                tileRect.anchorMin = tileRect.anchorMax = new Vector2(0f, 1f);
+                tileRect.pivot = new Vector2(0f, 1f);
+                tileRect.sizeDelta = new Vector2(width, height);
+                tileRect.anchoredPosition = new Vector2(
+                    (i % columns) * (width + gap), -(i / columns) * (height + gap));
+                image.gameObject.SetActive(true);
+            }
+            for (int i = discards.Count; i < _riverTileImages.Count; i++)
+                _riverTileImages[i].gameObject.SetActive(false);
+            _riverImagesRoot.SetActive(discards.Count > 0);
+            return true;
         }
 
         public void UpdateOpponentSeat(
@@ -3257,6 +3424,65 @@ namespace Mahjong.Unity.Table
                 sb.Append($"[{kind}:{tiles}] ");
             }
             return sb.ToString().TrimEnd();
+        }
+    }
+
+    internal static class TileFaceSprites
+    {
+        private static readonly Dictionary<string, Sprite> Cache = new Dictionary<string, Sprite>(StringComparer.Ordinal);
+
+        internal static string? ResourceName(uint tileId)
+        {
+            if (tileId > 135) return null;
+            if (tileId == 19) return "man5r";
+            if (tileId == 55) return "sou5r";
+            if (tileId == 91) return "pin5r";
+            int kind = (int)(tileId / 4);
+            if (kind < 9) return "man" + (kind + 1);
+            if (kind < 18) return "sou" + (kind - 8);
+            if (kind < 27) return "pin" + (kind - 17);
+            if (kind < 31) return "wind" + (kind - 26);
+            return "dragon" + (kind - 30);
+        }
+
+        internal static Sprite? Get(uint tileId)
+        {
+            string? name = ResourceName(tileId);
+            if (name == null) return null;
+            if (Cache.TryGetValue(name, out Sprite cached)) return cached;
+            Sprite? sprite = Resources.Load<Sprite>("TileFaces/" + name);
+            if (sprite == null) return null;
+            Cache.Add(name, sprite);
+            return sprite;
+        }
+
+        internal static bool Render(Transform parent, uint tileId, bool highlighted = false)
+        {
+            Sprite? sprite = Get(tileId);
+            if (sprite == null) return false;
+            Transform? existing = parent.Find("TileFaceImage");
+            GameObject face = existing != null ? existing.gameObject :
+                new GameObject("TileFaceImage", typeof(RectTransform), typeof(Image));
+            if (existing == null) face.transform.SetParent(parent, false);
+            RectTransform rect = (RectTransform)face.transform;
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            rect.offsetMin = new Vector2(3f, 3f);
+            rect.offsetMax = new Vector2(-3f, -3f);
+            Image image = face.GetComponent<Image>();
+            image.sprite = sprite;
+            image.preserveAspect = true;
+            image.raycastTarget = false;
+            image.color = highlighted ? new Color(1f, 0.92f, 0.38f) : Color.white;
+            face.SetActive(true);
+            face.transform.SetAsLastSibling();
+            return true;
+        }
+
+        internal static void Hide(Transform parent)
+        {
+            Transform? face = parent.Find("TileFaceImage");
+            if (face != null) face.gameObject.SetActive(false);
         }
     }
 

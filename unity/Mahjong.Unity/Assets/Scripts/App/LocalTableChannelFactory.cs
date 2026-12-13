@@ -1,10 +1,12 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.LocalHost;
+using Mahjong.Domain.Stacking;
 using Mahjong.Unity.Platform;
 
 namespace Mahjong.Unity.App
@@ -135,6 +137,8 @@ namespace Mahjong.Unity.App
         private Task? _roomCloseTask;
         private string? _nextScenario;
         private string _nextCharacterId = "player";
+        private ShuffleTarget? _nextOpeningShuffleTarget;
+        private IReadOnlyList<ShuffleSelection?>? _nextOpeningSelections;
 
         public LocalTableChannelFactory(
             AppConfig config,
@@ -404,9 +408,20 @@ namespace Mahjong.Unity.App
             PrepareLocalLiteGameAsync(scenarioId, "player", cancellationToken);
 
         public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, CancellationToken cancellationToken)
+            => await PrepareLocalLiteGameAsync(scenarioId, characterId, null, cancellationToken);
+
+        public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, ShuffleTarget? target, CancellationToken cancellationToken)
+            => await PrepareLocalLiteGameAsync(scenarioId, characterId, target, null, cancellationToken);
+
+        public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId,
+            ShuffleTarget? target, IReadOnlyList<ShuffleSelection?>? selections, CancellationToken cancellationToken)
         {
             if (scenarioId != null) LocalPlayerActionScenario.ValidateScenario(scenarioId);
             if (characterId != "player" && characterId != "octopus") throw new ArgumentOutOfRangeException(nameof(characterId));
+            if (target.HasValue && (!ShuffleTargetRules.IsDefined(target.Value) || scenarioId != null))
+                throw new ArgumentOutOfRangeException(nameof(target));
+            if (selections != null && (selections.Count != 4 || scenarioId != null || target.HasValue))
+                throw new ArgumentOutOfRangeException(nameof(selections));
             await _roomGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -416,6 +431,8 @@ namespace Mahjong.Unity.App
                 _roomId = "local-lite-" + Guid.NewGuid().ToString("N");
                 _nextScenario = scenarioId;
                 _nextCharacterId = characterId;
+                _nextOpeningShuffleTarget = target;
+                _nextOpeningSelections = selections;
             }
             finally { _roomGate.Release(); }
         }
@@ -433,6 +450,8 @@ namespace Mahjong.Unity.App
                     RulesetVersion = 1,
                     OwnerInstanceId = _ownerInstanceId,
                     PlayerCharacterId = _nextCharacterId,
+                    OpeningShuffleTarget = _nextOpeningShuffleTarget,
+                    OpeningSelections = _nextOpeningSelections,
                     ConfirmSeatZeroDraw = _localLiteMode,
                     LeaseDuration = _leaseDuration,
                     AutoFlushInterval = TimeSpan.FromMilliseconds(500),
@@ -447,6 +466,14 @@ namespace Mahjong.Unity.App
                 };
                 string? scenario = _nextScenario ?? Interlocked.Exchange(ref _playerActionScenario, null);
                 _nextScenario = null;
+                _nextOpeningShuffleTarget = null;
+                _nextOpeningSelections = null;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                // Normal local play uses the Domain's automatic normal/rinshan draw
+                // path. Keep explicit draw confirmation in scripted action fixtures.
+                if (_localLiteMode && string.IsNullOrEmpty(scenario))
+                    options.ConfirmSeatZeroDraw = false;
+#endif
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
                 if (_localLiteMode && Volatile.Read(ref _privacyRoomModeEnabled) != 1 && !MatchModeEnabled && string.IsNullOrEmpty(scenario))
                 {

@@ -1,4 +1,5 @@
 #nullable enable
+using System;
 using System.Threading.Tasks;
 
 namespace Mahjong.Unity.UI
@@ -88,5 +89,65 @@ namespace Mahjong.Unity.UI
         Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId);
         Task<LocalGameStartResult> RestartLocalGameAsync();
         Task<bool> ReturnToMenuLiteAsync();
+    }
+
+    public interface ILocalLiteOpeningShuffleNavigation
+    {
+        Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId, Mahjong.Domain.Stacking.ShuffleTarget? target);
+        Task<LocalGameStartResult> RestartLocalGameAsync(Mahjong.Domain.Stacking.ShuffleTarget? target);
+    }
+
+    public interface ILocalLiteOpeningPreparation
+    {
+        long RemainingMilliseconds { get; }
+        int ReadyCount { get; }
+        bool CanFinalize { get; }
+        bool SubmitOwn(Mahjong.Domain.Stacking.ShuffleTarget? target, bool seeThrough);
+    }
+
+    public interface ILocalLitePreparationNavigation
+    {
+        ILocalLiteOpeningPreparation BeginOpeningPreparation();
+        Task<LocalGameStartResult> StartPreparedLocalGameAsync(
+            string? scenarioId, string characterId, ILocalLiteOpeningPreparation preparation);
+        Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation);
+    }
+
+    public static class LocalLiteOpeningShuffleChoice
+    {
+        private static readonly Mahjong.Domain.Stacking.ShuffleTarget[] Targets =
+        {
+            Mahjong.Domain.Stacking.ShuffleTarget.Kokushi,
+            Mahjong.Domain.Stacking.ShuffleTarget.ChinitsuMan,
+            Mahjong.Domain.Stacking.ShuffleTarget.Daisangen,
+            Mahjong.Domain.Stacking.ShuffleTarget.Daisuushii,
+            Mahjong.Domain.Stacking.ShuffleTarget.ChinitsuSou,
+            Mahjong.Domain.Stacking.ShuffleTarget.ChinitsuPin
+        };
+
+        private static readonly string[] Labels =
+        {
+            "国士无双", "清一色·万", "大三元", "大四喜", "清一色·索", "清一色·饼"
+        };
+
+        public static Mahjong.Domain.Stacking.ShuffleTarget? Next(Mahjong.Domain.Stacking.ShuffleTarget? current)
+        {
+            if (!current.HasValue) return Targets[0];
+            for (int i = 0; i < Targets.Length; i++)
+                if (Targets[i] == current.Value)
+                    return i + 1 < Targets.Length ? Targets[i + 1] : (Mahjong.Domain.Stacking.ShuffleTarget?)null;
+            throw new ArgumentOutOfRangeException(nameof(current));
+        }
+
+        public static string Label(Mahjong.Domain.Stacking.ShuffleTarget? target)
+        {
+            if (!target.HasValue) return "偷天换日：不使用（0点）";
+            for (int i = 0; i < Targets.Length; i++)
+                if (Targets[i] == target.Value) return "偷天换日：" + Labels[i] + "（30点）";
+            throw new ArgumentOutOfRangeException(nameof(target));
+        }
+
+        public static string EnglishLabel(Mahjong.Domain.Stacking.ShuffleTarget? target) =>
+            target.HasValue ? "Opening shuffle: " + target.Value + " (30)" : "Opening shuffle: Off (0)";
     }
 }

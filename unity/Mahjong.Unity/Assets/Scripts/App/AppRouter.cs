@@ -1,8 +1,10 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.LocalHost;
+using Mahjong.Domain.Stacking;
 using Mahjong.Unity.UI;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -20,7 +22,8 @@ namespace Mahjong.Unity.App
         Failed = 2
     }
 
-    public sealed class AppRouter : IAppNavigation, ILocalLiteNavigation
+    public sealed class AppRouter : IAppNavigation, ILocalLiteNavigation,
+        ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation
     {
         private readonly AppComposition _composition;
         private readonly BackRouter _backRouter;
@@ -29,6 +32,7 @@ namespace Mahjong.Unity.App
         private int _startInFlight;
         private long _navigationGeneration;
         private string _lastCharacterId = "player";
+        private PreparedOpening? _openingPreparation;
 
         public event Action<SceneId>? SceneLoaded;
 
@@ -76,9 +80,51 @@ namespace Mahjong.Unity.App
 
         public Task<LocalGameStartResult> StartLocalGameAsync() => StartLocalGameAsync(null);
 
-        public async Task<LocalGameStartResult> RestartLocalGameAsync()
+        public Task<LocalGameStartResult> RestartLocalGameAsync() => RestartLocalGameAsync(null);
+
+        public Task<LocalGameStartResult> RestartLocalGameAsync(ShuffleTarget? target) =>
+            RestartLocalGameCoreAsync(target, null);
+
+        public ILocalLiteOpeningPreparation BeginOpeningPreparation()
+        {
+            if (!_composition.Config.localLiteMode || _startInFlight != 0 || _isTransitioning)
+                throw new InvalidOperationException("Local opening preparation is unavailable.");
+            _openingPreparation = new PreparedOpening(LocalOpeningPreparation.Begin());
+            return _openingPreparation;
+        }
+
+        public Task<LocalGameStartResult> StartPreparedLocalGameAsync(
+            string? scenarioId, string characterId, ILocalLiteOpeningPreparation preparation)
+        {
+            IReadOnlyList<ShuffleSelection?>? selections = TakePreparedSelections(preparation);
+            return selections == null
+                ? Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode))
+                : StartLocalGameCoreAsync(scenarioId, characterId, null, selections);
+        }
+
+        public Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation)
+        {
+            IReadOnlyList<ShuffleSelection?>? selections = TakePreparedSelections(preparation);
+            return selections == null
+                ? Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode))
+                : RestartLocalGameCoreAsync(null, selections);
+        }
+
+        private IReadOnlyList<ShuffleSelection?>? TakePreparedSelections(ILocalLiteOpeningPreparation preparation)
+        {
+            if (_openingPreparation == null || !ReferenceEquals(_openingPreparation, preparation) ||
+                !_openingPreparation.CanFinalize) return null;
+            IReadOnlyList<ShuffleSelection?> selections = _openingPreparation.Freeze();
+            _openingPreparation = null;
+            return selections;
+        }
+
+        private async Task<LocalGameStartResult> RestartLocalGameCoreAsync(
+            ShuffleTarget? target, IReadOnlyList<ShuffleSelection?>? selections)
         {
             if (!_composition.Config.localLiteMode)
+                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
+            if (target.HasValue && !ShuffleTargetRules.IsDefined(target.Value))
                 return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
             if (_startInFlight != 0 || _isTransitioning) return LocalGameStartResult.Busy();
             bool returned = await ReturnToMenuAsync();
@@ -86,7 +132,7 @@ namespace Mahjong.Unity.App
                 return _composition.IsTerminal
                     ? TerminalStartResult()
                     : LocalGameStartResult.Busy();
-            LocalGameStartResult restarted = await StartLocalGameAsync(null, _lastCharacterId);
+            LocalGameStartResult restarted = await StartLocalGameCoreAsync(null, _lastCharacterId, target, selections);
             if (restarted.Status != LocalGameStartStatus.Started)
             {
                 string error = restarted.StableErrorCode ?? restarted.Status.ToString();
@@ -101,9 +147,21 @@ namespace Mahjong.Unity.App
         public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId) =>
             StartLocalGameAsync(scenarioId, "player");
 
-        public async Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId)
+        public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId) =>
+            StartLocalGameAsync(scenarioId, characterId, null);
+
+        public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId, ShuffleTarget? target) =>
+            StartLocalGameCoreAsync(scenarioId, characterId, target, null);
+
+        private async Task<LocalGameStartResult> StartLocalGameCoreAsync(
+            string? scenarioId, string characterId, ShuffleTarget? target,
+            IReadOnlyList<ShuffleSelection?>? selections)
         {
             if (characterId != "player" && characterId != "octopus")
+                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
+            if (target.HasValue && (!ShuffleTargetRules.IsDefined(target.Value) || scenarioId != null))
+                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
+            if (selections != null && (scenarioId != null || target.HasValue || selections.Count != 4))
                 return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
             // One owner per router. The second concurrent call is rejected before it
             // can enter AppComposition, load a scene or run any shutdown/cleanup.
@@ -153,7 +211,7 @@ namespace Mahjong.Unity.App
 
                 try
                 {
-                    await _composition.PrepareLocalLiteGameAsync(scenarioId, characterId, CancellationToken.None);
+                    await _composition.PrepareLocalLiteGameAsync(scenarioId, characterId, target, selections, CancellationToken.None);
                     await _composition.OpenLocalSessionAsync(CancellationToken.None);
                 }
                 catch (LocalTableUnavailableException)
@@ -461,6 +519,20 @@ namespace Mahjong.Unity.App
                 Application.Quit(0);
 #endif
             }, TaskScheduler.FromCurrentSynchronizationContext());
+        }
+
+        private sealed class PreparedOpening : ILocalLiteOpeningPreparation
+        {
+            private readonly LocalOpeningPreparation _authority;
+
+            public PreparedOpening(LocalOpeningPreparation authority) => _authority = authority;
+
+            public long RemainingMilliseconds => _authority.RemainingMilliseconds;
+            public int ReadyCount => _authority.ReadyCount;
+            public bool CanFinalize => _authority.CanFinalize;
+            public bool SubmitOwn(ShuffleTarget? target, bool seeThrough) =>
+                _authority.TrySubmitHuman(target, seeThrough);
+            public IReadOnlyList<ShuffleSelection?> Freeze() => _authority.FinalizeSelections();
         }
 
         public void UpdateBackRouterForScene(SceneId sceneId)

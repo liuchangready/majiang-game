@@ -537,6 +537,8 @@ namespace Mahjong.Unity.Tests.PlayMode
             yield return WaitUntil(() => menu.IsCompleted, 20f, "Lite menu");
             Assert.IsTrue(menu.Result);
             yield return null;
+            SubmitLiteButton("LocalLiteCharacterMenuButton");
+            yield return null;
             SubmitLiteButton("LocalLiteCharacter-octopus");
             yield return null;
             SubmitLiteButton("LocalLiteTestButton");

@@ -8,6 +8,7 @@ using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
 using System.Threading.Tasks;
+using Mahjong.Domain.Stacking;
 
 namespace Mahjong.Unity.Tests.EditMode
 {
@@ -24,8 +25,28 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
+        public void LocalTileFaces_CoverEveryEntityIncludingRedFives()
+        {
+            System.Type type = typeof(Mahjong.Unity.Table.TileTextHelper).Assembly
+                .GetType("Mahjong.Unity.Table.TileFaceSprites")!;
+            Assert.IsNotNull(type);
+            MethodInfo resourceName = type.GetMethod("ResourceName", BindingFlags.Static | BindingFlags.NonPublic)!;
+            MethodInfo get = type.GetMethod("Get", BindingFlags.Static | BindingFlags.NonPublic)!;
+            for (uint id = 0; id < 136; id++)
+            {
+                string name = (string)resourceName.Invoke(null, new object[] { id })!;
+                Assert.IsNotNull(Resources.Load<Sprite>("TileFaces/" + name), "Missing image for tile " + id);
+                Assert.IsNotNull(get.Invoke(null, new object[] { id }), "Missing sprite for tile " + id);
+            }
+            Assert.AreEqual("man5r", resourceName.Invoke(null, new object[] { 19u }));
+            Assert.AreEqual("sou5r", resourceName.Invoke(null, new object[] { 55u }));
+            Assert.AreEqual("pin5r", resourceName.Invoke(null, new object[] { 91u }));
+        }
+
+        [Test]
         public void LiteMenuAndSettlementActions_HaveOneReadableLabelWhenOsFontIsUnavailable()
         {
+            UiInputLifecycle.ResetForTest();
             FontFallbackResolver.WindowsSystemFontProviderForTest = (_, _) => null;
             var root = new GameObject("LiteLabels");
             try
@@ -44,6 +65,10 @@ namespace Mahjong.Unity.Tests.EditMode
                 AssertVisibleLabel(quit.gameObject, "Exit");
                 Button test = root.transform.Find("LocalLiteTestButton")!.GetComponent<Button>();
                 AssertVisibleLabel(test.gameObject, "Test cases");
+                Button characterMenu = root.transform.Find("LocalLiteCharacterMenuButton")!.GetComponent<Button>();
+                AssertVisibleLabel(characterMenu.gameObject, "Character: Player");
+                UiInputLifecycle.Instance.NotifySubmit(characterMenu.gameObject);
+                characterMenu.onClick.Invoke();
                 Button player = root.transform.Find("LocalLiteCharacter-player")!.GetComponent<Button>();
                 Button octopus = root.transform.Find("LocalLiteCharacter-octopus")!.GetComponent<Button>();
                 AssertVisibleLabel(player.gameObject, "> Player");
@@ -56,10 +81,12 @@ namespace Mahjong.Unity.Tests.EditMode
                 Button restart = root.transform.Find("LocalLiteRestartButton")!.GetComponent<Button>();
                 AssertVisibleLabel(back.gameObject, "Back to menu");
                 AssertVisibleLabel(restart.gameObject, "New round");
+                Assert.IsNull(root.transform.Find("LocalLiteOpeningShuffleButton"));
             }
             finally
             {
                 FontFallbackResolver.WindowsSystemFontProviderForTest = null;
+                UiInputLifecycle.ResetForTest();
                 UnityEngine.Object.DestroyImmediate(root);
             }
         }
@@ -91,7 +118,7 @@ namespace Mahjong.Unity.Tests.EditMode
         {
             UiInputLifecycle.ResetForTest();
             FontFallbackResolver.WindowsSystemFontProviderForTest = (_, _) => null;
-            var root = new GameObject("LiteCharacterStart");
+            var root = new GameObject("LiteCharacterStart", typeof(RectTransform), typeof(Canvas));
             try
             {
                 Button play = MakeButton(root.transform, "Play", "template");
@@ -103,13 +130,77 @@ namespace Mahjong.Unity.Tests.EditMode
                 Set(menu, "_quitButton", quit);
                 Invoke(menu, "ConfigureLiteMenu");
 
+                Button characterMenu = root.transform.Find("LocalLiteCharacterMenuButton")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(characterMenu.gameObject);
+                characterMenu.onClick.Invoke();
                 Button octopus = root.transform.Find("LocalLiteCharacter-octopus")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(octopus.gameObject);
                 octopus.onClick.Invoke();
                 Assert.AreEqual("octopus", typeof(MenuPresenter).GetField("_selectedCharacterId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(menu));
 
                 menu.OnPlayClicked();
+                Button confirm = root.transform.Find("LocalLiteOpeningPreparationDialog/OpeningChoiceConfirm")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
                 await Task.Yield();
                 Assert.AreEqual("octopus", navigation.StartedCharacterId);
+            }
+            finally
+            {
+                FontFallbackResolver.WindowsSystemFontProviderForTest = null;
+                UiInputLifecycle.ResetForTest();
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
+        [Test]
+        public async Task OpeningShuffleChoiceFlowsFromMenuAndSettlementToNextRound()
+        {
+            UiInputLifecycle.ResetForTest();
+            FontFallbackResolver.WindowsSystemFontProviderForTest = (_, _) => null;
+            var root = new GameObject("OpeningShuffleChoice", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var navigation = new LiteNavigationStub();
+                Button play = MakeButton(root.transform, "Play", "template");
+                Button quit = MakeButton(root.transform, "Quit", "template");
+                var menu = root.AddComponent<MenuPresenter>();
+                menu.Initialize(navigation, true);
+                Set(menu, "_playButton", play);
+                Set(menu, "_quitButton", quit);
+                Invoke(menu, "ConfigureLiteMenu");
+                UiInputLifecycle.Instance.NotifySubmit(play.gameObject);
+                menu.OnPlayClicked();
+                Transform dialog = root.transform.Find("LocalLiteOpeningPreparationDialog")!;
+                Assert.IsNotNull(dialog);
+                Button opening = dialog.Find("OpeningTargetChoice")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(opening.gameObject);
+                opening.onClick.Invoke();
+                AssertVisibleLabel(opening.gameObject, "Opening shuffle: Kokushi (30)");
+                Button confirm = dialog.Find("OpeningChoiceConfirm")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
+                await Task.Yield();
+                Assert.AreEqual(ShuffleTarget.Kokushi, navigation.StartedTarget);
+
+                Button back = MakeButton(root.transform, "SettlementBack", "template");
+                var settlement = root.AddComponent<SettlementPresenter>();
+                settlement.Initialize(navigation);
+                Set(settlement, "_backButton", back);
+                Invoke(settlement, "ConfigureLiteActions");
+                Button restart = root.transform.Find("LocalLiteRestartButton")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(restart.gameObject);
+                restart.onClick.Invoke();
+                Transform nextDialog = root.transform.Find("LocalLiteOpeningPreparationDialog")!;
+                Assert.IsNotNull(nextDialog);
+                Button nextOpening = nextDialog.Find("OpeningTargetChoice")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(nextOpening.gameObject);
+                nextOpening.onClick.Invoke();
+                Button nextConfirm = nextDialog.Find("OpeningChoiceConfirm")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(nextConfirm.gameObject);
+                nextConfirm.onClick.Invoke();
+                await Task.Yield();
+                Assert.AreEqual(ShuffleTarget.Kokushi, navigation.RestartedTarget);
             }
             finally
             {
@@ -123,6 +214,7 @@ namespace Mahjong.Unity.Tests.EditMode
         [TestCase(false)]
         public void LiteMenu_RepeatedCharacterSwitches_ReuseSingleLabelAndUniqueMarker(bool windowsFontAvailable)
         {
+            UiInputLifecycle.ResetForTest();
             FontFallbackResolver.WindowsSystemFontProviderForTest = windowsFontAvailable
                 ? null
                 : ((_, _) => null);
@@ -138,22 +230,26 @@ namespace Mahjong.Unity.Tests.EditMode
 
                 Button player = root.transform.Find("LocalLiteCharacter-player")!.GetComponent<Button>();
                 Button octopus = root.transform.Find("LocalLiteCharacter-octopus")!.GetComponent<Button>();
+                Button characterMenu = root.transform.Find("LocalLiteCharacterMenuButton")!.GetComponent<Button>();
 
                 string expectedPlayerActive = windowsFontAvailable ? "\u2713 \u724C\u624B" : "> Player";
                 string expectedPlayerInactive = windowsFontAvailable ? "\u724C\u624B" : "Player";
                 string expectedOctopusActive = windowsFontAvailable ? "\u2713 \u516B\u722A\u9C7C" : "> Octopus";
                 string expectedOctopusInactive = windowsFontAvailable ? "\u516B\u722A\u9C7C" : "Octopus";
 
+                characterMenu.onClick.Invoke();
                 AssertVisibleLabel(player.gameObject, expectedPlayerActive);
                 AssertVisibleLabel(octopus.gameObject, expectedOctopusInactive);
 
                 for (int cycle = 0; cycle < 3; cycle++)
                 {
                     octopus.onClick.Invoke();
+                    characterMenu.onClick.Invoke();
                     AssertSingleReusableLabel(player.gameObject, expectedPlayerInactive, windowsFontAvailable);
                     AssertSingleReusableLabel(octopus.gameObject, expectedOctopusActive, windowsFontAvailable);
 
                     player.onClick.Invoke();
+                    characterMenu.onClick.Invoke();
                     AssertSingleReusableLabel(player.gameObject, expectedPlayerActive, windowsFontAvailable);
                     AssertSingleReusableLabel(octopus.gameObject, expectedOctopusInactive, windowsFontAvailable);
                 }
@@ -161,6 +257,7 @@ namespace Mahjong.Unity.Tests.EditMode
             finally
             {
                 FontFallbackResolver.WindowsSystemFontProviderForTest = null;
+                UiInputLifecycle.ResetForTest();
                 UnityEngine.Object.DestroyImmediate(root);
             }
         }
@@ -184,10 +281,39 @@ namespace Mahjong.Unity.Tests.EditMode
             }
         }
 
-        private sealed class LiteNavigationStub : IAppNavigation, ILocalLiteNavigation
+        private sealed class LiteNavigationStub : IAppNavigation, ILocalLiteNavigation,
+            ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation
         {
+            private sealed class Choice : ILocalLiteOpeningPreparation
+            {
+                public long RemainingMilliseconds => 10000;
+                public int ReadyCount => CanFinalize ? 4 : 3;
+                public bool CanFinalize { get; private set; }
+                public ShuffleTarget? Target { get; private set; }
+                public bool SubmitOwn(ShuffleTarget? target, bool seeThrough)
+                {
+                    Target = target;
+                    CanFinalize = true;
+                    return true;
+                }
+            }
             public string? StartedCharacterId { get; private set; }
+            public ShuffleTarget? StartedTarget { get; private set; }
+            public ShuffleTarget? RestartedTarget { get; private set; }
             public bool IsLocalGameStartAvailable => true;
+            public ILocalLiteOpeningPreparation BeginOpeningPreparation() => new Choice();
+            public Task<LocalGameStartResult> StartPreparedLocalGameAsync(
+                string? scenarioId, string characterId, ILocalLiteOpeningPreparation preparation)
+            {
+                StartedCharacterId = characterId;
+                StartedTarget = ((Choice)preparation).Target;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
+            public Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation)
+            {
+                RestartedTarget = ((Choice)preparation).Target;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
             public void OpenLobby() { }
             public void BackToMenu() { }
             public void RequestQuit() { }
@@ -199,6 +325,17 @@ namespace Mahjong.Unity.Tests.EditMode
                 return Task.FromResult(LocalGameStartResult.Started());
             }
             public Task<LocalGameStartResult> RestartLocalGameAsync() => Task.FromResult(LocalGameStartResult.Started());
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId, ShuffleTarget? target)
+            {
+                StartedCharacterId = characterId;
+                StartedTarget = target;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
+            public Task<LocalGameStartResult> RestartLocalGameAsync(ShuffleTarget? target)
+            {
+                RestartedTarget = target;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
             public Task<bool> ReturnToMenuLiteAsync() => Task.FromResult(true);
         }
 

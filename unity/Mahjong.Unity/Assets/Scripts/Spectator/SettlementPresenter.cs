@@ -30,6 +30,8 @@ namespace Mahjong.Unity.Spectator
         [SerializeField] private Button? _backButton;
         private Button? _restartButton;
         private bool _localLiteMode;
+        private bool _restarting;
+        private ILocalLiteOpeningPreparation? _activePreparation;
 
         private IAppNavigation? _navigation;
         private ISessionView? _sessionView;
@@ -409,6 +411,7 @@ namespace Mahjong.Unity.Spectator
 
         public void OnBackClicked()
         {
+            if (_activePreparation != null || _restarting) return;
             if (!UiInputLifecycle.Instance.ConsumeClickOrSubmit(_backButton != null ? _backButton.gameObject : null))
             {
                 return;
@@ -492,14 +495,44 @@ namespace Mahjong.Unity.Spectator
             if (text != null) text.text = label;
         }
 
-        private async void OnRestartClicked()
+        private void OnRestartClicked()
         {
+            if (_restarting || _activePreparation != null) return;
             if (!UiInputLifecycle.Instance.ConsumeClickOrSubmit(_restartButton != null ? _restartButton.gameObject : null)) return;
+            if (_navigation is ILocalLitePreparationNavigation prepared && _restartButton != null)
+            {
+                try
+                {
+                    _activePreparation = prepared.BeginOpeningPreparation();
+                    LocalLiteOpeningPreparationDialog.Show(_restartButton, _activePreparation, () =>
+                    {
+                        ILocalLiteOpeningPreparation choice = _activePreparation;
+                        _activePreparation = null;
+                        _ = RestartLiteAsync(choice);
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _activePreparation = null;
+                    if (_titleText != null) _titleText.text = "Opening preparation failed";
+                    Debug.LogWarning("OPENING_PREPARATION_FAILED: " + ex.GetType().Name);
+                }
+                return;
+            }
+            _ = RestartLiteAsync(null);
+        }
+
+        private async System.Threading.Tasks.Task RestartLiteAsync(ILocalLiteOpeningPreparation? preparation)
+        {
             if (_navigation is not ILocalLiteNavigation lite) return;
+            _restarting = true;
+            if (_restartButton != null) _restartButton.interactable = false;
             if (_titleText != null) _titleText.text = "Closing old round and starting new...";
             try
             {
-                LocalGameStartResult result = await lite.RestartLocalGameAsync();
+                LocalGameStartResult result = preparation != null && lite is ILocalLitePreparationNavigation prepared
+                    ? await prepared.RestartPreparedLocalGameAsync(preparation)
+                    : await lite.RestartLocalGameAsync();
                 if (result.Status == LocalGameStartStatus.Started) return;
                 if (result.Status != LocalGameStartStatus.Started) LocalLiteRunContext.SetPublicError(result.StableErrorCode ?? result.Status.ToString());
                 if (_titleText != null) _titleText.text = result.IsTerminal
@@ -510,6 +543,11 @@ namespace Mahjong.Unity.Spectator
             {
                 if (_titleText != null) _titleText.text = "Restart failed: LOCAL_GAME_START_FAILED";
                 Debug.LogWarning("LOCAL_LITE_RESTART_FAILED: LOCAL_GAME_START_FAILED " + ex.GetType().Name);
+            }
+            finally
+            {
+                _restarting = false;
+                if (_restartButton != null) _restartButton.interactable = true;
             }
         }
     }

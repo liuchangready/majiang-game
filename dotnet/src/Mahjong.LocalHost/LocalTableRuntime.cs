@@ -150,7 +150,7 @@ namespace Mahjong.LocalHost
             bool[] riichiFuriten = store.LoadRiichiFuriten();
             try
             {
-                var facts = new LocalSnapshotFacts(environment, clock);
+                var facts = new LocalSnapshotFacts(environment, clock, options);
                 TableActor actor;
                 if (store.Exists)
                 {

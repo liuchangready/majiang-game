@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using System.Security.Cryptography;
 using Mahjong.Client;
 using Mahjong.Domain.Cheat;
+using Mahjong.Domain.Stacking;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -61,6 +62,27 @@ namespace Mahjong.LocalHost
         public string PlayerCharacterId { get; set; } = PlayerCharacterIds.Player;
 
         public bool ConfirmSeatZeroDraw { get; set; }
+
+        /// <summary>
+        /// Optional seat-zero opening plan. The trusted local host shapes the wall before
+        /// dealing and charges the private cheat ledger in the initial checkpoint.
+        /// </summary>
+        public ShuffleTarget? OpeningShuffleTarget { get; set; }
+
+        private IReadOnlyList<ShuffleSelection?>? _openingSelections;
+
+        /// <summary>Frozen four-seat opening choices; null keeps legacy single-seat setup.</summary>
+        public IReadOnlyList<ShuffleSelection?>? OpeningSelections
+        {
+            get => _openingSelections;
+            set
+            {
+                if (value == null) { _openingSelections = null; return; }
+                var copy = new ShuffleSelection?[value.Count];
+                for (int i = 0; i < copy.Length; i++) copy[i] = value[i];
+                _openingSelections = Array.AsReadOnly(copy);
+            }
+        }
 
         /// <summary>AI profile and seeded cheat configuration for automated seats.</summary>
         public LocalAiOptions Ai { get; set; } = new LocalAiOptions();
@@ -128,6 +150,26 @@ namespace Mahjong.LocalHost
 
             if (!PlayerCharacterIds.IsSupported(PlayerCharacterId))
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "PlayerCharacterId is unsupported.");
+
+            if (OpeningShuffleTarget.HasValue &&
+                (!ShuffleTargetRules.IsDefined(OpeningShuffleTarget.Value) || InitialRound != null ||
+                 OpeningSelections != null || !SeatPlan.Contains(0)))
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                    "OpeningShuffleTarget is invalid for this local round.");
+
+            if (OpeningSelections != null)
+            {
+                if (InitialRound != null || OpeningSelections.Count != 4 || OpeningShuffleTarget.HasValue || !SeatPlan.Contains(0))
+                    throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                        "OpeningSelections must be four fresh-round seat choices.");
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    ShuffleSelection? selection = OpeningSelections[seat];
+                    if (selection != null && selection.Cost() > LocalSnapshotFacts.CheatEconomy.InitialPoints)
+                        throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                            "Opening selection exceeds the initial cheat balance.");
+                }
+            }
 
             if (Ai == null)
             {

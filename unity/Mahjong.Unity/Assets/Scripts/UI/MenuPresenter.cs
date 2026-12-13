@@ -20,10 +20,14 @@ namespace Mahjong.Unity.UI
         private IAppNavigation? _navigation;
         private FocusRouter _focusRouter = new FocusRouter();
         private Button? _testButton;
+        private Button? _characterMenuButton;
         private readonly List<Button> _scenarioButtons = new List<Button>();
         private readonly List<Button> _characterButtons = new List<Button>();
         private string _selectedCharacterId = "player";
         private bool _scenarioListOpen;
+        private bool _characterListOpen;
+        private ILocalLiteOpeningPreparation? _activePreparation;
+        private const string CharacterPreferenceKey = "LocalLite.SelectedCharacter";
         private bool _starting;
         private bool _started;
         private bool _liteConfigured;
@@ -63,6 +67,9 @@ namespace Mahjong.Unity.UI
 
             var selectables = new System.Collections.Generic.List<Selectable>();
             if (_playButton != null) selectables.Add(_playButton);
+            if (_characterMenuButton != null) selectables.Add(_characterMenuButton);
+            foreach (Button button in _characterButtons) selectables.Add(button);
+            if (_testButton != null) selectables.Add(_testButton);
             if (_quitButton != null) selectables.Add(_quitButton);
             _focusRouter.RegisterSelectables(selectables);
 
@@ -81,7 +88,7 @@ namespace Mahjong.Unity.UI
 
         private void Update()
         {
-            if (!UiInputLifecycle.Instance.AcceptingInput)
+            if (_activePreparation != null || !UiInputLifecycle.Instance.AcceptingInput)
             {
                 return;
             }
@@ -109,11 +116,13 @@ namespace Mahjong.Unity.UI
             if (_playButton != null) _playButton.onClick.RemoveListener(OnPlayClicked);
             if (_quitButton != null) _quitButton.onClick.RemoveListener(OnQuitClicked);
             if (_testButton != null) _testButton.onClick.RemoveListener(OnTestClicked);
+            if (_characterMenuButton != null) _characterMenuButton.onClick.RemoveListener(OnCharacterMenuClicked);
             foreach (Button button in _scenarioButtons) Destroy(button.gameObject);
             _scenarioButtons.Clear();
             foreach (Button button in _characterButtons) Destroy(button.gameObject);
             _characterButtons.Clear();
             if (_testButton != null) Destroy(_testButton.gameObject);
+            if (_characterMenuButton != null) Destroy(_characterMenuButton.gameObject);
         }
 
         public void OnPlayClicked()
@@ -129,7 +138,27 @@ namespace Mahjong.Unity.UI
             Debug.Log("PLAY_BUTTON_CLICKED: Opening lobby...");
             if (_localLiteMode)
             {
-                _ = StartLiteGameAsync(null, _selectedCharacterId);
+                if (_navigation is ILocalLitePreparationNavigation prepared && _playButton != null)
+                {
+                    if (_starting || _activePreparation != null) return;
+                    try
+                    {
+                        _activePreparation = prepared.BeginOpeningPreparation();
+                        LocalLiteOpeningPreparationDialog.Show(_playButton, _activePreparation, () =>
+                        {
+                            ILocalLiteOpeningPreparation choice = _activePreparation;
+                            _activePreparation = null;
+                            _ = StartLiteGameAsync(null, _selectedCharacterId, choice);
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        _activePreparation = null;
+                        ShowLiteError("OPENING_PREPARATION_FAILED");
+                        Debug.LogWarning("OPENING_PREPARATION_FAILED: " + ex.GetType().Name);
+                    }
+                }
+                else _ = StartLiteGameAsync(null, _selectedCharacterId);
                 return;
             }
             if (_navigation != null)
@@ -142,6 +171,8 @@ namespace Mahjong.Unity.UI
         {
             if (_liteConfigured) return;
             _liteConfigured = true;
+            if (Application.platform == RuntimePlatform.WindowsPlayer)
+                _selectedCharacterId = PlayerPrefs.GetString(CharacterPreferenceKey, "player") == "octopus" ? "octopus" : "player";
             if (_titleText != null) _titleText.text = "G2 Local Lite v" + Application.version;
             SetLabel(_playButton, "开始一局");
             SetLabel(_quitButton, "退出");
@@ -165,6 +196,17 @@ namespace Mahjong.Unity.UI
             if (testRect != null) testRect.anchoredPosition = new Vector2(0f, -84f);
             _testButton.transform.SetSiblingIndex(_playButton.transform.GetSiblingIndex() + 1);
 
+            _characterMenuButton = Instantiate(_playButton, _playButton.transform.parent);
+            _characterMenuButton.name = "LocalLiteCharacterMenuButton";
+            _characterMenuButton.onClick.RemoveAllListeners();
+            _characterMenuButton.onClick.AddListener(OnCharacterMenuClicked);
+            RectTransform characterMenuRect = _characterMenuButton.GetComponent<RectTransform>();
+            if (characterMenuRect != null)
+            {
+                characterMenuRect.sizeDelta = new Vector2(260f, 56f);
+                characterMenuRect.anchoredPosition = new Vector2(0f, 100f);
+            }
+
             string[] characterIds = { "player", "octopus" };
             string[] characterLabels = { "\u724C\u624B", "\u516B\u722A\u9C7C" };
             for (int i = 0; i < characterIds.Length; i++)
@@ -178,11 +220,12 @@ namespace Mahjong.Unity.UI
                 if (rect != null)
                 {
                     rect.sizeDelta = new Vector2(190f, 56f);
-                    rect.anchoredPosition = new Vector2((i == 0 ? -1f : 1f) * 105f, 100f);
+                    rect.anchoredPosition = new Vector2((i == 0 ? -1f : 1f) * 275f, 100f);
                 }
                 if (!SetWindowsSystemFontLabel(option, characterLabels[i]))
                     SetLabel(option, i == 0 ? "Player" : "Octopus");
                 _characterButtons.Add(option);
+                option.gameObject.SetActive(false);
             }
             UpdateCharacterLabels();
 
@@ -284,7 +327,7 @@ namespace Mahjong.Unity.UI
 
         private void OnTestClicked()
         {
-            if (_starting || !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_testButton != null ? _testButton.gameObject : null)) return;
+            if (_starting || _activePreparation != null || !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_testButton != null ? _testButton.gameObject : null)) return;
             _scenarioListOpen = !_scenarioListOpen;
             foreach (Button button in _scenarioButtons) button.gameObject.SetActive(_scenarioListOpen);
             if (_titleText != null) _titleText.text = _scenarioListOpen ? "Select a test case" : "G2 Local Lite v" + Application.version;
@@ -292,16 +335,31 @@ namespace Mahjong.Unity.UI
 
         private void OnScenarioClicked(string scenarioId)
         {
-            if (_starting || !UiInputLifecycle.Instance.ConsumeClickOrSubmit(EventSystemTarget(scenarioId))) return;
+            if (_starting || _activePreparation != null || !UiInputLifecycle.Instance.ConsumeClickOrSubmit(EventSystemTarget(scenarioId))) return;
             _ = StartLiteGameAsync(scenarioId, _selectedCharacterId);
         }
 
         private void OnCharacterClicked(string characterId)
         {
             Button? button = _characterButtons.Find(value => value.name == "LocalLiteCharacter-" + characterId);
-            if (_starting || !UiInputLifecycle.Instance.ConsumeClickOrSubmit(button != null ? button.gameObject : null)) return;
+            if (_starting || _activePreparation != null || !UiInputLifecycle.Instance.ConsumeClickOrSubmit(button != null ? button.gameObject : null)) return;
             _selectedCharacterId = characterId == "octopus" ? "octopus" : "player";
+            if (Application.platform == RuntimePlatform.WindowsPlayer)
+            {
+                PlayerPrefs.SetString(CharacterPreferenceKey, _selectedCharacterId);
+                PlayerPrefs.Save();
+            }
+            _characterListOpen = false;
+            foreach (Button option in _characterButtons) option.gameObject.SetActive(false);
             UpdateCharacterLabels();
+        }
+
+        private void OnCharacterMenuClicked()
+        {
+            if (_starting || _activePreparation != null ||
+                !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_characterMenuButton != null ? _characterMenuButton.gameObject : null)) return;
+            _characterListOpen = !_characterListOpen;
+            foreach (Button option in _characterButtons) option.gameObject.SetActive(_characterListOpen);
         }
 
         private void UpdateCharacterLabels()
@@ -314,6 +372,10 @@ namespace Mahjong.Unity.UI
                 if (!SetWindowsSystemFontLabel(_characterButtons[i], (selected ? "\u2713 " : string.Empty) + labels[i]))
                     SetLabel(_characterButtons[i], (selected ? "> " : string.Empty) + (i == 0 ? "Player" : "Octopus"));
             }
+            if (_characterMenuButton != null &&
+                !SetWindowsSystemFontLabel(_characterMenuButton,
+                    "选择角色：" + (_selectedCharacterId == "octopus" ? "八爪鱼" : "牌手")))
+                SetLabel(_characterMenuButton, "Character: " + (_selectedCharacterId == "octopus" ? "Octopus" : "Player"));
         }
 
         private GameObject? EventSystemTarget(string scenarioId)
@@ -323,7 +385,8 @@ namespace Mahjong.Unity.UI
             return null;
         }
 
-        private async Task StartLiteGameAsync(string? scenarioId, string characterId = "player")
+        private async Task StartLiteGameAsync(string? scenarioId, string characterId = "player",
+            ILocalLiteOpeningPreparation? preparation = null)
         {
             if (_starting) return;
             if (_navigation is not ILocalLiteNavigation liteNavigation)
@@ -338,7 +401,9 @@ namespace Mahjong.Unity.UI
             if (_titleText != null) _titleText.text = scenarioId == null ? "Creating a new round..." : "Preparing test case...";
             try
             {
-                LocalGameStartResult result = await liteNavigation.StartLocalGameAsync(scenarioId, characterId);
+                LocalGameStartResult result = preparation != null && liteNavigation is ILocalLitePreparationNavigation prepared
+                    ? await prepared.StartPreparedLocalGameAsync(scenarioId, characterId, preparation)
+                    : await liteNavigation.StartLocalGameAsync(scenarioId, characterId);
                 if (result.Status == LocalGameStartStatus.Started)
                 {
                 LocalLiteRunContext.RecordStage(scenarioId, "table");
@@ -364,6 +429,7 @@ namespace Mahjong.Unity.UI
         {
             if (_playButton != null) _playButton.interactable = value;
             if (_testButton != null) _testButton.interactable = value;
+            if (_characterMenuButton != null) _characterMenuButton.interactable = value;
             if (_quitButton != null) _quitButton.interactable = value;
             foreach (Button button in _scenarioButtons) button.interactable = value;
             foreach (Button button in _characterButtons) button.interactable = value;
@@ -371,6 +437,7 @@ namespace Mahjong.Unity.UI
 
         public void OnQuitClicked()
         {
+            if (_activePreparation != null) return;
             if (_quitModal != null && _quitModal.IsOpen)
             {
                 return;

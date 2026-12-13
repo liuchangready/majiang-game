@@ -198,6 +198,15 @@ namespace Mahjong.Unity.App
             PrepareLocalLiteGameAsync(scenarioId, "player", cancellationToken);
 
         public Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, CancellationToken cancellationToken)
+            => PrepareLocalLiteGameAsync(scenarioId, characterId, null, cancellationToken);
+
+        public Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, Mahjong.Domain.Stacking.ShuffleTarget? target, CancellationToken cancellationToken)
+            => PrepareLocalLiteGameAsync(scenarioId, characterId, target, null, cancellationToken);
+
+        public Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId,
+            Mahjong.Domain.Stacking.ShuffleTarget? target,
+            System.Collections.Generic.IReadOnlyList<Mahjong.Domain.Stacking.ShuffleSelection?>? selections,
+            CancellationToken cancellationToken)
         {
             if (!Config.localLiteMode) return Task.CompletedTask;
             lock (_gate)
@@ -206,7 +215,7 @@ namespace Mahjong.Unity.App
                     return Task.FromException(new InvalidOperationException("A Lite game can only be prepared after the previous session has closed."));
             }
             return ChannelFactory is LocalTableChannelFactory local
-                ? local.PrepareLocalLiteGameAsync(scenarioId, characterId, cancellationToken)
+                ? local.PrepareLocalLiteGameAsync(scenarioId, characterId, target, selections, cancellationToken)
                 : Task.FromException(new InvalidOperationException("The Lite local host is unavailable."));
         }
 

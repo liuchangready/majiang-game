@@ -223,6 +223,7 @@ try {
         'Mahjong.Unity.Tests.PlayMode.TablePlayModeTests.LiteSleevePreselectionCanBeCancelledBeforeAnOrdinaryDraw'
         'Mahjong.Unity.Tests.PlayMode.TablePlayModeTests.LiteArmedKanDrawSubmitsSleeveBloomOnlyOnDrawConfirmation'
         'Mahjong.Unity.Tests.PlayMode.TablePlayModeTests.LiteRiichiPreselectionWaitsForTheOwnersDraw'
+        'Mahjong.Unity.Tests.PlayMode.TablePlayModeTests.LiteAutoSort_SelectsDisplayedPhysicalTileAndCanBeTurnedOff'
         'Mahjong.Unity.Tests.PlayMode.LocalHostCompositionPlayModeTests.BusyRejectedStart_DoesNotOverwriteLastCharacterForRestart'
         'Mahjong.Unity.Tests.PlayMode.LocalHostCompositionPlayModeTests.LiteOctopus_MenuToThirdRinshanChoice_ChargesOnceAndReturnsUnkeptTiles'
     )

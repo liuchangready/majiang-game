@@ -1452,6 +1452,62 @@ namespace Mahjong.Unity.Tests.PlayMode
         }
 
         [UnityTest]
+        public IEnumerator LiteAutoSort_SelectsDisplayedPhysicalTileAndCanBeTurnedOff()
+        {
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-hand-sort-" + Guid.NewGuid().ToString("N")),
+                "test", "test", "sort-playmode");
+            try
+            {
+                yield return LoadAndBindTableSceneAsync();
+                var snap = CreatePlayerBaselineEnvelope(stateVersion: 2).SyncResponse.Player;
+                snap.Cursor.ProjectionSeq = 2;
+                var tiles = snap.PrivateView.ClosedTiles;
+                for (int i = 0; i < tiles.Count / 2; i++)
+                {
+                    uint first = tiles[i];
+                    tiles[i] = tiles[tiles.Count - 1 - i];
+                    tiles[tiles.Count - 1 - i] = first;
+                }
+                snap.PrivateView.Decision.Actions.Clear();
+                snap.PrivateView.Decision.Actions.Add(new LegalActionView
+                {
+                    ActionType = 4, OptionId = "discard_zero", TileIds = { 0 }
+                });
+                snap.PrivateView.Decision.Actions.Add(new LegalActionView
+                {
+                    ActionType = 4, OptionId = "discard_twenty_four", TileIds = { 24 }
+                });
+                _presenter!.OnSessionViewChanged(this, FormalProbeView(snap));
+                Assert.AreEqual(24u, _presenter.LatestView!.Own!.ClosedTiles[0],
+                    "authority order must remain untouched");
+
+                Button sort = FormalButton("LocalLiteHandSortButton");
+                Assert.IsTrue(sort.gameObject.activeInHierarchy);
+                _presenter.OnHandTileClicked(0);
+                Assert.AreEqual(0u, _presenter.InteractionState.Selection.Action!.TileIds[0],
+                    "sorted visual index must select the matching entity");
+
+                UiInputLifecycle.Instance.NotifySubmit(sort.gameObject);
+                sort.onClick.Invoke();
+                _presenter.OnHandTileClicked(0);
+                Assert.AreEqual(24u, _presenter.InteractionState.Selection.Action!.TileIds[0],
+                    "sort-off visual index must select the original first entity");
+
+                UiInputLifecycle.Instance.NotifySubmit(sort.gameObject);
+                sort.onClick.Invoke();
+                _presenter.OnHandTileClicked(0);
+                Assert.AreEqual(0u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(0, GetUnresolvedOutboxCount(), "sorting is presentation-only");
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
         public IEnumerator LiteMenu_CharacterButtonsAndPlayButton_AreIndependentRaycastTargets_AndOctopusStartsLocalGame()
         {
             foreach (AppRoot existing in UnityEngine.Object.FindObjectsByType<AppRoot>(
@@ -1482,15 +1538,19 @@ namespace Mahjong.Unity.Tests.PlayMode
             Button playButton = Array.Find(canvasButtons, b => b.name == "PlayButton")!;
             Button testButton = Array.Find(canvasButtons, b => b.name == "LocalLiteTestButton")!;
             Button quitButton = Array.Find(canvasButtons, b => b.name == "QuitButton")!;
+            Button characterMenuButton = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacterMenuButton")!;
             Button playerBtn = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacter-player")!;
             Button octopusBtn = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacter-octopus")!;
             Assert.IsNotNull(playButton);
             Assert.IsNotNull(testButton);
             Assert.IsNotNull(quitButton);
+            Assert.IsNotNull(characterMenuButton);
             Assert.IsNotNull(playerBtn);
             Assert.IsNotNull(octopusBtn);
+            Assert.IsFalse(playerBtn.gameObject.activeInHierarchy);
+            Assert.IsFalse(octopusBtn.gameObject.activeInHierarchy);
 
-            foreach (Button target in new[] { playButton, testButton, quitButton, playerBtn, octopusBtn })
+            foreach (Button target in new[] { playButton, testButton, quitButton, characterMenuButton })
             {
                 Vector2 center = ButtonScreenCenter(canvas!, target);
                 Assert.IsTrue(
@@ -1498,10 +1558,26 @@ namespace Mahjong.Unity.Tests.PlayMode
                     $"Expected raycast at {center} on {target.name}, actual top={(hits.Count > 0 ? hits[0].gameObject.name : "<none>")}");
             }
 
-            // Switch player -> octopus via genuine EventSystem raycast+pointer click, then click PlayButton center.
+            RaycastAndClickButton(canvas!, characterMenuButton);
+            yield return null;
+            Assert.IsTrue(playerBtn.gameObject.activeInHierarchy);
+            Assert.IsTrue(octopusBtn.gameObject.activeInHierarchy);
+            foreach (Button target in new[] { playerBtn, octopusBtn })
+            {
+                Vector2 center = ButtonScreenCenter(canvas!, target);
+                Assert.IsTrue(
+                    RaycastHitsTarget(center, target.gameObject, out var hits),
+                    $"Expected raycast at {center} on {target.name}, actual top={(hits.Count > 0 ? hits[0].gameObject.name : "<none>" )}");
+            }
+
+            // The picker closes after each choice; reopen it for each real pointer selection.
             RaycastAndClickButton(canvas!, octopusBtn);
             yield return null;
+            RaycastAndClickButton(canvas!, characterMenuButton);
+            yield return null;
             RaycastAndClickButton(canvas!, playerBtn);
+            yield return null;
+            RaycastAndClickButton(canvas!, characterMenuButton);
             yield return null;
             RaycastAndClickButton(canvas!, octopusBtn);
             yield return null;
