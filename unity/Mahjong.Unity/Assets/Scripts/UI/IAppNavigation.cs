@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace Mahjong.Unity.UI
@@ -111,6 +112,35 @@ namespace Mahjong.Unity.UI
         Task<LocalGameStartResult> StartPreparedLocalGameAsync(
             string? scenarioId, string characterId, ILocalLiteOpeningPreparation preparation);
         Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation);
+    }
+
+    public sealed class LocalLiteMatchProgress
+    {
+        public LocalLiteMatchProgress(int roundWind, int roundNumber, int honba,
+            IReadOnlyList<long> scores, bool finished, IReadOnlyList<int> rankingSeats)
+        {
+            RoundWind = roundWind;
+            RoundNumber = roundNumber;
+            Honba = honba;
+            Scores = scores;
+            Finished = finished;
+            RankingSeats = rankingSeats;
+        }
+
+        public int RoundWind { get; }
+        public int RoundNumber { get; }
+        public int Honba { get; }
+        public IReadOnlyList<long> Scores { get; }
+        public bool Finished { get; }
+        public IReadOnlyList<int> RankingSeats { get; }
+    }
+
+    public interface ILocalLiteMatchNavigation
+    {
+        LocalLiteMatchProgress? CurrentMatchProgress { get; }
+        Task<LocalGameStartResult> StartPreparedLocalMatchAsync(
+            Mahjong.Domain.MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation);
+        Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(ILocalLiteOpeningPreparation preparation);
     }
 
     public static class LocalLiteOpeningShuffleChoice

@@ -133,6 +133,7 @@ namespace Mahjong.Unity.Spectator
         private void Start()
         {
             if (_localLiteMode && _backButton != null) ConfigureLiteActions();
+            if (_sessionView != null) UpdateSessionState(_sessionView.Current);
             if (_backButton != null)
             {
                 _backButton.onClick.AddListener(OnBackClicked);
@@ -243,12 +244,25 @@ namespace Mahjong.Unity.Spectator
             var round = model.Round;
             var match = model.Match;
             var ledger = model.Ledger;
+            LocalLiteMatchProgress? liteMatch =
+                (_navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress;
 
             if (_titleText != null)
             {
                 _titleText.text = _localLiteMode
-                    ? "【单局结算】 G2-Local-Lite v" + Application.version
+                    ? liteMatch == null ? "【单局结算】 G2 Local Lite"
+                        : liteMatch.Finished ? "【整场结算】"
+                        : "【本局结算】 下一局：" +
+                          (liteMatch.RoundWind == 1 ? "东" : "南") +
+                          (liteMatch.RoundNumber + 1) + "局"
                     : match.IsFinished ? "【终局对局结算】" : "【本局结算】";
+            }
+
+            if (_restartButton != null && liteMatch != null)
+            {
+                _restartButton.gameObject.SetActive(!liteMatch.Finished);
+                if (!liteMatch.Finished)
+                    SetLiteLabel(_restartButton, "下一局", "Next round");
             }
 
             // Round settlement
@@ -359,12 +373,23 @@ namespace Mahjong.Unity.Spectator
             // Match rankings
             if (_matchSummaryRoot != null)
             {
-                _matchSummaryRoot.SetActive(!_localLiteMode && (match.IsFinished || match.Rankings.Count > 0));
+                _matchSummaryRoot.SetActive(liteMatch?.Finished == true ||
+                    (!_localLiteMode && (match.IsFinished || match.Rankings.Count > 0)));
             }
 
             if (_matchRankingsText != null)
             {
-                if (match.Rankings.Count > 0)
+                if (liteMatch?.Finished == true)
+                {
+                    var sb = new StringBuilder("【整场最终名次】\n");
+                    for (int i = 0; i < liteMatch.RankingSeats.Count; i++)
+                    {
+                        int seat = liteMatch.RankingSeats[i];
+                        sb.AppendLine($"{i + 1}. 席位{seat}: {liteMatch.Scores[seat]}点");
+                    }
+                    _matchRankingsText.text = sb.ToString().TrimEnd();
+                }
+                else if (match.Rankings.Count > 0)
                 {
                     var sb = new StringBuilder();
                     sb.AppendLine("【整场终局名次】");
@@ -530,9 +555,13 @@ namespace Mahjong.Unity.Spectator
             if (_titleText != null) _titleText.text = "Closing old round and starting new...";
             try
             {
-                LocalGameStartResult result = preparation != null && lite is ILocalLitePreparationNavigation prepared
-                    ? await prepared.RestartPreparedLocalGameAsync(preparation)
-                    : await lite.RestartLocalGameAsync();
+                LocalGameStartResult result = preparation != null &&
+                                              lite is ILocalLiteMatchNavigation matchNavigation &&
+                                              matchNavigation.CurrentMatchProgress != null
+                    ? await matchNavigation.ContinuePreparedLocalMatchAsync(preparation)
+                    : preparation != null && lite is ILocalLitePreparationNavigation prepared
+                        ? await prepared.RestartPreparedLocalGameAsync(preparation)
+                        : await lite.RestartLocalGameAsync();
                 if (result.Status == LocalGameStartStatus.Started) return;
                 if (result.Status != LocalGameStartStatus.Started) LocalLiteRunContext.SetPublicError(result.StableErrorCode ?? result.Status.ToString());
                 if (_titleText != null) _titleText.text = result.IsTerminal

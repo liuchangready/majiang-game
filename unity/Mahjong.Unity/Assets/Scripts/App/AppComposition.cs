@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.LocalHost;
+using Mahjong.Domain;
 using Mahjong.Unity.Platform;
 using Mahjong.Unity.UI;
 using Mahjong.Unity.UI.Session;
@@ -218,6 +219,25 @@ namespace Mahjong.Unity.App
                 ? local.PrepareLocalLiteGameAsync(scenarioId, characterId, target, selections, cancellationToken)
                 : Task.FromException(new InvalidOperationException("The Lite local host is unavailable."));
         }
+
+        public LocalMatchSnapshot? CurrentProductMatch =>
+            ChannelFactory is LocalTableChannelFactory local && local.ProductMatchActive
+                ? local.CurrentMatch : null;
+
+        public Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken) =>
+            ChannelFactory is LocalTableChannelFactory local
+                ? local.BeginProductMatchAsync(length, cancellationToken)
+                : Task.FromException(new InvalidOperationException("The local match host is unavailable."));
+
+        public Task<LocalMatchSnapshot> CompleteProductRoundAsync(CancellationToken cancellationToken) =>
+            ChannelFactory is LocalTableChannelFactory local && local.ProductMatchActive
+                ? local.RecordRoundCompletionAsync(cancellationToken)
+                : Task.FromException<LocalMatchSnapshot>(new InvalidOperationException("No local match is active."));
+
+        public Task EndProductMatchAsync(CancellationToken cancellationToken) =>
+            ChannelFactory is LocalTableChannelFactory local
+                ? local.EndProductMatchAsync(cancellationToken)
+                : Task.CompletedTask;
 
         public async Task<SessionCoordinator> OpenRoomViewerAsync(
             LocalRoomViewerRole role,

@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Domain;
+using Mahjong.Domain.Stacking;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -27,6 +28,9 @@ namespace Mahjong.LocalHost
         public LocalTableSeatPlan SeatPlan { get; set; } = LocalTableSeatPlan.SingleHumanSeatZero;
 
         public LocalAiOptions Ai { get; set; } = new LocalAiOptions();
+
+        /// <summary>Creates a fresh AI policy for each round when the policy owns disposable resources.</summary>
+        public Func<LocalAiOptions>? RoundAiFactory { get; set; }
 
         public ILocalAiDecisionObserver? AiDecisionObserver { get; set; }
 
@@ -223,7 +227,31 @@ namespace Mahjong.LocalHost
         private LocalMatchState _state;
         private LocalTableChannel? _channel;
         private string? _ticket;
+        private string _nextCharacterId = "player";
+        private bool _nextConfirmSeatZeroDraw;
+        private IReadOnlyList<ShuffleSelection?>? _nextOpeningSelections;
         private bool _disposed;
+
+        /// <summary>Sets the fresh round's private opening choices before its host is opened.</summary>
+        public void ConfigureNextRound(string characterId, bool confirmSeatZeroDraw,
+            IReadOnlyList<ShuffleSelection?>? openingSelections)
+        {
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                if (_channel?.IsOpen == true)
+                    throw new InvalidOperationException("The current match round is still open.");
+                if (!Mahjong.Domain.Cheat.PlayerCharacterIds.IsSupported(characterId))
+                    throw new ArgumentOutOfRangeException(nameof(characterId));
+                if (openingSelections != null && openingSelections.Count != 4)
+                    throw new ArgumentOutOfRangeException(nameof(openingSelections));
+                _nextCharacterId = characterId;
+                _nextConfirmSeatZeroDraw = confirmSeatZeroDraw;
+                _nextOpeningSelections = openingSelections == null ? null :
+                    Array.AsReadOnly(new[] { openingSelections[0], openingSelections[1],
+                        openingSelections[2], openingSelections[3] });
+            }
+        }
 
         private LocalMatchCoordinator(
             LocalMatchHostOptions options,
@@ -401,10 +429,16 @@ namespace Mahjong.LocalHost
         {
             LocalMatchState state;
             LocalMatchRound? existing = null;
+            string nextCharacterId;
+            bool nextConfirmSeatZeroDraw;
+            IReadOnlyList<ShuffleSelection?>? nextOpeningSelections;
             lock (_gate)
             {
                 ThrowIfDisposed();
                 state = _state;
+                nextCharacterId = _nextCharacterId;
+                nextConfirmSeatZeroDraw = _nextConfirmSeatZeroDraw;
+                nextOpeningSelections = _nextOpeningSelections;
                 if (state.Finished)
                 {
                     throw new LocalTableException(LocalTableErrorKind.Unavailable, "The match is already finished.");
@@ -450,13 +484,16 @@ namespace Mahjong.LocalHost
                 LeaseDuration = _options.LeaseDuration,
                 Environment = _options.Environment,
                 SeatPlan = _options.SeatPlan,
-                Ai = _options.Ai,
-                AiDecisionObserver = _options.AiDecisionObserver
+                Ai = _options.RoundAiFactory?.Invoke() ?? _options.Ai,
+                AiDecisionObserver = _options.AiDecisionObserver,
+                PlayerCharacterId = nextCharacterId,
+                ConfirmSeatZeroDraw = nextConfirmSeatZeroDraw,
+                OpeningSelections = nextOpeningSelections
             };
             RoundStateMachine initialRound = _options.RoundFactory != null
                 ? _options.RoundFactory(state, roundOptions)
                 : _facts.CreateRound(
-                    new LocalTableHostOptions { RoomId = state.CurrentRoomId, SaveDirectory = root },
+                    roundOptions,
                     state.CurrentRoundId,
                     state.DealerSeat,
                     state.RoundWind,
@@ -472,6 +509,8 @@ namespace Mahjong.LocalHost
             }
 
             roundOptions.InitialRound = initialRound;
+            roundOptions.PrebuiltOpeningSelections =
+                roundOptions.OpeningSelections != null && _options.RoundFactory == null;
             var channel = (LocalTableChannel)await LocalTableHost.CreateChannelAsync(roundOptions, cancellationToken);
             string ticket = LocalTableHost.IssueTicket(roundOptions);
             lock (_gate)
@@ -484,6 +523,7 @@ namespace Mahjong.LocalHost
 
                 _channel = channel;
                 _ticket = ticket;
+                _nextOpeningSelections = null;
             }
 
             return new LocalMatchRound(channel, ticket, state.CurrentRoomId, state.CurrentRoundId, state.Ordinal);

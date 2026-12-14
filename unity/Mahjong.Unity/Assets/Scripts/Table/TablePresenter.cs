@@ -1237,7 +1237,11 @@ namespace Mahjong.Unity.Table
                                    _interactionState.Selection.Action != null &&
                                    _interactionState.Selection.Action.Action == PlayerActionKind.DiscardTile;
             bool canDraw = FindDrawOption(view) != null;
-            SetButtonActive(_discardButton, canDraw || (canDiscard && discardSelected));
+            // Local play commits an ordinary discard only from the second click
+            // on the same confirmed physical tile. Fixture draw confirmation still
+            // uses this button when the host explicitly offers DrawTile.
+            SetButtonActive(_discardButton,
+                canDraw || (!LocalLiteRunContext.Enabled && canDiscard && discardSelected));
             if (LocalLiteRunContext.Enabled)
                 SetActionLabel(_discardButton, canDraw ? "摸牌" : "出牌");
             SetButtonActive(_chiButton, canChi);
@@ -1815,6 +1819,8 @@ namespace Mahjong.Unity.Table
         public void OnDiscardButtonClicked()
         {
             if (!ConsumeInputLifecycle(_discardButton?.gameObject)) return;
+            if (LocalLiteRunContext.Enabled && (_latestView == null || FindDrawOption(_latestView) == null))
+                return;
             SubmitCurrentAction();
         }
 

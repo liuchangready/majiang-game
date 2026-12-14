@@ -6,6 +6,7 @@ using UnityEngine.InputSystem;
 using TMPro;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using Mahjong.Domain;
 
 namespace Mahjong.Unity.UI
 {
@@ -21,6 +22,7 @@ namespace Mahjong.Unity.UI
         private FocusRouter _focusRouter = new FocusRouter();
         private Button? _testButton;
         private Button? _characterMenuButton;
+        private Button? _matchLengthButton;
         private readonly List<Button> _scenarioButtons = new List<Button>();
         private readonly List<Button> _characterButtons = new List<Button>();
         private string _selectedCharacterId = "player";
@@ -28,6 +30,8 @@ namespace Mahjong.Unity.UI
         private bool _characterListOpen;
         private ILocalLiteOpeningPreparation? _activePreparation;
         private const string CharacterPreferenceKey = "LocalLite.SelectedCharacter";
+        private const string MatchLengthPreferenceKey = "LocalLite.MatchLength";
+        private MatchLength _selectedMatchLength = MatchLength.Hanchan;
         private bool _starting;
         private bool _started;
         private bool _liteConfigured;
@@ -68,6 +72,7 @@ namespace Mahjong.Unity.UI
             var selectables = new System.Collections.Generic.List<Selectable>();
             if (_playButton != null) selectables.Add(_playButton);
             if (_characterMenuButton != null) selectables.Add(_characterMenuButton);
+            if (_matchLengthButton != null) selectables.Add(_matchLengthButton);
             foreach (Button button in _characterButtons) selectables.Add(button);
             if (_testButton != null) selectables.Add(_testButton);
             if (_quitButton != null) selectables.Add(_quitButton);
@@ -117,12 +122,14 @@ namespace Mahjong.Unity.UI
             if (_quitButton != null) _quitButton.onClick.RemoveListener(OnQuitClicked);
             if (_testButton != null) _testButton.onClick.RemoveListener(OnTestClicked);
             if (_characterMenuButton != null) _characterMenuButton.onClick.RemoveListener(OnCharacterMenuClicked);
+            if (_matchLengthButton != null) _matchLengthButton.onClick.RemoveListener(OnMatchLengthClicked);
             foreach (Button button in _scenarioButtons) Destroy(button.gameObject);
             _scenarioButtons.Clear();
             foreach (Button button in _characterButtons) Destroy(button.gameObject);
             _characterButtons.Clear();
             if (_testButton != null) Destroy(_testButton.gameObject);
             if (_characterMenuButton != null) Destroy(_characterMenuButton.gameObject);
+            if (_matchLengthButton != null) Destroy(_matchLengthButton.gameObject);
         }
 
         public void OnPlayClicked()
@@ -172,14 +179,18 @@ namespace Mahjong.Unity.UI
             if (_liteConfigured) return;
             _liteConfigured = true;
             if (Application.platform == RuntimePlatform.WindowsPlayer)
+            {
                 _selectedCharacterId = PlayerPrefs.GetString(CharacterPreferenceKey, "player") == "octopus" ? "octopus" : "player";
+                _selectedMatchLength = PlayerPrefs.GetInt(MatchLengthPreferenceKey, 1) == 0
+                    ? MatchLength.Tonpuusen : MatchLength.Hanchan;
+            }
             if (_titleText != null) _titleText.text = "G2 Local Lite v" + Application.version;
             SetLabel(_playButton, "开始一局");
             SetLabel(_quitButton, "退出");
             if (_playButton == null) return;
 
             RectTransform playRect = _playButton.GetComponent<RectTransform>();
-            if (playRect != null) playRect.anchoredPosition = new Vector2(0f, 16f);
+            if (playRect != null) playRect.anchoredPosition = new Vector2(0f, -12f);
             if (_quitButton != null)
             {
                 RectTransform quitRect = _quitButton.GetComponent<RectTransform>();
@@ -193,7 +204,7 @@ namespace Mahjong.Unity.UI
             if (!SetWindowsSystemFontLabel(_testButton, "\u6D4B\u8BD5\u5C40\u9762"))
                 SetLabel(_testButton, "Test cases");
             RectTransform testRect = _testButton.GetComponent<RectTransform>();
-            if (testRect != null) testRect.anchoredPosition = new Vector2(0f, -84f);
+            if (testRect != null) testRect.anchoredPosition = new Vector2(0f, -94f);
             _testButton.transform.SetSiblingIndex(_playButton.transform.GetSiblingIndex() + 1);
 
             _characterMenuButton = Instantiate(_playButton, _playButton.transform.parent);
@@ -204,8 +215,20 @@ namespace Mahjong.Unity.UI
             if (characterMenuRect != null)
             {
                 characterMenuRect.sizeDelta = new Vector2(260f, 56f);
-                characterMenuRect.anchoredPosition = new Vector2(0f, 100f);
+                characterMenuRect.anchoredPosition = new Vector2(0f, 142f);
             }
+
+            _matchLengthButton = Instantiate(_playButton, _playButton.transform.parent);
+            _matchLengthButton.name = "LocalLiteMatchLengthButton";
+            _matchLengthButton.onClick.RemoveAllListeners();
+            _matchLengthButton.onClick.AddListener(OnMatchLengthClicked);
+            RectTransform matchRect = _matchLengthButton.GetComponent<RectTransform>();
+            if (matchRect != null)
+            {
+                matchRect.sizeDelta = new Vector2(260f, 56f);
+                matchRect.anchoredPosition = new Vector2(0f, 66f);
+            }
+            UpdateMatchLengthLabel();
 
             string[] characterIds = { "player", "octopus" };
             string[] characterLabels = { "\u724C\u624B", "\u516B\u722A\u9C7C" };
@@ -220,7 +243,7 @@ namespace Mahjong.Unity.UI
                 if (rect != null)
                 {
                     rect.sizeDelta = new Vector2(190f, 56f);
-                    rect.anchoredPosition = new Vector2((i == 0 ? -1f : 1f) * 275f, 100f);
+                    rect.anchoredPosition = new Vector2((i == 0 ? -1f : 1f) * 275f, 142f);
                 }
                 if (!SetWindowsSystemFontLabel(option, characterLabels[i]))
                     SetLabel(option, i == 0 ? "Player" : "Octopus");
@@ -249,7 +272,7 @@ namespace Mahjong.Unity.UI
                 option.gameObject.SetActive(false);
                 _scenarioButtons.Add(option);
             }
-            bool fontReady = SetWindowsSystemFontLabel(_playButton, "\u5F00\u59CB\u4E00\u5C40");
+            bool fontReady = SetWindowsSystemFontLabel(_playButton, "\u5F00\u59CB\u5BF9\u5C40");
             if (!fontReady) SetLabel(_playButton, "New game");
             if (_quitButton != null && !SetWindowsSystemFontLabel(_quitButton, "\u9000\u51FA"))
                 SetLabel(_quitButton, "Exit");
@@ -362,6 +385,30 @@ namespace Mahjong.Unity.UI
             foreach (Button option in _characterButtons) option.gameObject.SetActive(_characterListOpen);
         }
 
+        private void OnMatchLengthClicked()
+        {
+            if (_starting || _activePreparation != null ||
+                !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_matchLengthButton != null ? _matchLengthButton.gameObject : null)) return;
+            _selectedMatchLength = _selectedMatchLength == MatchLength.Hanchan
+                ? MatchLength.Tonpuusen : MatchLength.Hanchan;
+            if (Application.platform == RuntimePlatform.WindowsPlayer)
+            {
+                PlayerPrefs.SetInt(MatchLengthPreferenceKey,
+                    _selectedMatchLength == MatchLength.Tonpuusen ? 0 : 1);
+                PlayerPrefs.Save();
+            }
+            UpdateMatchLengthLabel();
+        }
+
+        private void UpdateMatchLengthLabel()
+        {
+            if (_matchLengthButton == null) return;
+            bool hanchan = _selectedMatchLength == MatchLength.Hanchan;
+            if (!SetWindowsSystemFontLabel(_matchLengthButton,
+                    hanchan ? "\u5355\u673A\u6E38\u620F\uFF1A\u534A\u5E84" : "\u5355\u673A\u6E38\u620F\uFF1A\u4E1C\u98CE\u6218"))
+                SetLabel(_matchLengthButton, hanchan ? "Solo: Hanchan" : "Solo: East only");
+        }
+
         private void UpdateCharacterLabels()
         {
             string[] ids = { "player", "octopus" };
@@ -401,9 +448,12 @@ namespace Mahjong.Unity.UI
             if (_titleText != null) _titleText.text = scenarioId == null ? "Creating a new round..." : "Preparing test case...";
             try
             {
-                LocalGameStartResult result = preparation != null && liteNavigation is ILocalLitePreparationNavigation prepared
-                    ? await prepared.StartPreparedLocalGameAsync(scenarioId, characterId, preparation)
-                    : await liteNavigation.StartLocalGameAsync(scenarioId, characterId);
+                LocalGameStartResult result = scenarioId == null && preparation != null &&
+                                              liteNavigation is ILocalLiteMatchNavigation matchNavigation
+                    ? await matchNavigation.StartPreparedLocalMatchAsync(_selectedMatchLength, characterId, preparation)
+                    : preparation != null && liteNavigation is ILocalLitePreparationNavigation prepared
+                        ? await prepared.StartPreparedLocalGameAsync(scenarioId, characterId, preparation)
+                        : await liteNavigation.StartLocalGameAsync(scenarioId, characterId);
                 if (result.Status == LocalGameStartStatus.Started)
                 {
                 LocalLiteRunContext.RecordStage(scenarioId, "table");
@@ -430,6 +480,7 @@ namespace Mahjong.Unity.UI
             if (_playButton != null) _playButton.interactable = value;
             if (_testButton != null) _testButton.interactable = value;
             if (_characterMenuButton != null) _characterMenuButton.interactable = value;
+            if (_matchLengthButton != null) _matchLengthButton.interactable = value;
             if (_quitButton != null) _quitButton.interactable = value;
             foreach (Button button in _scenarioButtons) button.interactable = value;
             foreach (Button button in _characterButtons) button.interactable = value;

@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.LocalHost;
 using Mahjong.Domain.Stacking;
+using Mahjong.Domain;
 using Mahjong.Unity.UI;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -23,7 +24,7 @@ namespace Mahjong.Unity.App
     }
 
     public sealed class AppRouter : IAppNavigation, ILocalLiteNavigation,
-        ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation
+        ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation, ILocalLiteMatchNavigation
     {
         private readonly AppComposition _composition;
         private readonly BackRouter _backRouter;
@@ -33,6 +34,8 @@ namespace Mahjong.Unity.App
         private long _navigationGeneration;
         private string _lastCharacterId = "player";
         private PreparedOpening? _openingPreparation;
+        private bool _currentRoundRecorded;
+        private bool _settlementOpening;
 
         public event Action<SceneId>? SceneLoaded;
 
@@ -68,7 +71,40 @@ namespace Mahjong.Unity.App
 
         public void OpenSettlement()
         {
-            _ = LoadAsync(SceneId.Settlement);
+            _ = OpenSettlementAsync();
+        }
+
+        private async Task OpenSettlementAsync()
+        {
+            if (_settlementOpening) return;
+            _settlementOpening = true;
+            try
+            {
+                if (_composition.CurrentProductMatch != null && !_currentRoundRecorded)
+                {
+                    await _composition.CompleteProductRoundAsync(CancellationToken.None);
+                    _currentRoundRecorded = true;
+                }
+                await LoadAsync(SceneId.Settlement);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("LOCAL_MATCH_ROUND_RECORD_FAILED: " + ex.GetType().Name);
+                LocalLiteRunContext.SetPublicError("LOCAL_MATCH_ROUND_RECORD_FAILED");
+            }
+            finally { _settlementOpening = false; }
+        }
+
+        public LocalLiteMatchProgress? CurrentMatchProgress
+        {
+            get
+            {
+                LocalMatchSnapshot? match = _composition.CurrentProductMatch;
+                return match == null ? null : new LocalLiteMatchProgress(
+                    match.RoundWind, match.RoundNumber, match.Honba,
+                    match.Finished ? match.FinalScores : match.Scores,
+                    match.Finished, match.RankingSeats);
+            }
         }
 
         public void BackToMenu()
@@ -108,6 +144,48 @@ namespace Mahjong.Unity.App
             return selections == null
                 ? Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode))
                 : RestartLocalGameCoreAsync(null, selections);
+        }
+
+        public async Task<LocalGameStartResult> StartPreparedLocalMatchAsync(
+            MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation)
+        {
+            IReadOnlyList<ShuffleSelection?>? selections = TakePreparedSelections(preparation);
+            if (selections == null)
+                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
+            try
+            {
+                await _composition.BeginProductMatchAsync(length, CancellationToken.None);
+                LocalGameStartResult result = await StartLocalGameCoreAsync(null, characterId, null, selections);
+                if (result.Status != LocalGameStartStatus.Started && _composition.SessionCoordinator == null)
+                    await _composition.EndProductMatchAsync(CancellationToken.None);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("LOCAL_MATCH_START_FAILED: " + ex.GetType().Name);
+                if (_composition.SessionCoordinator == null)
+                {
+                    try { await _composition.EndProductMatchAsync(CancellationToken.None); }
+                    catch (Exception cleanup) { Debug.LogWarning("LOCAL_MATCH_CLEANUP_FAILED: " + cleanup.GetType().Name); }
+                }
+                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
+            }
+        }
+
+        public async Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(
+            ILocalLiteOpeningPreparation preparation)
+        {
+            IReadOnlyList<ShuffleSelection?>? selections = TakePreparedSelections(preparation);
+            LocalMatchSnapshot? match = _composition.CurrentProductMatch;
+            if (selections == null || match == null || match.Finished || !_currentRoundRecorded)
+                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
+            if (_startInFlight != 0 || _isTransitioning) return LocalGameStartResult.Busy();
+            ShutdownResult closed = await _composition.ShutdownAsync("NEXT_MATCH_ROUND");
+            if (!closed.MenuAllowed) return TerminalStartResult();
+            LocalGameStartResult result = await StartLocalGameCoreAsync(
+                null, _lastCharacterId, null, selections);
+            if (result.Status == LocalGameStartStatus.Started) _currentRoundRecorded = false;
+            return result;
         }
 
         private IReadOnlyList<ShuffleSelection?>? TakePreparedSelections(ILocalLiteOpeningPreparation preparation)
@@ -467,6 +545,8 @@ namespace Mahjong.Unity.App
                     Debug.LogWarning($"NAV_BLOCKED: Shutdown outcome {result.Outcome} disallowed menu");
                     return false;
                 }
+                await _composition.EndProductMatchAsync(CancellationToken.None);
+                _currentRoundRecorded = false;
                 bool loaded = await LoadAsyncInternal(SceneId.Menu);
                 if (loaded && _composition.Config.localLiteMode)
                 {

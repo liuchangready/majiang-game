@@ -97,6 +97,9 @@ namespace Mahjong.LocalHost
         /// <summary>Optional pre-built initial round (match coordination).</summary>
         internal Mahjong.Domain.RoundStateMachine? InitialRound { get; set; }
 
+        /// <summary>Match coordinator already shaped InitialRound using OpeningSelections.</summary>
+        internal bool PrebuiltOpeningSelections { get; set; }
+
         /// <summary>Test/controlled hosts may disable the autonomous AI ticker.</summary>
         internal bool AutoPlay { get; set; } = true;
 
@@ -159,7 +162,7 @@ namespace Mahjong.LocalHost
 
             if (OpeningSelections != null)
             {
-                if (InitialRound != null || OpeningSelections.Count != 4 || OpeningShuffleTarget.HasValue || !SeatPlan.Contains(0))
+                if ((InitialRound != null && !PrebuiltOpeningSelections) || OpeningSelections.Count != 4 || OpeningShuffleTarget.HasValue || !SeatPlan.Contains(0))
                     throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
                         "OpeningSelections must be four fresh-round seat choices.");
                 for (int seat = 0; seat < 4; seat++)

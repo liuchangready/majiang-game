@@ -42,7 +42,10 @@ namespace Mahjong.Unity.App
             _config.localLiteMode = true;
             try
             {
-                string liteRunId = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" + Guid.NewGuid().ToString("N");
+                // Keep the run identity unique while leaving enough room for the
+                // match/round save's atomic temporary suffix on Windows.
+                string liteRunId = DateTime.UtcNow.ToString("yyyyMMddTHHmmssfffZ") + "-" +
+                    Guid.NewGuid().ToString("N").Substring(0, 16);
                 string liteBase = string.IsNullOrWhiteSpace(smokeDataPath) ? Application.persistentDataPath : Path.GetFullPath(smokeDataPath);
                 string liteRoot = Path.Combine(liteBase, "G2LocalLite", "runs", liteRunId);
                 Directory.CreateDirectory(Path.Combine(liteRoot, "logs"));

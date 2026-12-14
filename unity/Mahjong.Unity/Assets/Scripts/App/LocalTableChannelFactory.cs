@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.LocalHost;
+using Mahjong.Domain;
 using Mahjong.Domain.Stacking;
 using Mahjong.Unity.Platform;
 
@@ -133,6 +134,7 @@ namespace Mahjong.Unity.App
         private readonly SemaphoreSlim _roomGate = new SemaphoreSlim(1, 1);
 
         private LocalMatchCoordinator? _match;
+        private MatchLength? _productMatchLength;
         private LocalTableRoom? _room;
         private Task? _roomCloseTask;
         private string? _nextScenario;
@@ -236,9 +238,46 @@ namespace Mahjong.Unity.App
         public string SaveDirectory => _saveDirectory;
 
         /// <summary>Every Lite round gets a separate durable outbox scope; prior evidence is retained.</summary>
-        public string CurrentOutboxDirectory => _localLiteMode
-            ? System.IO.Path.Combine(_outboxRoot, _roomId)
-            : _outboxRoot;
+        public string CurrentOutboxDirectory => !_localLiteMode ? _outboxRoot :
+            _productMatchLength.HasValue
+                ? Path.Combine(_outboxRoot, _roomId, _match?.Snapshot.RoundId ?? "opening")
+                : Path.Combine(_outboxRoot, _roomId);
+
+        public bool ProductMatchActive => _productMatchLength.HasValue;
+
+        public async Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken)
+        {
+            if (length != MatchLength.Tonpuusen && length != MatchLength.Hanchan)
+                throw new ArgumentOutOfRangeException(nameof(length));
+            if (MatchModeEnabled)
+                throw new InvalidOperationException("The full-match driver already owns match composition.");
+            await _matchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_match != null || _productMatchLength.HasValue || _room != null)
+                    throw new InvalidOperationException("A local game is already active.");
+                // MatchId is repeated in the round directory and room save name.
+                // A short prefix retains the full 128-bit GUID and keeps atomic
+                // save paths below the Windows legacy path limit.
+                _roomId = "m-" + Guid.NewGuid().ToString("N");
+                _productMatchLength = length;
+            }
+            finally { _matchGate.Release(); }
+        }
+
+        public async Task EndProductMatchAsync(CancellationToken cancellationToken)
+        {
+            await _matchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!_productMatchLength.HasValue) return;
+                LocalMatchCoordinator? match = _match;
+                if (match != null) await match.DisposeAsync().ConfigureAwait(false);
+                _match = null;
+                _productMatchLength = null;
+            }
+            finally { _matchGate.Release(); }
+        }
 
         /// <summary>
         /// Diagnostic/read-only lifecycle probe: true while this factory still owns a cached
@@ -279,7 +318,7 @@ namespace Mahjong.Unity.App
                     new NotSupportedException("Only the local transport is wired in P4.2-B."));
             }
 
-            if (MatchModeEnabled)
+            if (MatchModeEnabled || ProductMatchActive)
             {
                 if (!string.IsNullOrEmpty(Volatile.Read(ref _playerActionScenario)))
                     return Task.FromException<ITableChannel>(new InvalidOperationException(
@@ -307,15 +346,30 @@ namespace Mahjong.Unity.App
                         LeaseDuration = _leaseDuration
                     };
 
+                    if (_productMatchLength.HasValue)
+                    {
+                        options.Rules = new MatchRuleConfig(_productMatchLength.Value,
+                            allowWestExtension: false);
+                        options.Ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
+                        options.RoundAiFactory = CreateProductRoundAi;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                        options.AiDecisionObserver = new LiteModelDiagnostics();
+#endif
+                    }
+
                     match = await LocalMatchCoordinator.OpenAsync(options, cancellationToken)
                         .ConfigureAwait(false);
                     Volatile.Write(ref _match, match);
                 }
 
+                if (_productMatchLength.HasValue)
+                    match.ConfigureNextRound(_nextCharacterId, false, _nextOpeningSelections);
+
                 // OpenRoundAsync returns the already-open round when the current
                 // session was not completed; after RecordRoundCompletionAsync it
                 // creates a new durable actor with the next roundId.
                 LocalMatchRound round = await match.OpenRoundAsync(cancellationToken).ConfigureAwait(false);
+                _nextOpeningSelections = null;
                 return new LocalTableTicketChannel(round.Channel, round.Ticket);
             }
             finally
@@ -326,7 +380,7 @@ namespace Mahjong.Unity.App
 
         public async Task<LocalMatchSnapshot> RecordRoundCompletionAsync(CancellationToken cancellationToken)
         {
-            if (!MatchModeEnabled)
+            if (!MatchModeEnabled && !ProductMatchActive)
             {
                 throw new InvalidOperationException("Match mode is not enabled for this process.");
             }
@@ -428,7 +482,8 @@ namespace Mahjong.Unity.App
                 if (_room != null)
                     throw new InvalidOperationException("The previous local room is still open; refusing to create a second host.");
                 Interlocked.Exchange(ref _playerActionScenario, null);
-                _roomId = "local-lite-" + Guid.NewGuid().ToString("N");
+                if (!_productMatchLength.HasValue)
+                    _roomId = "local-lite-" + Guid.NewGuid().ToString("N");
                 _nextScenario = scenarioId;
                 _nextCharacterId = characterId;
                 _nextOpeningShuffleTarget = target;
@@ -515,6 +570,17 @@ namespace Mahjong.Unity.App
         }
 
         private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
+
+        private LocalAiOptions CreateProductRoundAi()
+        {
+            var ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
+                Path.Combine(_localAiRoot, "python", "python.exe"),
+                Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+#endif
+            return ai;
+        }
 
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
         private sealed class LiteModelDiagnostics : ILocalAiDecisionObserver
