@@ -17,7 +17,8 @@ namespace Mahjong.Unity.Table
         SubmitShufflePlan = 8,
         NextRound = 9,
         ClaimControl = 10,
-        ReleaseControl = 11
+        ReleaseControl = 11,
+        ArmDrawCheat = 12
     }
 
     public enum TableSelectionKind
@@ -27,7 +28,8 @@ namespace Mahjong.Unity.Table
         TileMark = 2,
         SleeveBloom = 3,
         BeamSwap = 4,
-        Preparation = 5
+        Preparation = 5,
+        ArmDrawCheat = 6
     }
 
     public enum TablePendingOutcome
@@ -75,7 +77,8 @@ namespace Mahjong.Unity.Table
             PlayerBeamSwapCandidateState? beamTarget,
             bool? seeThrough,
             string sourceRoundId,
-            string sourceFingerprint)
+            string sourceFingerprint,
+            PlayerArmedDrawCheatKind? armedCheatKind = null)
         {
             Kind = kind;
             Action = action;
@@ -86,6 +89,7 @@ namespace Mahjong.Unity.Table
             HandTileId = handTileId;
             BeamTarget = beamTarget;
             SeeThrough = seeThrough;
+            ArmedCheatKind = armedCheatKind;
             SourceRoundId = sourceRoundId ?? string.Empty;
             SourceFingerprint = sourceFingerprint ?? string.Empty;
         }
@@ -107,6 +111,8 @@ namespace Mahjong.Unity.Table
         public PlayerBeamSwapCandidateState? BeamTarget { get; }
 
         public bool? SeeThrough { get; }
+
+        public PlayerArmedDrawCheatKind? ArmedCheatKind { get; }
 
         public string SourceRoundId { get; }
 
@@ -468,9 +474,9 @@ namespace Mahjong.Unity.Table
                 return Reject(TableInteractionCodes.SelectionExpired, "The sleeve-bloom offer deadline has expired.");
             }
 
-            if (choice != SleeveBloomChoice.First && choice != SleeveBloomChoice.Second)
+            if (choice != SleeveBloomChoice.First && choice != SleeveBloomChoice.Second && choice != SleeveBloomChoice.Third)
             {
-                return Reject(TableInteractionCodes.NotACandidate, "The sleeve-bloom choice must be FIRST or SECOND.");
+                return Reject(TableInteractionCodes.NotACandidate, "The sleeve-bloom choice is invalid.");
             }
 
             if (choice == SleeveBloomChoice.First && !offer.FirstTileId.HasValue)
@@ -481,6 +487,10 @@ namespace Mahjong.Unity.Table
             if (choice == SleeveBloomChoice.Second && !offer.SecondTileId.HasValue)
             {
                 return Reject(TableInteractionCodes.NotACandidate, "The second sleeve-bloom candidate is absent.");
+            }
+            if (choice == SleeveBloomChoice.Third && !offer.ThirdTileId.HasValue)
+            {
+                return Reject(TableInteractionCodes.NotACandidate, "The third sleeve-bloom candidate is absent.");
             }
 
             _selection = new TableSelection(
@@ -599,6 +609,58 @@ namespace Mahjong.Unity.Table
                 seeThrough,
                 view.Identity.RoundId,
                 PreparationFingerprint(view));
+            _revision++;
+            return TableInteractionOutcome.Ok(TableInteractionCodes.Applied);
+        }
+
+        public TableInteractionOutcome SelectArmDrawCheat(PlayerArmedDrawCheatKind kind)
+        {
+            PlayerTableViewState? view = _view;
+            if (!Selectable(view, out TableInteractionOutcome? failure))
+            {
+                return failure!;
+            }
+
+            PlayerCheatState? cheat = view!.Own!.Cheat;
+            if (cheat == null)
+            {
+                return Reject(TableInteractionCodes.NoPrivateView, "No confirmed cheat state is available.");
+            }
+
+            if (view.Board.Phase == PlayerGamePhase.RoundEnd || view.Board.Phase == PlayerGamePhase.MatchEnd)
+            {
+                return Reject(TableInteractionCodes.NotSubmittable, "Cannot arm draw cheat after round end.");
+            }
+
+            if (cheat.ImmediateSleeveBloom != null || cheat.OffTurnSleeveBloom != null || cheat.BeamSwap != null)
+            {
+                return Reject(TableInteractionCodes.PendingConflict, "Resolve the active cheat offer before arming another.");
+            }
+
+            if (kind != PlayerArmedDrawCheatKind.None && cheat.CheatPoints < 10)
+            {
+                return Reject(TableInteractionCodes.NotACandidate, "At least 10 cheat points are required to arm a draw cheat.");
+            }
+
+            if (kind == PlayerArmedDrawCheatKind.BeamSwap &&
+                view.Seat(view.Identity.Seat)?.Riichi == true)
+            {
+                return Reject(TableInteractionCodes.NotACandidate, "Beam swap is locked after riichi.");
+            }
+
+            _selection = new TableSelection(
+                TableSelectionKind.ArmDrawCheat,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                view.Identity.RoundId,
+                ArmFingerprint(view),
+                kind);
             _revision++;
             return TableInteractionOutcome.Ok(TableInteractionCodes.Applied);
         }
@@ -853,6 +915,9 @@ namespace Mahjong.Unity.Table
                     return _factory.CreateClaimControl(view, owner);
                 case TableIntentKind.ReleaseControl:
                     return _factory.CreateReleaseControl(view, owner);
+                case TableIntentKind.ArmDrawCheat:
+                    RequireSelection(TableSelectionKind.ArmDrawCheat);
+                    return _factory.CreateArmDrawCheat(view, _selection.ArmedCheatKind!.Value, owner);
                 default:
                     throw new TableIntentUnavailableException(
                         TableInteractionCodes.InvalidIntentKind,
@@ -930,6 +995,7 @@ namespace Mahjong.Unity.Table
                 TableSelectionKind.SleeveBloom => SleeveFingerprint(view),
                 TableSelectionKind.BeamSwap => BeamFingerprint(view),
                 TableSelectionKind.Preparation => PreparationFingerprint(view),
+                TableSelectionKind.ArmDrawCheat => ArmFingerprint(view),
                 _ => string.Empty
             };
 
@@ -1066,7 +1132,11 @@ namespace Mahjong.Unity.Table
             for (int i = 0; i < offer.Candidates.Count; i++)
             {
                 PlayerBeamSwapCandidateState current = offer.Candidates[i];
-                if (current.Slot == candidate.Slot &&
+                bool candidateIdMatch = string.IsNullOrEmpty(candidate.CandidateId) ||
+                                        string.IsNullOrEmpty(current.CandidateId) ||
+                                        string.Equals(current.CandidateId, candidate.CandidateId, StringComparison.Ordinal);
+                if (candidateIdMatch &&
+                    current.Slot == candidate.Slot &&
                     current.SlotIndex == candidate.SlotIndex &&
                     current.SlotKind == candidate.SlotKind &&
                     current.TileId == candidate.TileId)
@@ -1076,6 +1146,19 @@ namespace Mahjong.Unity.Table
             }
 
             return false;
+        }
+
+        private static string ArmFingerprint(PlayerTableViewState view)
+        {
+            PlayerCheatState? cheat = view.Own?.Cheat;
+            if (cheat == null)
+            {
+                return string.Empty;
+            }
+
+            return view.Identity.RoundId + "|"
+                + cheat.ArmRevision.ToString(System.Globalization.CultureInfo.InvariantCulture) + "|"
+                + cheat.NextDrawOrdinal.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
         private static bool TilesEqual(IReadOnlyList<uint> left, IReadOnlyList<uint> right)

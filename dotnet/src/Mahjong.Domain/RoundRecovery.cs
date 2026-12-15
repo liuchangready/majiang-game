@@ -554,6 +554,9 @@ namespace Mahjong.Domain
     public static class RoundRecoveryCodec
     {
         public const int FormatVersion = 2;
+        private const int ConfirmedDrawFormatVersion = 3;
+        private const int FourWindsFormatVersion = 4;
+        private const int FourKansFormatVersion = 5;
         private const int Magic = 0x4D4A5231; // MJR1
 
         public static byte[] Encode(RoundRecoveryState state)
@@ -567,8 +570,19 @@ namespace Mahjong.Domain
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
-                writer.Write(FormatVersion);
+                writer.Write(state.Spec.AutomaticFourKans ? FourKansFormatVersion :
+                    state.Spec.AutomaticFourWinds ? FourWindsFormatVersion :
+                    state.Spec.ConfirmSeatZeroDraw ? ConfirmedDrawFormatVersion : FormatVersion);
                 WriteSpec(writer, state.Spec);
+                if (state.Spec.AutomaticFourKans)
+                {
+                    writer.Write(state.Spec.ConfirmSeatZeroDraw);
+                    writer.Write(state.Spec.AutomaticFourWinds);
+                }
+                else if (state.Spec.AutomaticFourWinds)
+                {
+                    writer.Write(state.Spec.ConfirmSeatZeroDraw);
+                }
                 writer.Write(state.Version);
                 writer.Write((byte)state.Phase);
                 writer.Write(state.CurrentSeat);
@@ -626,12 +640,15 @@ namespace Mahjong.Domain
                 }
 
                 int version = reader.ReadInt32();
-                if (version != FormatVersion)
+                if (version != FormatVersion &&
+                    version != ConfirmedDrawFormatVersion &&
+                    version != FourWindsFormatVersion &&
+                    version != FourKansFormatVersion)
                 {
                     throw new InvalidDataException("Unsupported round recovery schema " + version + ".");
                 }
 
-                RoundSpec spec = ReadSpec(reader);
+                RoundSpec spec = ReadSpec(reader, version);
                 long roundVersion = reader.ReadInt64();
                 byte phaseByte = reader.ReadByte();
                 if (!Enum.IsDefined(typeof(RoundPhase), phaseByte))
@@ -743,7 +760,7 @@ namespace Mahjong.Domain
             }
         }
 
-        private static RoundSpec ReadSpec(BinaryReader reader)
+        private static RoundSpec ReadSpec(BinaryReader reader, int formatVersion)
         {
             string roundId = ReadString(reader);
             int dealerSeat = reader.ReadInt32();
@@ -763,7 +780,22 @@ namespace Mahjong.Domain
                 scores[i] = reader.ReadInt64();
             }
 
-            return new RoundSpec(roundId, dealerSeat, roundWind, roundNumber, honba, scores, riichi);
+            bool automaticFourKans = formatVersion == FourKansFormatVersion;
+            bool confirmSeatZeroDraw;
+            bool automaticFourWinds;
+            if (automaticFourKans)
+            {
+                confirmSeatZeroDraw = reader.ReadBoolean();
+                automaticFourWinds = reader.ReadBoolean();
+            }
+            else
+            {
+                automaticFourWinds = formatVersion == FourWindsFormatVersion;
+                confirmSeatZeroDraw = automaticFourWinds ? reader.ReadBoolean() : formatVersion == ConfirmedDrawFormatVersion;
+            }
+
+            return new RoundSpec(roundId, dealerSeat, roundWind, roundNumber, honba, scores, riichi,
+                confirmSeatZeroDraw, automaticFourWinds, automaticFourKans);
         }
 
         private static void WriteTiles(BinaryWriter writer, TilePositionMap tiles)

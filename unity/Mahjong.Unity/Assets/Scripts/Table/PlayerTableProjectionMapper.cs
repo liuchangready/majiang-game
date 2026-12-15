@@ -548,7 +548,8 @@ namespace Mahjong.Unity.Table
                         candidate.Slot,
                         candidate.HasTileId ? candidate.TileId : (uint?)null,
                         MapSlotKind(candidate.SlotKind),
-                        candidate.SlotIndex));
+                        candidate.SlotIndex,
+                        candidate.CandidateId));
                 }
 
                 var hand = new List<uint>(source.SelectableHandTileIds.Count);
@@ -600,7 +601,24 @@ namespace Mahjong.Unity.Table
                 reservation,
                 beam,
                 preparation,
-                cheat.WindowId);
+                cheat.WindowId,
+                MapArmedCheatKind(cheat.ArmedCheatKind),
+                cheat.ArmRevision,
+                cheat.CompletedDrawOrdinal,
+                cheat.NextDrawOrdinal,
+                cheat.TargetDrawOrdinal > 0 ? cheat.TargetDrawOrdinal : (uint?)null,
+                cheat.CheatSkipReason,
+                cheat.CheatLifecycleMode == 1 ? PlayerCheatLifecycleMode.RuntimeArming : PlayerCheatLifecycleMode.Legacy);
+        }
+
+        private static PlayerArmedDrawCheatKind MapArmedCheatKind(uint raw)
+        {
+            return raw switch
+            {
+                1 => PlayerArmedDrawCheatKind.SleeveBloom,
+                2 => PlayerArmedDrawCheatKind.BeamSwap,
+                _ => PlayerArmedDrawCheatKind.None
+            };
         }
 
         private static PlayerSleeveBloomState MapSleeveBloom(SleeveBloomView source, string roundId, long now)
@@ -611,12 +629,19 @@ namespace Mahjong.Unity.Table
                 source.Mode,
                 source.HasFirstTileId ? source.FirstTileId : (uint?)null,
                 source.HasSecondTileId ? source.SecondTileId : (uint?)null,
+                source.HasThirdTileId ? source.ThirdTileId : (uint?)null,
                 source.HasDeadline ? new PlayerCountdown(source.DeadlineRemainingMs, now) : null,
                 source.WindowId,
                 source.HasReservedTileId ? source.ReservedTileId : (uint?)null,
                 source.CreatedTurnNumber,
                 MapDrawKind(source.DrawKind),
-                source.HasDeadline);
+                source.HasDeadline,
+                source.FirstCanTsumo,
+                source.FirstCanClosedKan,
+                source.SecondCanTsumo,
+                source.SecondCanClosedKan,
+                source.ThirdCanTsumo,
+                source.ThirdCanClosedKan);
         }
 
         private static PlayerBoardState MapBoard(PublicMatchView? match)

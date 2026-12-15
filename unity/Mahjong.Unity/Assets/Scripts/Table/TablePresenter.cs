@@ -53,6 +53,10 @@ namespace Mahjong.Unity.Table
         [SerializeField] private Button? _drawnTileButton;
         [SerializeField] private TextMeshProUGUI? _drawnTileText;
         [SerializeField] private GameObject? _drawnTileMarkBadge;
+        private Button? _handSortButton;
+        private readonly List<uint> _displayedClosedTiles = new List<uint>();
+        private bool _autoSortHand = true;
+        private const string AutoSortHandPreferenceKey = "LocalLite.AutoSortHand";
 
         [Header("Action Candidates")]
         [SerializeField] private GameObject? _actionPanelRoot;
@@ -94,6 +98,7 @@ namespace Mahjong.Unity.Table
         [SerializeField] private Button? _sleeveSwapButton;
         [SerializeField] private Button? _sleevePassButton;
         [SerializeField] private Button? _cancelSleeveButton;
+        private Button? _sleeveThirdButton;
 
         [Header("BeamSwap Sub-dialog")]
         [SerializeField] private GameObject? _beamSwapDialog;
@@ -156,16 +161,21 @@ namespace Mahjong.Unity.Table
         private PlayerBeamSwapCandidateState? _selectedBeamCandidate;
         private bool _seeThrough;
         private string? _currentSleeveOfferId;
+        private bool _sleeveBeforeDraw;
         private string? _currentBeamOfferId;
 
         // Context tracking for decision & cheat invalidation
         private string? _lastRoundId;
         private string? _lastDecisionId;
+        private uint? _lastLiteClickedTile;
+        private string? _lastLiteClickDecisionId;
+        private float _lastLiteClickAt;
         private ulong? _lastControlEpoch;
         private ulong? _lastOwnerEpoch;
         private string? _tileMarkSelectionRoundId;
         private string? _tileMarkSelectionDecisionId;
         private ulong? _tileMarkSelectionEpoch;
+        private string? _lastDisplayedSkipReason;
 
         // Candidate options buffer
         private readonly List<PlayerLegalActionState> _presentedActionOptions = new List<PlayerLegalActionState>();
@@ -173,6 +183,7 @@ namespace Mahjong.Unity.Table
         // Animation dequeue pacing
         private float _animationBannerTimer;
         private const float AnimationDisplayDuration = 1.0f;
+        private string? _automaticSettlementRoundId;
 
         public PlayerTableViewState? LatestView => _latestView;
         public TableInteractionState InteractionState => _interactionState;
@@ -187,8 +198,11 @@ namespace Mahjong.Unity.Table
 
         private void Start()
         {
+            if (LocalLiteRunContext.Enabled && Application.platform == RuntimePlatform.WindowsPlayer)
+                _autoSortHand = PlayerPrefs.GetInt(AutoSortHandPreferenceKey, 1) != 0;
             WireButtons();
             WireControlButtons();
+            EnsureHandSortButton();
             ResetAllViews();
         }
 
@@ -208,6 +222,24 @@ namespace Mahjong.Unity.Table
             UpdateCountdown();
             UpdateCheatOfferExpirations();
             UpdateAnimationBanner();
+            TryOpenLocalSettlement();
+        }
+
+        private void TryOpenLocalSettlement()
+        {
+            if (!LocalLiteRunContext.Enabled || _navigation is not ILocalLiteMatchNavigation match ||
+                _latestView is not { } view || view.Board.Phase is not (PlayerGamePhase.RoundEnd or PlayerGamePhase.MatchEnd))
+                return;
+
+            string roundId = view.Board.SettlementRoundId;
+            if (string.IsNullOrEmpty(roundId) || string.Equals(roundId, _automaticSettlementRoundId, StringComparison.Ordinal))
+                return;
+
+            if (match.TryOpenLocalMatchSettlement(roundId))
+            {
+                _automaticSettlementRoundId = roundId;
+                UpdateStatusText("本局已结束，正在打开结算");
+            }
         }
 
         private bool AnimationsSuspended => _pausedForAnimations || _focusLostForAnimations;
@@ -347,6 +379,8 @@ namespace Mahjong.Unity.Table
         {
             Unbind();
             ClearAll();
+            if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
+            if (_handSortButton != null) Destroy(_handSortButton.gameObject);
         }
 
         private void OnApplicationPause(bool paused)
@@ -864,6 +898,8 @@ namespace Mahjong.Unity.Table
 
             if (decisionInvalidated)
             {
+                _lastLiteClickedTile = null;
+                _lastLiteClickDecisionId = null;
                 CloseCandidateSelectionPanel();
                 _presentedActionOptions.Clear();
             }
@@ -1002,7 +1038,10 @@ namespace Mahjong.Unity.Table
                     _ => "大厅/未知"
                 };
                 string authStr = view.Identity.IsPrivateAuthorized ? "已授权" : "公开流";
-                _sessionInfoText.text = $"{roleStr} | {authStr}";
+            bool lite = LocalLiteRunContext.Enabled;
+                _sessionInfoText.text = lite
+                ? $"G2 Local Lite v{Application.version} | case:{LocalLiteRunContext.CurrentCaseId} | stage:{LocalLiteRunContext.CurrentStage} | seat:{view.Identity.Seat}"
+                    : $"{roleStr} | {authStr}";
             }
 
             if (_roundStatusText != null)
@@ -1067,7 +1106,12 @@ namespace Mahjong.Unity.Table
             }
 
             var own = view.Own!;
-            var closed = own.ClosedTiles;
+            _displayedClosedTiles.Clear();
+            for (int i = 0; i < own.ClosedTiles.Count; i++)
+                _displayedClosedTiles.Add(own.ClosedTiles[i]);
+            if (LocalLiteRunContext.Enabled && _autoSortHand)
+                _displayedClosedTiles.Sort();
+            var closed = _displayedClosedTiles;
             uint? selectedTileId = SelectedHandEntity();
 
             for (int i = 0; i < _handTileButtons.Length; i++)
@@ -1080,16 +1124,21 @@ namespace Mahjong.Unity.Table
                 {
                     uint tileId = closed[i];
                     if (btn != null) btn.gameObject.SetActive(true);
+                    bool faceRendered = LocalLiteRunContext.Enabled && btn != null &&
+                                        TileFaceSprites.Render(btn.transform, tileId,
+                                            selectedTileId.HasValue && selectedTileId.Value == tileId,
+                                            acceptsPointer: true);
                     if (txt != null)
                     {
                         bool isSelected = selectedTileId.HasValue && selectedTileId.Value == tileId;
                         string markStr = (own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId)) ? "★" : "";
-                        txt.text = $"{markStr}{TileTextHelper.FormatTile(tileId)}";
+                        txt.text = faceRendered ? string.Empty : $"{markStr}{TileTextHelper.FormatTile(tileId)}";
                         txt.color = isSelected ? Color.yellow : Color.white;
                     }
                     if (badge != null)
                     {
                         badge.SetActive(own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId));
+                        if (badge.activeSelf) badge.transform.SetAsLastSibling();
                     }
                 }
                 else
@@ -1108,15 +1157,19 @@ namespace Mahjong.Unity.Table
                     uint tileId = own.DrawnTileId.Value;
                     bool isSelected = selectedTileId.HasValue && selectedTileId.Value == tileId;
                     bool isMarked = own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId);
+                    bool faceRendered = LocalLiteRunContext.Enabled &&
+                                        TileFaceSprites.Render(_drawnTileButton.transform, tileId, isSelected,
+                                            acceptsPointer: true);
                     if (_drawnTileText != null)
                     {
                         string markStr = isMarked ? "★" : "";
-                        _drawnTileText.text = $"摸牌:{markStr}{TileTextHelper.FormatTile(tileId)}";
+                        _drawnTileText.text = faceRendered ? string.Empty : $"摸牌:{markStr}{TileTextHelper.FormatTile(tileId)}";
                         _drawnTileText.color = isSelected ? Color.yellow : Color.white;
                     }
                     if (_drawnTileMarkBadge != null)
                     {
                         _drawnTileMarkBadge.SetActive(isMarked);
+                        if (isMarked) _drawnTileMarkBadge.transform.SetAsLastSibling();
                     }
                 }
                 else
@@ -1205,7 +1258,14 @@ namespace Mahjong.Unity.Table
             bool discardSelected = _interactionState.Selection.Kind == TableSelectionKind.Action &&
                                    _interactionState.Selection.Action != null &&
                                    _interactionState.Selection.Action.Action == PlayerActionKind.DiscardTile;
-            SetButtonActive(_discardButton, canDiscard && discardSelected);
+            bool canDraw = FindDrawOption(view) != null;
+            // Local play commits an ordinary discard only from the second click
+            // on the same confirmed physical tile. Fixture draw confirmation still
+            // uses this button when the host explicitly offers DrawTile.
+            SetButtonActive(_discardButton,
+                canDraw || (!LocalLiteRunContext.Enabled && canDiscard && discardSelected));
+            if (LocalLiteRunContext.Enabled)
+                SetActionLabel(_discardButton, canDraw ? "摸牌" : "出牌");
             SetButtonActive(_chiButton, canChi);
             SetButtonActive(_ponButton, canPon);
             SetButtonActive(_kanButton, canKan);
@@ -1226,6 +1286,12 @@ namespace Mahjong.Unity.Table
 
         private void RenderCheats(PlayerTableViewState view)
         {
+            if (LocalLiteRunContext.Enabled)
+            {
+                RenderLocalCheats(view);
+                return;
+            }
+
             bool canCheat = view.Identity.IsPrivateAuthorized &&
                             view.Own?.Cheat != null &&
                             view.Own.Control != null &&
@@ -1266,6 +1332,162 @@ namespace Mahjong.Unity.Table
             UpdatePreparationDialog(cheat.Preparation);
         }
 
+        private void RenderLocalCheats(PlayerTableViewState view)
+        {
+            var own = view.Own;
+            var cheat = own?.Cheat;
+            bool visible = view.Identity.IsPrivateAuthorized && cheat != null &&
+                           view.Board.Phase != PlayerGamePhase.RoundEnd && view.Board.Phase != PlayerGamePhase.MatchEnd;
+            bool human = visible && own?.Control?.ControlledByComputer == false && !HasPendingControl();
+            bool ownTurn = view.Board.CurrentSeat == view.Identity.Seat;
+            var sleeve = human ? cheat?.ImmediateSleeveBloom ?? cheat?.OffTurnSleeveBloom : null;
+            var beam = human ? cheat?.BeamSwap : null;
+            bool runtimeArming = cheat?.LifecycleMode == PlayerCheatLifecycleMode.RuntimeArming;
+            if (runtimeArming || !human || (ownTurn && own?.DrawnTileId.HasValue == true)) _sleeveBeforeDraw = false;
+            if (_cheatPanelRoot != null) _cheatPanelRoot.SetActive(visible);
+            if (_cheatPointsText != null)
+                _cheatPointsText.text = visible && cheat != null ? $"出千点数: {cheat.CheatPoints}" : string.Empty;
+
+            if (visible && cheat != null && !string.IsNullOrEmpty(cheat.CheatSkipReason))
+            {
+                if (!string.Equals(_lastDisplayedSkipReason, cheat.CheatSkipReason, StringComparison.Ordinal))
+                {
+                    _lastDisplayedSkipReason = cheat.CheatSkipReason;
+                    UpdateStatusText(FormatSkipReason(cheat.CheatSkipReason));
+                }
+            }
+            else if (cheat != null && string.IsNullOrEmpty(cheat.CheatSkipReason))
+            {
+                _lastDisplayedSkipReason = null;
+            }
+
+            bool hasDecision = human && own?.Decision != null &&
+                !own.Decision.Countdown.IsExpired(_clientClock.MonotonicMilliseconds);
+            bool canStart = hasDecision && sleeve == null && beam == null;
+            bool riichi = view.Seat(view.Identity.Seat)?.Riichi == true;
+            bool canMark = canStart && ownTurn && !riichi &&
+                cheat is { CheatPoints: >= 1, TileMark: { } mark } &&
+                mark.Groups.Count < 3 && mark.SelectableTileIds.Count >= 4 &&
+                (view.Board.Phase == PlayerGamePhase.CheatWindow || view.Board.Phase == PlayerGamePhase.Discard);
+
+            SetLocalCheatButton(_tileMarkButton, visible, canMark, "落汗");
+
+            if (runtimeArming && cheat != null)
+            {
+                bool offerActive = sleeve != null || beam != null;
+                bool canArmOrSwitch = human && !offerActive && cheat.CheatPoints >= 10;
+                bool canDisarm = human && !offerActive;
+                PlayerArmedDrawCheatKind armed = cheat.ArmedCheatKind;
+
+                bool sleeveAvailable = sleeve != null ||
+                    (armed == PlayerArmedDrawCheatKind.SleeveBloom ? canDisarm : canArmOrSwitch);
+                string sleeveLabel = sleeve != null
+                    ? "选择袖牌"
+                    : armed == PlayerArmedDrawCheatKind.SleeveBloom
+                        ? "已预约袖里藏花(点击取消)"
+                        : armed == PlayerArmedDrawCheatKind.BeamSwap
+                            ? "切换袖里藏花"
+                            : "预约袖里藏花";
+                SetLocalCheatButton(_sleeveBloomButton, visible, sleeveAvailable, sleeveLabel);
+
+                bool beamAvailable = beam != null ||
+                    (!riichi && (armed == PlayerArmedDrawCheatKind.BeamSwap ? canDisarm : canArmOrSwitch));
+                string beamLabel = beam != null
+                    ? "选择替换牌"
+                    : riichi
+                        ? "偷梁换柱(立直禁用)"
+                        : armed == PlayerArmedDrawCheatKind.BeamSwap
+                            ? "已预约偷梁换柱(点击取消)"
+                            : armed == PlayerArmedDrawCheatKind.SleeveBloom
+                                ? "切换偷梁换柱"
+                                : "预约偷梁换柱";
+                SetLocalCheatButton(_beamSwapButton, visible, beamAvailable, beamLabel);
+
+                if (beam != null && !string.Equals(_currentBeamOfferId, beam.OfferId, StringComparison.Ordinal))
+                {
+                    _currentBeamOfferId = beam.OfferId;
+                    _selectedBeamHandTile = null;
+                    _selectedBeamCandidate = null;
+                    if (_beamSwapDialog != null) _beamSwapDialog.SetActive(true);
+                }
+            }
+            else
+            {
+                // A draw clears LastDiscard. The rivers and melds still distinguish a normal
+                // or replacement draw from the dealer's extra tile after the initial deal.
+                bool canUseDrawTrick = canStart && ownTurn && own?.DrawnTileId.HasValue == true &&
+                    view.Board.Phase == PlayerGamePhase.CheatWindow &&
+                    HasDiscardOrMeld(view);
+                bool canStartSleeve = human && sleeve == null && beam == null &&
+                    cheat is { CheatPoints: >= 10, SleeveBloomReservation: null };
+                bool canPreselect = canStartSleeve && CanPreselectSleeve(view) && !HasOffTurnSleeveDecision(view);
+                bool canActivateSleeve = canStartSleeve && (canUseDrawTrick || hasDecision && HasOffTurnSleeveDecision(view));
+                bool canActivateBeam = canUseDrawTrick && !riichi && cheat?.CheatPoints >= 10;
+
+                SetLocalCheatButton(_sleeveBloomButton, visible, sleeve != null || canPreselect || canActivateSleeve,
+                    sleeve != null ? "选择袖牌" : _sleeveBeforeDraw ? "取消袖里藏花" : canPreselect ? "预选袖里藏花" : "袖里藏花");
+                SetLocalCheatButton(_beamSwapButton, visible, beam != null || canActivateBeam,
+                    beam != null ? "选择替换牌" : "偷梁换柱");
+            }
+
+            SetButtonActive(_preparationButton, false);
+            if (!canMark && _tileMarkDialog?.activeSelf == true) CloseTileMarkDialog();
+            if (sleeve != null && _sleeveBloomDialog != null)
+            {
+                _currentSleeveOfferId = sleeve.OfferId;
+                _sleeveBloomDialog.SetActive(true);
+            }
+            UpdateSleeveBloomDialog(sleeve);
+            UpdateBeamSwapDialog(beam);
+        }
+
+        private static void SetLocalCheatButton(Button? button, bool visible, bool available, string label)
+        {
+            if (button == null) return;
+            button.gameObject.SetActive(visible);
+            button.interactable = visible && available;
+            SetActionLabel(button, label);
+        }
+
+        private static bool HasDiscardOrMeld(PlayerTableViewState view)
+        {
+            foreach (PlayerSeatState seat in view.Seats)
+            {
+                if (seat.Discards.Count > 0 || seat.Melds.Count > 0) return true;
+            }
+            return false;
+        }
+
+        private static bool HasOffTurnSleeveDecision(PlayerTableViewState view) =>
+            view.Board.CurrentSeat != view.Identity.Seat && view.Own?.Decision != null &&
+            !string.IsNullOrEmpty(view.Own.Cheat?.WindowId);
+
+        private static PlayerLegalActionState? FindDrawOption(PlayerTableViewState view)
+        {
+            if (!LocalLiteRunContext.Enabled || view.Board.CurrentSeat != view.Identity.Seat ||
+                (view.Board.Phase != PlayerGamePhase.Draw && view.Board.Phase != PlayerGamePhase.KanDraw) ||
+                view.Own?.Decision == null)
+                return null;
+
+            foreach (PlayerLegalActionState choice in view.Own.Decision.Candidates)
+                if (choice.Action == PlayerActionKind.DrawTile) return choice;
+            return null;
+        }
+
+        private static bool CanPreselectSleeve(PlayerTableViewState view) =>
+            view.Own?.Cheat != null &&
+            (FindDrawOption(view) != null ||
+             (view.Seat(view.Identity.Seat)?.Riichi == true &&
+              view.Board.CurrentSeat != view.Identity.Seat &&
+              (view.Board.Phase == PlayerGamePhase.CheatWindow || view.Board.Phase == PlayerGamePhase.Discard ||
+               view.Board.Phase == PlayerGamePhase.ResponseWindow)));
+
+        private static void SetActionLabel(Button? button, string value)
+        {
+            TMP_Text? label = button != null ? button.GetComponentInChildren<TMP_Text>(true) : null;
+            if (label != null && label.text != value) label.text = value;
+        }
+
         private void RenderSettlementNavigation(PlayerTableViewState view)
         {
             bool isRoundEnd = view.Board.Phase == PlayerGamePhase.RoundEnd;
@@ -1273,7 +1495,7 @@ namespace Mahjong.Unity.Table
 
             if (_nextRoundButton != null)
             {
-                _nextRoundButton.gameObject.SetActive(isRoundEnd && !isMatchFinished);
+            _nextRoundButton.gameObject.SetActive(!LocalLiteRunContext.Enabled && isRoundEnd && !isMatchFinished);
             }
 
             if (_viewSettlementButton != null)
@@ -1486,6 +1708,8 @@ namespace Mahjong.Unity.Table
             if (_cancelSleeveButton != null)
                 _cancelSleeveButton.onClick.AddListener(CloseSleeveBloomDialog);
 
+            EnsureSleeveThirdButton();
+
             for (int b = 0; b < _beamSlotButtons.Length; b++)
             {
                 int slotIndex = b;
@@ -1512,6 +1736,54 @@ namespace Mahjong.Unity.Table
                 _cancelPreparationButton.onClick.AddListener(ClosePreparationDialog);
         }
 
+        private void EnsureHandSortButton()
+        {
+            if (!LocalLiteRunContext.Enabled || _handSortButton != null ||
+                _ownHandPanelRoot == null || _cancelSelectionButton == null) return;
+            _handSortButton = Instantiate(_cancelSelectionButton, _ownHandPanelRoot.transform);
+            _handSortButton.name = "LocalLiteHandSortButton";
+            _handSortButton.onClick.RemoveAllListeners();
+            _handSortButton.onClick.AddListener(OnHandSortClicked);
+            RectTransform rect = _handSortButton.GetComponent<RectTransform>();
+            rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0.5f);
+            rect.anchoredPosition = new Vector2(535f, 0f);
+            rect.sizeDelta = new Vector2(100f, 54f);
+            // The cancel template can already be disabled when the table binds before Start.
+            SetButtonActive(_handSortButton, true);
+            UpdateHandSortLabel();
+        }
+
+        public void OnHandSortClicked()
+        {
+            if (_handSortButton == null || !ConsumeInputLifecycle(_handSortButton.gameObject)) return;
+            _autoSortHand = !_autoSortHand;
+            if (Application.platform == RuntimePlatform.WindowsPlayer)
+            {
+                PlayerPrefs.SetInt(AutoSortHandPreferenceKey, _autoSortHand ? 1 : 0);
+                PlayerPrefs.Save();
+            }
+            ResetLiteDoubleClick();
+            UpdateHandSortLabel();
+            if (_latestView != null) RenderOwnHand(_latestView);
+        }
+
+        private void UpdateHandSortLabel() =>
+            SetActionLabel(_handSortButton, _autoSortHand ? "理牌：开" : "理牌：关");
+
+        private bool TryGetDisplayedClosedTile(int index, out uint tileId)
+        {
+            tileId = 0;
+            if (index < 0 || index >= _displayedClosedTiles.Count || _latestView?.Own == null) return false;
+            uint displayed = _displayedClosedTiles[index];
+            for (int i = 0; i < _latestView.Own.ClosedTiles.Count; i++)
+            {
+                if (_latestView.Own.ClosedTiles[i] != displayed) continue;
+                tileId = displayed;
+                return true;
+            }
+            return false;
+        }
+
         private void WireControlButtons()
         {
             if (_claimControlButton != null)
@@ -1529,40 +1801,34 @@ namespace Mahjong.Unity.Table
 
         public void OnHandTileClicked(int index)
         {
-            if (!ConsumeInputLifecycle(_handTileButtons != null && index < _handTileButtons.Length ? _handTileButtons[index]?.gameObject : null)) return;
+            if (index < 0 || index >= _handTileButtons.Length ||
+                !ConsumeInputLifecycle(_handTileButtons[index]?.gameObject)) return;
             if (_latestView == null || _latestView.Own == null) return;
+            if (!TryGetDisplayedClosedTile(index, out uint tileId)) return;
 
             if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
             {
-                if (index < _latestView.Own.ClosedTiles.Count)
-                {
-                    uint tileId = _latestView.Own.ClosedTiles[index];
-                    _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
-                    _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
-                    _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
-                    ToggleTileMarkTile(tileId);
-                }
+                ResetLiteDoubleClick();
+                _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
+                _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
+                _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
+                ToggleTileMarkTile(tileId);
                 return;
             }
 
             if (_beamSwapDialog != null && _beamSwapDialog.activeSelf)
             {
-                if (index < _latestView.Own.ClosedTiles.Count)
-                {
-                    _selectedBeamHandTile = _latestView.Own.ClosedTiles[index];
-                    UpdateBeamSwapStatus();
-                }
+                ResetLiteDoubleClick();
+                _selectedBeamHandTile = tileId;
+                UpdateBeamSwapStatus();
                 return;
             }
 
-            if (index < _latestView.Own.ClosedTiles.Count)
+            if (TrySelectConfirmedDiscardTile(tileId))
             {
-                uint tileId = _latestView.Own.ClosedTiles[index];
-                if (TrySelectConfirmedDiscardTile(tileId))
-                {
-                    RenderOwnHand(_latestView);
-                    RenderActionButtons(_latestView);
-                }
+                RenderOwnHand(_latestView);
+                RenderActionButtons(_latestView);
+                MaybeSubmitLiteDoubleClick(tileId);
             }
         }
 
@@ -1629,6 +1895,7 @@ namespace Mahjong.Unity.Table
 
             if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
             {
+                ResetLiteDoubleClick();
                 _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
                 _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
                 _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
@@ -1638,6 +1905,7 @@ namespace Mahjong.Unity.Table
 
             if (_beamSwapDialog != null && _beamSwapDialog.activeSelf)
             {
+                ResetLiteDoubleClick();
                 _selectedBeamHandTile = tileId;
                 UpdateBeamSwapStatus();
                 return;
@@ -1647,12 +1915,34 @@ namespace Mahjong.Unity.Table
             {
                 RenderOwnHand(_latestView);
                 RenderActionButtons(_latestView);
+                MaybeSubmitLiteDoubleClick(tileId);
             }
+        }
+
+        private void MaybeSubmitLiteDoubleClick(uint tileId)
+        {
+            if (!LocalLiteRunContext.Enabled || _latestView?.Own?.Decision == null) return;
+            string decisionId = _latestView.Own.Decision.DecisionId;
+            float now = Time.unscaledTime;
+            bool secondClick = _lastLiteClickedTile == tileId &&
+                               string.Equals(_lastLiteClickDecisionId, decisionId, StringComparison.Ordinal) &&
+                               now >= _lastLiteClickAt && now - _lastLiteClickAt <= 0.38f;
+            _lastLiteClickedTile = secondClick ? null : tileId;
+            _lastLiteClickDecisionId = secondClick ? null : decisionId;
+            _lastLiteClickAt = now;
+            if (secondClick) SubmitCurrentAction();
+        }
+
+        private void ResetLiteDoubleClick()
+        {
+            _lastLiteClickedTile = null;
+            _lastLiteClickDecisionId = null;
         }
 
         public void OnCancelSelectionClicked()
         {
             if (!ConsumeInputLifecycle(_cancelSelectionButton?.gameObject)) return;
+            ResetLiteDoubleClick();
             _interactionState.ClearSelection();
             if (_latestView != null)
             {
@@ -1664,14 +1954,32 @@ namespace Mahjong.Unity.Table
         public void OnDiscardButtonClicked()
         {
             if (!ConsumeInputLifecycle(_discardButton?.gameObject)) return;
+            if (LocalLiteRunContext.Enabled && (_latestView == null || FindDrawOption(_latestView) == null))
+                return;
+            SubmitCurrentAction();
+        }
+
+        private void SubmitCurrentAction()
+        {
             if (_latestView == null) return;
 
             var ownerContext = BuildOwnerContext();
             if (ownerContext == null) return;
 
-            var outcome = _interactionState.BuildIntent(TableIntentKind.SubmitAction, ownerContext);
+            TableIntentKind intent = TableIntentKind.SubmitAction;
+            PlayerLegalActionState? draw = FindDrawOption(_latestView);
+            if (draw != null)
+            {
+                if (_sleeveBeforeDraw)
+                    intent = TableIntentKind.SubmitSleeveBloom;
+                else if (!_interactionState.SelectAction(draw).Accepted)
+                    return;
+            }
+
+            var outcome = _interactionState.BuildIntent(intent, ownerContext);
             if (outcome.Accepted && outcome.Intent != null)
             {
+                if (draw != null) _sleeveBeforeDraw = false;
                 SubmitIntentAsync(outcome.Intent);
             }
             else
@@ -1943,6 +2251,29 @@ namespace Mahjong.Unity.Table
             if (cheat == null) return;
 
             var sleeve = cheat.ImmediateSleeveBloom ?? cheat.OffTurnSleeveBloom;
+            if (cheat.LifecycleMode == PlayerCheatLifecycleMode.RuntimeArming && sleeve == null)
+            {
+                if (cheat.BeamSwap != null)
+                {
+                    UpdateStatusText("请先完成当前偷梁换柱选择");
+                    return;
+                }
+
+                PlayerArmedDrawCheatKind next = cheat.ArmedCheatKind == PlayerArmedDrawCheatKind.SleeveBloom
+                    ? PlayerArmedDrawCheatKind.None
+                    : PlayerArmedDrawCheatKind.SleeveBloom;
+                SubmitArmDrawCheat(next);
+                return;
+            }
+
+            if (LocalLiteRunContext.Enabled && sleeve == null && _latestView != null &&
+                CanPreselectSleeve(_latestView) && !HasOffTurnSleeveDecision(_latestView))
+            {
+                _sleeveBeforeDraw = !_sleeveBeforeDraw;
+                RenderCheats(_latestView);
+                return;
+            }
+
             if (sleeve == null)
             {
                 var ownerContext = BuildOwnerContext();
@@ -1978,9 +2309,19 @@ namespace Mahjong.Unity.Table
 
             if (_sleeveTileDisplayText != null)
             {
-                string first = sleeve.FirstTileId.HasValue ? TileTextHelper.FormatTile(sleeve.FirstTileId.Value) : "无";
-                string second = sleeve.SecondTileId.HasValue ? TileTextHelper.FormatTile(sleeve.SecondTileId.Value) : "无";
-                _sleeveTileDisplayText.text = $"袖牌1: {first} | 袖牌2: {second}";
+                string first = FormatSleeveOptionText(sleeve.FirstTileId, sleeve.FirstCanTsumo, sleeve.FirstCanClosedKan);
+                string second = FormatSleeveOptionText(sleeve.SecondTileId, sleeve.SecondCanTsumo, sleeve.SecondCanClosedKan);
+                string third = sleeve.ThirdTileId.HasValue
+                    ? " | 候选3: " + FormatSleeveOptionText(sleeve.ThirdTileId, sleeve.ThirdCanTsumo, sleeve.ThirdCanClosedKan)
+                    : string.Empty;
+                _sleeveTileDisplayText.text = $"候选1: {first} | 候选2: {second}{third}";
+            }
+            SetSleeveChoiceButtonLabel(_sleeveStoreButton, sleeve.FirstTileId, "候选1", sleeve.FirstCanTsumo, sleeve.FirstCanClosedKan);
+            SetSleeveChoiceButtonLabel(_sleeveSwapButton, sleeve.SecondTileId, "候选2", sleeve.SecondCanTsumo, sleeve.SecondCanClosedKan);
+            if (_sleeveThirdButton != null)
+            {
+                _sleeveThirdButton.gameObject.SetActive(sleeve.ThirdTileId.HasValue);
+                SetSleeveChoiceButtonLabel(_sleeveThirdButton, sleeve.ThirdTileId, "候选3", sleeve.ThirdCanTsumo, sleeve.ThirdCanClosedKan);
             }
 
             if (_sleeveBloomStatusText != null)
@@ -1997,7 +2338,9 @@ namespace Mahjong.Unity.Table
 
         public void OnSleeveChoiceClicked(string choice)
         {
-            var enumChoice = string.Equals(choice, "SWAP", StringComparison.OrdinalIgnoreCase) ||
+            var enumChoice = string.Equals(choice, "THIRD", StringComparison.OrdinalIgnoreCase)
+                ? SleeveBloomChoice.Third
+                : string.Equals(choice, "SWAP", StringComparison.OrdinalIgnoreCase) ||
                              string.Equals(choice, "SECOND", StringComparison.OrdinalIgnoreCase)
                 ? SleeveBloomChoice.Second
                 : SleeveBloomChoice.First;
@@ -2006,7 +2349,13 @@ namespace Mahjong.Unity.Table
 
         public void OnSleeveChoiceClicked(SleeveBloomChoice choice)
         {
-            GameObject? btnTarget = choice == SleeveBloomChoice.First ? _sleeveStoreButton?.gameObject : _sleeveSwapButton?.gameObject;
+            GameObject? btnTarget = choice switch
+            {
+                SleeveBloomChoice.First => _sleeveStoreButton?.gameObject,
+                SleeveBloomChoice.Second => _sleeveSwapButton?.gameObject,
+                SleeveBloomChoice.Third => _sleeveThirdButton?.gameObject,
+                _ => null
+            };
             if (!ConsumeInputLifecycle(btnTarget)) return;
             var cheat = _latestView?.Own?.Cheat;
             var sleeve = cheat?.ImmediateSleeveBloom ?? cheat?.OffTurnSleeveBloom;
@@ -2056,9 +2405,19 @@ namespace Mahjong.Unity.Table
 
             if (_sleeveTileDisplayText != null && _sleeveBloomDialog != null && _sleeveBloomDialog.activeSelf)
             {
-                string first = sleeve.FirstTileId.HasValue ? TileTextHelper.FormatTile(sleeve.FirstTileId.Value) : "无";
-                string second = sleeve.SecondTileId.HasValue ? TileTextHelper.FormatTile(sleeve.SecondTileId.Value) : "无";
-                _sleeveTileDisplayText.text = $"袖牌1: {first} | 袖牌2: {second}";
+                string first = FormatSleeveOptionText(sleeve.FirstTileId, sleeve.FirstCanTsumo, sleeve.FirstCanClosedKan);
+                string second = FormatSleeveOptionText(sleeve.SecondTileId, sleeve.SecondCanTsumo, sleeve.SecondCanClosedKan);
+                string third = sleeve.ThirdTileId.HasValue
+                    ? " | 候选3: " + FormatSleeveOptionText(sleeve.ThirdTileId, sleeve.ThirdCanTsumo, sleeve.ThirdCanClosedKan)
+                    : string.Empty;
+                _sleeveTileDisplayText.text = $"候选1: {first} | 候选2: {second}{third}";
+                SetSleeveChoiceButtonLabel(_sleeveStoreButton, sleeve.FirstTileId, "候选1", sleeve.FirstCanTsumo, sleeve.FirstCanClosedKan);
+                SetSleeveChoiceButtonLabel(_sleeveSwapButton, sleeve.SecondTileId, "候选2", sleeve.SecondCanTsumo, sleeve.SecondCanClosedKan);
+                if (_sleeveThirdButton != null)
+                {
+                    _sleeveThirdButton.gameObject.SetActive(sleeve.ThirdTileId.HasValue);
+                    SetSleeveChoiceButtonLabel(_sleeveThirdButton, sleeve.ThirdTileId, "候选3", sleeve.ThirdCanTsumo, sleeve.ThirdCanClosedKan);
+                }
             }
 
             if (_sleeveBloomStatusText != null && _sleeveBloomDialog != null && _sleeveBloomDialog.activeSelf)
@@ -2067,11 +2426,91 @@ namespace Mahjong.Unity.Table
             }
         }
 
+        private void EnsureSleeveThirdButton()
+        {
+            if (_sleeveBloomDialog != null)
+            {
+                RectTransform? dialogRect = _sleeveBloomDialog.GetComponent<RectTransform>();
+                if (dialogRect != null && dialogRect.sizeDelta.y < 240f)
+                {
+                    dialogRect.sizeDelta = new Vector2(dialogRect.sizeDelta.x, 240f);
+                }
+            }
+            if (_sleeveThirdButton != null || _sleeveSwapButton == null) return;
+            _sleeveThirdButton = Instantiate(_sleeveSwapButton, _sleeveSwapButton.transform.parent);
+            _sleeveThirdButton.name = "SleeveBloomCandidate3";
+            _sleeveThirdButton.onClick.RemoveAllListeners();
+            _sleeveThirdButton.onClick.AddListener(() => OnSleeveChoiceClicked(SleeveBloomChoice.Third));
+            RectTransform rect = _sleeveThirdButton.GetComponent<RectTransform>();
+            RectTransform source = _sleeveSwapButton.GetComponent<RectTransform>();
+            if (rect != null && source != null) rect.anchoredPosition = source.anchoredPosition + new Vector2(0f, -46f);
+            _sleeveThirdButton.gameObject.SetActive(false);
+        }
+
+        private static string FormatSleeveOptionText(uint? tileId, bool canTsumo, bool canClosedKan)
+        {
+            if (!tileId.HasValue) return "无";
+            string text = TileTextHelper.FormatTile(tileId.Value);
+            if (canTsumo) text += "[自摸]";
+            if (canClosedKan) text += "[暗杠]";
+            return text;
+        }
+
+        private static void SetSleeveChoiceButtonLabel(
+            Button? button,
+            uint? tileId,
+            string prefix,
+            bool canTsumo = false,
+            bool canClosedKan = false)
+        {
+            if (button == null || !tileId.HasValue) return;
+            TextMeshProUGUI? label = button.GetComponentInChildren<TextMeshProUGUI>();
+            if (label != null) label.text = prefix + ": " + FormatSleeveOptionText(tileId, canTsumo, canClosedKan);
+        }
+
+        private void SubmitArmDrawCheat(PlayerArmedDrawCheatKind kind)
+        {
+            var ownerContext = BuildOwnerContext();
+            if (ownerContext == null) return;
+
+            var selectOutcome = _interactionState.SelectArmDrawCheat(kind);
+            if (!selectOutcome.Accepted)
+            {
+                UpdateStatusText($"千术预约操作失败: {FormatRejection(selectOutcome.Code)}");
+                return;
+            }
+
+            var outcome = _interactionState.BuildIntent(TableIntentKind.ArmDrawCheat, ownerContext);
+            if (outcome.Accepted && outcome.Intent != null)
+            {
+                SubmitIntentAsync(outcome.Intent);
+            }
+            else
+            {
+                UpdateStatusText($"千术预约无法提交: {FormatRejection(outcome.Code)}");
+            }
+        }
+
         public void OpenBeamSwapDialog()
         {
             if (!ConsumeInputLifecycle(_beamSwapButton?.gameObject)) return;
             var cheat = _latestView?.Own?.Cheat;
             if (cheat == null) return;
+
+            if (cheat.LifecycleMode == PlayerCheatLifecycleMode.RuntimeArming && cheat.BeamSwap == null)
+            {
+                if (cheat.ImmediateSleeveBloom != null || cheat.OffTurnSleeveBloom != null)
+                {
+                    UpdateStatusText("请先完成当前袖里藏花选择");
+                    return;
+                }
+
+                PlayerArmedDrawCheatKind next = cheat.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap
+                    ? PlayerArmedDrawCheatKind.None
+                    : PlayerArmedDrawCheatKind.BeamSwap;
+                SubmitArmDrawCheat(next);
+                return;
+            }
 
             if (cheat.BeamSwap == null)
             {
@@ -2202,7 +2641,9 @@ namespace Mahjong.Unity.Table
             if (_beamSwapStatusText != null)
             {
                 string handStr = _selectedBeamHandTile.HasValue ? TileTextHelper.FormatTile(_selectedBeamHandTile.Value) : "未选";
-                string slotStr = _selectedBeamCandidate != null ? $"槽位{_selectedBeamCandidate.SlotIndex}" : "未选";
+                string slotStr = _selectedBeamCandidate != null
+                    ? TileTextHelper.FormatBeamSwapSlotKind(_selectedBeamCandidate.SlotKind, _selectedBeamCandidate.SlotIndex)
+                    : "未选";
                 _beamSwapStatusText.text = $"手牌: {handStr} ◀ 交换 ▶ 目标: {slotStr}";
             }
 
@@ -2438,7 +2879,19 @@ namespace Mahjong.Unity.Table
         public void OnBackButtonClicked()
         {
             if (!ConsumeInputLifecycle(_backButton?.gameObject)) return;
+            if (LocalLiteRunContext.Enabled)
+            {
+                _ = ReturnLiteToMenuAsync();
+                return;
+            }
             _navigation?.BackToMenu();
+        }
+
+        private async Task ReturnLiteToMenuAsync()
+        {
+            if (_navigation is not ILocalLiteNavigation lite) return;
+            bool returned = await lite.ReturnToMenuLiteAsync();
+            if (!returned) UpdateStatusText("旧局未能安全关闭；新局已阻止启动。请保留本次数据与记录后退出。");
         }
 
         public void OnViewSettlementClicked()
@@ -2586,19 +3039,31 @@ namespace Mahjong.Unity.Table
 
         private void UpdateCountdown()
         {
-            var cd = _latestView?.Own?.Decision?.Countdown ?? (_latestView != null ? _latestView.Clock(_latestView.Identity.Seat)?.DecisionDeadline : null);
-            if (cd != null && _turnCountdownText != null)
+            if (_turnCountdownText == null) return;
+
+            var view = _latestView;
+            var countdown = view?.Own?.Decision?.Countdown;
+            var clock = view?.Clock(view.Identity.Seat);
+            if (countdown == null)
             {
-                long totalMs = cd.RemainingMilliseconds(_clientClock.MonotonicMilliseconds);
-                float sec = Mathf.Max(0f, totalMs / 1000f);
-                _turnCountdownText.text = $"思考时间: {sec:F1}秒";
-                _turnCountdownText.color = sec <= 3.0f ? Color.red : Color.green;
-            }
-            else if (_turnCountdownText != null)
-            {
-                _turnCountdownText.text = "思考时间: -";
+                _turnCountdownText.text = "思考时间 -";
                 _turnCountdownText.color = Color.white;
+                return;
             }
+
+            long totalMs = countdown.RemainingMilliseconds(_clientClock.MonotonicMilliseconds);
+            if (clock != null && clock.DecisionSeat == clock.Seat && clock.DecisionDeadline != null)
+            {
+                // The clock projection carries the reserve before this decision's time is charged.
+                long reserveMs = Math.Min(totalMs, clock.ReserveRemainingMilliseconds);
+                long turnMs = totalMs - reserveMs;
+                _turnCountdownText.text = $"本回合 {turnMs / 1000f:F1}秒  |  本局储备 {reserveMs / 1000f:F1}秒";
+            }
+            else
+            {
+                _turnCountdownText.text = $"思考时间 {totalMs / 1000f:F1}秒";
+            }
+            _turnCountdownText.color = totalMs <= 3_000L ? Color.red : Color.green;
         }
 
         private void UpdateAnimationBanner()
@@ -2676,6 +3141,7 @@ namespace Mahjong.Unity.Table
                 CommandKind.SubmitSleeveBloomOffTurnChoice => "鸣牌袖牌调换",
                 CommandKind.SubmitBeamSwap => "发动偷梁换柱",
                 CommandKind.SubmitBeamSwapChoice => "偷梁换柱调换",
+                CommandKind.ArmDrawCheat => "预约千术",
                 CommandKind.SubmitShufflePlan => "码牌准备计划",
                 CommandKind.NextRound => "进入下一局",
                 CommandKind.ClaimControl => "收回控制权",
@@ -2713,11 +3179,32 @@ namespace Mahjong.Unity.Table
                 "RULE_VIOLATION" => "规则判定不符",
                 "NOT_YOUR_TURN" => "非自家摸打轮次",
                 "DECISION_EXPIRED" => "出牌思考超时",
-                "INSUFFICIENT_CHEAT_POINTS" => "千术点数不足",
+                "DEAL_EXTRA_DRAW" => "庄家发牌时的第十四张牌不能发动这项千术",
+                "CHEAT_ALREADY_USED_THIS_TURN" => "本次摸牌已经发动过千术",
+                "INSUFFICIENT_CHEAT_POINTS" or "CHEAT_INSUFFICIENT_FUNDS" => "千术点数不足",
                 "INVALID_TARGET" => "目标对象无效",
                 "CONCURRENCY_CONFLICT" => "操作时序冲突",
                 "ALREADY_PROCESSED" => "已处理过相同操作",
+                "STALE_ARM_REVISION" => "预约版本已过期，请以最新状态为准",
+                "TARGET_DRAW_ALREADY_COMMITTED" => "目标摸牌已完成，请重新预约",
+                "RIICHI_LOCKED" => "立直后不可使用此操作",
+                "CHEAT_OFFER_PENDING" => "请先完成当前千术候选选择",
+                "NO_CANDIDATE" or "NO_WALL_CANDIDATE" => "当前无合法候选，已免扣费解除",
                 _ => "服务器未批准此操作"
+            };
+        }
+
+        private static string FormatSkipReason(string skipReason)
+        {
+            return skipReason switch
+            {
+                "FREE_SKIP_NO_CANDIDATE" => "当前摸牌无合法候选，千术预约已免费解除",
+                "FREE_SKIP_INSUFFICIENT_FUNDS" => "千术点数不足10点，预约已免费解除",
+                "FREE_SKIP_RIICHI_LOCKED" => "立直后偷梁换柱预约已免费解除",
+                "FREE_SKIP_NOT_EXECUTED" => "未触发实际取牌，预约已免费解除",
+                "CANCELLED_ON_FOUR_KANS" => "四杠散了流局，预约已解除且未扣费",
+                "CANCELLED_ON_TAKEOVER" => "托管切换，已自动取消未触发的千术预约",
+                _ => "千术预约已免费解除"
             };
         }
 
@@ -2774,6 +3261,7 @@ namespace Mahjong.Unity.Table
 
         public void ScrubPrivateDisplay()
         {
+            _displayedClosedTiles.Clear();
             if (_handTileButtons != null)
             {
                 for (int i = 0; i < _handTileButtons.Length; i++)
@@ -2833,7 +3321,9 @@ namespace Mahjong.Unity.Table
             _lastDecisionId = null;
             _lastControlEpoch = null;
             _lastRoundId = null;
+            _sleeveBeforeDraw = false;
             _lastOwnerEpoch = null;
+            _lastDisplayedSkipReason = null;
             SetControlButtons(visible: false, claimInteractable: false, releaseInteractable: false);
             SetControlStatus(string.Empty);
 
@@ -2878,6 +3368,8 @@ namespace Mahjong.Unity.Table
         [SerializeField] private TextMeshProUGUI? _discardsText;
         [SerializeField] private TextMeshProUGUI? _meldsText;
         [SerializeField] private TextMeshProUGUI? _ankanText;
+        private GameObject? _riverImagesRoot;
+        private readonly List<Image> _riverTileImages = new List<Image>();
 
         public GameObject? Root => _root;
         public TextMeshProUGUI? SeatNameText => _seatNameText;
@@ -2906,6 +3398,8 @@ namespace Mahjong.Unity.Table
             _discardsText = discardsText;
             _meldsText = meldsText;
             _ankanText = ankanText;
+            _riverImagesRoot = null;
+            _riverTileImages.Clear();
         }
 
         public void Clear()
@@ -2917,6 +3411,7 @@ namespace Mahjong.Unity.Table
             if (_discardsText != null) _discardsText.text = string.Empty;
             if (_meldsText != null) _meldsText.text = string.Empty;
             if (_ankanText != null) _ankanText.text = string.Empty;
+            if (_riverImagesRoot != null) _riverImagesRoot.SetActive(false);
         }
 
         public void RenderSeat(PlayerSeatState seat, PlayerTableViewState view, bool isOwnSeat)
@@ -2944,6 +3439,72 @@ namespace Mahjong.Unity.Table
             {
                 UpdateOpponentSeat(seat, seatLabel, isCurrentTurn, isDealer, scorePoints);
             }
+            if (LocalLiteRunContext.Enabled && RenderRiverImages(seat))
+            {
+                if (_discardsText != null) _discardsText.text = string.Empty;
+            }
+        }
+
+        private bool RenderRiverImages(PlayerSeatState seat)
+        {
+            if (_root == null) return false;
+            bool side = seat.Seat == 1 || seat.Seat == 3;
+            int columns = side ? 4 : 9;
+            float width = side ? 25f : 30f;
+            float height = side ? 33f : 40f;
+            float gap = 2f;
+            Vector2 size = side ? new Vector2(108f, 208f) : new Vector2(286f, 126f);
+            Vector2 offset = seat.Seat switch
+            {
+                0 => new Vector2(0f, 105f),
+                1 => new Vector2(-225f, 0f),
+                2 => new Vector2(0f, -105f),
+                _ => new Vector2(225f, 0f)
+            };
+            if (_riverImagesRoot == null)
+            {
+                _riverImagesRoot = new GameObject("SeatRiverImages", typeof(RectTransform));
+                _riverImagesRoot.transform.SetParent(_root.transform, false);
+            }
+            RectTransform rootRect = (RectTransform)_riverImagesRoot.transform;
+            rootRect.anchorMin = rootRect.anchorMax = new Vector2(0.5f, 0.5f);
+            rootRect.pivot = new Vector2(0.5f, 0.5f);
+            rootRect.anchoredPosition = offset;
+            rootRect.sizeDelta = size;
+            IReadOnlyList<PlayerDiscardState> discards = seat.Discards;
+            for (int i = 0; i < discards.Count; i++)
+            {
+                Sprite? sprite = TileFaceSprites.Get(discards[i].TileId);
+                if (sprite == null)
+                {
+                    _riverImagesRoot.SetActive(false);
+                    return false;
+                }
+                if (i >= _riverTileImages.Count)
+                {
+                    var tile = new GameObject("RiverTile_" + i, typeof(RectTransform), typeof(Image));
+                    tile.transform.SetParent(rootRect, false);
+                    _riverTileImages.Add(tile.GetComponent<Image>());
+                }
+                Image image = _riverTileImages[i];
+                image.sprite = sprite;
+                image.preserveAspect = true;
+                image.raycastTarget = false;
+                image.color = discards[i].RiichiDiscard
+                    ? new Color(1f, 0.89f, 0.42f)
+                    : discards[i].Tsumogiri ? new Color(0.83f, 0.86f, 0.9f) : Color.white;
+                RectTransform tileRect = (RectTransform)image.transform;
+                tileRect.anchorMin = tileRect.anchorMax = new Vector2(0f, 1f);
+                tileRect.pivot = new Vector2(0f, 1f);
+                tileRect.sizeDelta = new Vector2(width, height);
+                tileRect.anchoredPosition = new Vector2(
+                    (i % columns) * (width + gap), -(i / columns) * (height + gap));
+                image.gameObject.SetActive(true);
+            }
+            for (int i = discards.Count; i < _riverTileImages.Count; i++)
+                _riverTileImages[i].gameObject.SetActive(false);
+            _riverImagesRoot.SetActive(discards.Count > 0);
+            return true;
         }
 
         public void UpdateOpponentSeat(
@@ -2956,7 +3517,7 @@ namespace Mahjong.Unity.Table
             if (_seatNameText != null)
             {
                 string dealer = isDealer ? " [庄]" : "";
-                string turn = isCurrentTurn ? " ◀" : "";
+                string turn = isCurrentTurn ? " >" : "";
                 _seatNameText.text = $"{seatLabel}{dealer}{turn}";
             }
 
@@ -3110,6 +3671,67 @@ namespace Mahjong.Unity.Table
                 sb.Append($"[{kind}:{tiles}] ");
             }
             return sb.ToString().TrimEnd();
+        }
+    }
+
+    internal static class TileFaceSprites
+    {
+        private static readonly Dictionary<string, Sprite> Cache = new Dictionary<string, Sprite>(StringComparer.Ordinal);
+
+        internal static string? ResourceName(uint tileId)
+        {
+            if (tileId > 135) return null;
+            if (tileId == 19) return "man5r";
+            if (tileId == 55) return "sou5r";
+            if (tileId == 91) return "pin5r";
+            int kind = (int)(tileId / 4);
+            if (kind < 9) return "man" + (kind + 1);
+            if (kind < 18) return "sou" + (kind - 8);
+            if (kind < 27) return "pin" + (kind - 17);
+            if (kind < 31) return "wind" + (kind - 26);
+            return "dragon" + (kind - 30);
+        }
+
+        internal static Sprite? Get(uint tileId)
+        {
+            string? name = ResourceName(tileId);
+            if (name == null) return null;
+            if (Cache.TryGetValue(name, out Sprite cached)) return cached;
+            Sprite? sprite = Resources.Load<Sprite>("TileFaces/" + name);
+            if (sprite == null) return null;
+            Cache.Add(name, sprite);
+            return sprite;
+        }
+
+        internal static bool Render(Transform parent, uint tileId, bool highlighted = false, bool acceptsPointer = false)
+        {
+            Sprite? sprite = Get(tileId);
+            if (sprite == null) return false;
+            Transform? existing = parent.Find("TileFaceImage");
+            GameObject face = existing != null ? existing.gameObject :
+                new GameObject("TileFaceImage", typeof(RectTransform), typeof(Image));
+            if (existing == null) face.transform.SetParent(parent, false);
+            RectTransform rect = (RectTransform)face.transform;
+            rect.anchorMin = Vector2.zero;
+            rect.anchorMax = Vector2.one;
+            rect.offsetMin = new Vector2(3f, 3f);
+            rect.offsetMax = new Vector2(-3f, -3f);
+            Image image = face.GetComponent<Image>();
+            image.sprite = sprite;
+            image.preserveAspect = true;
+            // The hand's text graphic stops receiving hits when its text is cleared.
+            // Its face forwards pointer events to the Button on the parent.
+            image.raycastTarget = acceptsPointer;
+            image.color = highlighted ? new Color(1f, 0.92f, 0.38f) : Color.white;
+            face.SetActive(true);
+            face.transform.SetAsLastSibling();
+            return true;
+        }
+
+        internal static void Hide(Transform parent)
+        {
+            Transform? face = parent.Find("TileFaceImage");
+            if (face != null) face.gameObject.SetActive(false);
         }
     }
 

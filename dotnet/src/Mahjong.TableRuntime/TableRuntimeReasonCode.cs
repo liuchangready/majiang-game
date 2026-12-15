@@ -199,6 +199,12 @@ namespace Mahjong.TableRuntime
                     return "CHEAT_LEDGER_OVERFLOW";
                 case Mahjong.Domain.Cheat.CheatErrorCode.GroupIdConflict:
                     return "CHEAT_GROUP_ID_CONFLICT";
+                case Mahjong.Domain.Cheat.CheatErrorCode.StaleArmRevision:
+                    return "CHEAT_STALE_ARM_REVISION";
+                case Mahjong.Domain.Cheat.CheatErrorCode.TargetDrawAlreadyCommitted:
+                    return "CHEAT_TARGET_DRAW_ALREADY_COMMITTED";
+                case Mahjong.Domain.Cheat.CheatErrorCode.UnsupportedLifecycleMode:
+                    return "CHEAT_UNSUPPORTED_LIFECYCLE_MODE";
                 default:
                     return CheatRejected;
             }

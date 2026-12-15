@@ -256,6 +256,11 @@ namespace Mahjong.Domain
     {
         private readonly DecisionTiming?[] _timings = new DecisionTiming?[4];
         private readonly long[] _reserves = new long[4];
+        private readonly long?[] _turnContinuationBase = new long?[4];
+        private readonly long[] _turnContinuationGrace = new long[4];
+        private readonly bool[] _turnContinuationGraceApplied = new bool[4];
+        private readonly string?[] _turnContinuationRoundIds = new string?[4];
+        private readonly long?[] _turnContinuationAnchoredAt = new long?[4];
         private long _generationCounter;
 
         public DecisionClock(DecisionClockConfig? config = null)
@@ -286,6 +291,11 @@ namespace Mahjong.Domain
             {
                 copy._timings[seat] = _timings[seat];
                 copy._reserves[seat] = _reserves[seat];
+                copy._turnContinuationBase[seat] = _turnContinuationBase[seat];
+                copy._turnContinuationGrace[seat] = _turnContinuationGrace[seat];
+                copy._turnContinuationGraceApplied[seat] = _turnContinuationGraceApplied[seat];
+                copy._turnContinuationRoundIds[seat] = _turnContinuationRoundIds[seat];
+                copy._turnContinuationAnchoredAt[seat] = _turnContinuationAnchoredAt[seat];
             }
 
             return copy;
@@ -338,6 +348,7 @@ namespace Mahjong.Domain
             for (int seat = 0; seat < 4; seat++)
             {
                 _timings[seat] = null;
+                ClearTurnContinuation(seat);
             }
 
             IsPausedState = false;
@@ -389,7 +400,41 @@ namespace Mahjong.Domain
             }
 
             long reserveAtOpen = RemainingReserve(key.Seat);
-            long totalBudget = checked(Config.BaseMillis + reserveAtOpen);
+            long baseAllowance = Config.BaseMillis;
+            long graceAllowance = 0L;
+            bool graceApplied = false;
+            if (_turnContinuationBase[key.Seat].HasValue &&
+                string.Equals(_turnContinuationRoundIds[key.Seat], key.RoundId, StringComparison.Ordinal))
+            {
+                baseAllowance = _turnContinuationBase[key.Seat]!.Value;
+                graceAllowance = _turnContinuationGrace[key.Seat];
+                graceApplied = _turnContinuationGraceApplied[key.Seat];
+                long? anchoredAt = _turnContinuationAnchoredAt[key.Seat];
+                ClearTurnContinuation(key.Seat);
+                if (anchoredAt.HasValue)
+                {
+                    long effectiveNow = IsPausedState && _pausedAt.HasValue ? _pausedAt.Value : opensAtMillis;
+                    long gap = effectiveNow > anchoredAt.Value ? checked(effectiveNow - anchoredAt.Value) : 0L;
+                    if (gap > 0L)
+                    {
+                        long baseCut = Math.Min(baseAllowance, gap);
+                        baseAllowance -= baseCut;
+                        gap -= baseCut;
+                        long graceCut = Math.Min(graceAllowance, gap);
+                        graceAllowance -= graceCut;
+                        gap -= graceCut;
+                        long reserveCut = Math.Min(reserveAtOpen, gap);
+                        reserveAtOpen -= reserveCut;
+                        _reserves[key.Seat] = reserveAtOpen;
+                    }
+                }
+            }
+            else if (_turnContinuationBase[key.Seat].HasValue)
+            {
+                ClearTurnContinuation(key.Seat);
+            }
+
+            long totalBudget = checked(baseAllowance + graceAllowance + reserveAtOpen);
             long deadline = checked(opensAtMillis + totalBudget);
             _generationCounter = checked(_generationCounter + 1L);
             var timing = new DecisionTiming(
@@ -398,8 +443,10 @@ namespace Mahjong.Domain
                 opensAtMillis,
                 deadline,
                 reserveAtOpen,
-                Config.BaseMillis,
-                IsPausedState ? DecisionTimingStatus.Paused : DecisionTimingStatus.Active);
+                baseAllowance,
+                IsPausedState ? DecisionTimingStatus.Paused : DecisionTimingStatus.Active,
+                graceAllowance,
+                graceApplied);
             _timings[key.Seat] = timing;
             return timing;
         }
@@ -603,6 +650,7 @@ namespace Mahjong.Domain
             for (int seat = 0; seat < 4; seat++)
             {
                 _timings[seat] = null;
+                ClearTurnContinuation(seat);
             }
 
             IsPausedState = false;
@@ -636,7 +684,280 @@ namespace Mahjong.Domain
 
             SettleIntoReserve(current, atMillis);
             _timings[key.Seat] = null;
+            ClearTurnContinuation(key.Seat);
             return true;
+        }
+
+        /// <summary>
+        /// Completes one sub-step within the SAME turn (cheat offer choice or same-turn kan),
+        /// settling elapsed time from base -> grace -> reserve while carrying remaining turn
+        /// budget into the seat's next decision in the same round without re-granting BaseMillis.
+        /// </summary>
+        public bool SuspendInTurn(DecisionKey key, long atMillis)
+        {
+            CheckSeat(key.Seat);
+            if (atMillis < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(atMillis), atMillis, "Time must be non-negative.");
+            }
+
+            if (IsPausedState)
+            {
+                return false;
+            }
+
+            DecisionTiming? current = _timings[key.Seat];
+            if (current == null || current.Key != key || current.Status != DecisionTimingStatus.Active)
+            {
+                return false;
+            }
+
+            if (atMillis >= current.DeadlineMillis)
+            {
+                return false;
+            }
+
+            long elapsed = atMillis > current.OpensAtMillis ? checked(atMillis - current.OpensAtMillis) : 0L;
+            long remBase = current.BaseMillis > elapsed ? current.BaseMillis - elapsed : 0L;
+            long afterBase = elapsed > current.BaseMillis ? elapsed - current.BaseMillis : 0L;
+            long remGrace = current.RecoveryGraceMillis > afterBase ? current.RecoveryGraceMillis - afterBase : 0L;
+
+            SettleIntoReserve(current, atMillis);
+            _timings[key.Seat] = null;
+            _turnContinuationBase[key.Seat] = remBase;
+            _turnContinuationGrace[key.Seat] = remGrace;
+            _turnContinuationGraceApplied[key.Seat] = current.RecoveryGraceApplied;
+            _turnContinuationRoundIds[key.Seat] = key.RoundId;
+            _turnContinuationAnchoredAt[key.Seat] = atMillis;
+            return true;
+        }
+
+        public bool AnchorTurnStart(string roundId, int seat, long atMillis)
+        {
+            CheckSeat(seat);
+            if (string.IsNullOrWhiteSpace(roundId))
+            {
+                throw new ArgumentException("roundId cannot be blank.", nameof(roundId));
+            }
+
+            if (atMillis < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(atMillis), atMillis, "Time must be non-negative.");
+            }
+
+            if (ActiveRoundId == null)
+            {
+                ActiveRoundId = roundId;
+            }
+            else if (!string.Equals(ActiveRoundId, roundId, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Decision roundId '" + roundId + "' does not match active roundId '" + ActiveRoundId + "'.");
+            }
+
+            if (_timings[seat] != null)
+            {
+                return false;
+            }
+
+            long anchorMillis = IsPausedState && _pausedAt.HasValue ? _pausedAt.Value : atMillis;
+            if (_turnContinuationBase[seat].HasValue &&
+                string.Equals(_turnContinuationRoundIds[seat], roundId, StringComparison.Ordinal))
+            {
+                if (!_turnContinuationAnchoredAt[seat].HasValue)
+                {
+                    _turnContinuationAnchoredAt[seat] = anchorMillis;
+                }
+
+                return true;
+            }
+
+            _turnContinuationBase[seat] = Config.BaseMillis;
+            _turnContinuationGrace[seat] = 0L;
+            _turnContinuationGraceApplied[seat] = false;
+            _turnContinuationRoundIds[seat] = roundId;
+            _turnContinuationAnchoredAt[seat] = anchorMillis;
+            return true;
+        }
+
+        public long? TurnContinuationDeadlineMillis(int seat, string roundId)
+        {
+            CheckSeat(seat);
+            DecisionTiming? timing = _timings[seat];
+            if (timing != null)
+            {
+                return string.Equals(timing.RoundId, roundId, StringComparison.Ordinal)
+                    ? timing.DeadlineMillis
+                    : (long?)null;
+            }
+
+            if (!_turnContinuationBase[seat].HasValue ||
+                !string.Equals(_turnContinuationRoundIds[seat], roundId, StringComparison.Ordinal) ||
+                !_turnContinuationAnchoredAt[seat].HasValue)
+            {
+                return null;
+            }
+
+            return checked(
+                _turnContinuationAnchoredAt[seat]!.Value +
+                _turnContinuationBase[seat]!.Value +
+                _turnContinuationGrace[seat] +
+                _reserves[seat]);
+        }
+
+        public bool ExpireTurnContinuation(string roundId, int seat, long atMillis)
+        {
+            CheckSeat(seat);
+            if (atMillis < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(atMillis), atMillis, "Time must be non-negative.");
+            }
+
+            if (IsPausedState || _timings[seat] != null)
+            {
+                return false;
+            }
+
+            if (!_turnContinuationBase[seat].HasValue ||
+                !string.Equals(_turnContinuationRoundIds[seat], roundId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            long? deadline = TurnContinuationDeadlineMillis(seat, roundId);
+            if (!deadline.HasValue || atMillis < deadline.Value)
+            {
+                return false;
+            }
+
+            _reserves[seat] = 0L;
+            ClearTurnContinuation(seat);
+            return true;
+        }
+
+        public void SnapshotTurnContinuation(
+            int seat,
+            long nowMillis,
+            out long? remainingBaseMillis,
+            out long remainingGraceMillis,
+            out long remainingReserveMillis,
+            out bool graceApplied,
+            out string? roundId)
+        {
+            CheckSeat(seat);
+            if (!_turnContinuationBase[seat].HasValue)
+            {
+                remainingBaseMillis = null;
+                remainingGraceMillis = 0L;
+                remainingReserveMillis = _reserves[seat];
+                graceApplied = false;
+                roundId = null;
+                return;
+            }
+
+            long baseRem = _turnContinuationBase[seat]!.Value;
+            long graceRem = _turnContinuationGrace[seat];
+            long reserveRem = _reserves[seat];
+            graceApplied = _turnContinuationGraceApplied[seat];
+            roundId = _turnContinuationRoundIds[seat];
+            long? anchoredAt = _turnContinuationAnchoredAt[seat];
+            if (anchoredAt.HasValue)
+            {
+                long effectiveNow = IsPausedState && _pausedAt.HasValue ? _pausedAt.Value : nowMillis;
+                long elapsed = effectiveNow > anchoredAt.Value ? checked(effectiveNow - anchoredAt.Value) : 0L;
+                if (elapsed > 0L)
+                {
+                    long baseCut = Math.Min(baseRem, elapsed);
+                    baseRem -= baseCut;
+                    elapsed -= baseCut;
+                    long graceCut = Math.Min(graceRem, elapsed);
+                    graceRem -= graceCut;
+                    elapsed -= graceCut;
+                    long reserveCut = Math.Min(reserveRem, elapsed);
+                    reserveRem -= reserveCut;
+                }
+            }
+
+            remainingBaseMillis = baseRem;
+            remainingGraceMillis = graceRem;
+            remainingReserveMillis = reserveRem;
+        }
+
+        public long? TurnContinuationAnchoredAtMillis(int seat)
+        {
+            CheckSeat(seat);
+            return _turnContinuationAnchoredAt[seat];
+        }
+
+        public long? TurnContinuationBaseMillis(int seat)
+        {
+            CheckSeat(seat);
+            return _turnContinuationBase[seat];
+        }
+
+        public long TurnContinuationGraceMillis(int seat)
+        {
+            CheckSeat(seat);
+            return _turnContinuationGrace[seat];
+        }
+
+        public bool TurnContinuationGraceApplied(int seat)
+        {
+            CheckSeat(seat);
+            return _turnContinuationGraceApplied[seat];
+        }
+
+        public string? TurnContinuationRoundId(int seat)
+        {
+            CheckSeat(seat);
+            return _turnContinuationRoundIds[seat];
+        }
+
+        public void RestoreTurnContinuation(
+            int seat,
+            long? remainingBaseMillis,
+            long remainingGraceMillis,
+            bool graceApplied,
+            string? roundId,
+            long? anchoredAtMillis = null)
+        {
+            CheckSeat(seat);
+            if (!remainingBaseMillis.HasValue)
+            {
+                ClearTurnContinuation(seat);
+                return;
+            }
+
+            if (remainingBaseMillis.Value < 0 || remainingBaseMillis.Value > Config.BaseMillis)
+            {
+                throw new ArgumentOutOfRangeException(nameof(remainingBaseMillis));
+            }
+
+            if (remainingGraceMillis < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(remainingGraceMillis));
+            }
+
+            if (anchoredAtMillis.HasValue && anchoredAtMillis.Value < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(anchoredAtMillis));
+            }
+
+            _turnContinuationBase[seat] = remainingBaseMillis.Value;
+            _turnContinuationGrace[seat] = remainingGraceMillis;
+            _turnContinuationGraceApplied[seat] = graceApplied;
+            _turnContinuationRoundIds[seat] = roundId;
+            _turnContinuationAnchoredAt[seat] = anchoredAtMillis;
+        }
+
+        public void ClearTurnContinuation(int seat)
+        {
+            CheckSeat(seat);
+            _turnContinuationBase[seat] = null;
+            _turnContinuationGrace[seat] = 0L;
+            _turnContinuationGraceApplied[seat] = false;
+            _turnContinuationRoundIds[seat] = null;
+            _turnContinuationAnchoredAt[seat] = null;
         }
 
         /// <summary>Pure read: returns due active decisions without consuming them.</summary>
@@ -693,6 +1014,7 @@ namespace Mahjong.Domain
 
             _reserves[key.Seat] = 0L;
             _timings[key.Seat] = null;
+            ClearTurnContinuation(key.Seat);
             return true;
         }
 
@@ -716,6 +1038,7 @@ namespace Mahjong.Domain
                 : atMillis;
             SettleIntoReserve(current, effectiveAt);
             _timings[key.Seat] = null;
+            ClearTurnContinuation(key.Seat);
             return true;
         }
 
@@ -790,6 +1113,13 @@ namespace Mahjong.Domain
                 {
                     _timings[seat] = timing.Shifted(pausedDuration).With(status: DecisionTimingStatus.Active);
                 }
+
+                if (_turnContinuationAnchoredAt[seat].HasValue && _pausedAt.HasValue)
+                {
+                    long effectivePausedAt = Math.Max(_pausedAt.Value, _turnContinuationAnchoredAt[seat]!.Value);
+                    long seatPausedDuration = nowMillis > effectivePausedAt ? checked(nowMillis - effectivePausedAt) : 0L;
+                    _turnContinuationAnchoredAt[seat] = checked(_turnContinuationAnchoredAt[seat]!.Value + seatPausedDuration);
+                }
             }
 
             IsPausedState = false;
@@ -803,6 +1133,7 @@ namespace Mahjong.Domain
             {
                 _timings[seat] = null;
                 _reserves[seat] = Config.ReserveMillis;
+                ClearTurnContinuation(seat);
             }
 
             ActiveRoundId = null;
