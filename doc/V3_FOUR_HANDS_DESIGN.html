@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>四家手牌 · V3</title>
+<link rel="stylesheet" href="v3-tile-skin.css">
+<script src="v3-tile-skin.js"></script>
+<script src="v3-river.js"></script>
+<script src="v3-meld.js"></script>
+<script src="v3-standing.js"></script>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f3ee;color:#173247;font:15px/1.65 "Microsoft YaHei",sans-serif}
+main{max-width:1180px;margin:auto;padding:20px 24px}header,nav,.toolbar,.group,.info{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.info{justify-content:space-between}h1{font-size:28px;margin:0}small,a{color:#166460;font-weight:bold}small{letter-spacing:.08em}a{text-decoration:none}a:hover{text-decoration:underline}nav{gap:20px}
+button{border:1px solid #c1d2d2;background:white;color:#173247;cursor:pointer;border-radius:7px;font:inherit;font-size:14px;padding:7px 9px}
+button:hover{background:#e9f1f1}button[aria-pressed=true]{background:#166760;color:white;border-color:#166760}
+.group{gap:5px}.toolbar{margin:0 0 12px;justify-content:space-between}
+section{background:white;border:1px solid #cbd7db;border-radius:15px;overflow:hidden}
+.zoom{background:radial-gradient(ellipse at 50% 47%,#365785,#203c65 64%,#112642);overflow:auto}
+#table{width:100%;display:block;max-height:60vh;min-height:380px}
+.info{padding:13px 18px}.info span,footer{color:#536c7c;font-size:14px}
+h2{font-size:20px;margin:22px 0 10px}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}h3{font-size:16px;margin:0}p{margin:5px 0}
+details{margin:18px 0;padding:14px 0;border-top:1px solid #c9d6db}summary{cursor:pointer;font-weight:bold}li{padding:5px}code{background:#e2e9e9}
+@media(max-width:765px){main{padding:12px}h1{font-size:23px}nav{gap:11px;font-size:14px}.cards{grid-template-columns:1fr;gap:10px}button{padding:6px 9px}#table{min-width:660px;min-height:0;max-height:none}.info{gap:4px}}
+</style>
+<main>
+<header><div><small>V3　/　牌桌布局设计</small><h1>四家手牌</h1></div>
+<nav><a href="V3_OWN_HAND_DESIGN.html">本家选牌与取回 →</a><a href="V3_TILE_LAYOUT_DESIGN.html">吃碰杠</a><a href="V3_RIICHI_RIVER_DESIGN.html">四家牌河与立直</a></nav></header>
+<div id="skin" role="group" aria-label="麻将牌外观"></div>
+<div class="toolbar">
+<div class="group"><button id="reference">手牌参考</button><button id="melds">三家副露</button></div>
+<div id="seats" class="group" role="group" aria-label="指定演示座位，视角始终为本家"></div>
+<div id="events" class="group" role="group" aria-label="该座位的场景"></div>
+</div>
+<section>
+<div class="zoom"><svg id="table" viewBox="0 0 1080 600" role="img" aria-label="本家在下方，上家在左，对家在上，下家在右。三家暗手只见牌背。"></svg></div>
+<div class="info" aria-live="polite"><b id="title"></b><span id="description"></span></div>
+</section>
+<h2>四个座位，始终从本家看</h2>
+<div class="cards">
+<div><h3>下方 · 本家</h3><p>牌面正对本家，顶端露一条窄背边。手牌靠左连续排，摸牌在右端隔开。只有本家可以选牌和取回。切换上面的座位只改变演示对象，视角始终留在本家。</p></div>
+<div><h3>上方 · 对家</h3><p>浅色顶面向远处收窄，牌背朝向镜头，整排从右往左排。摸牌在屏幕左端，副露再往左靠。出牌确认后只更新公开张数与牌河。</p></div>
+<div><h3>左侧 · 上家　/　右侧 · 下家</h3><p>上家从上往下排，下家从下往上排。两排浅色顶边靠外，牌背朝向桌心。近端向内收，上家摸牌在下端，下家摸牌在上端。</p></div>
+</div>
+<p>副露沿各自的桌边排开。上家在左下，向近处逐渐放大。下家在右上，多组沿同一条斜线延伸。对家的基线接近水平，牌的左右边仍随桌面倾斜。横牌先在桌面内转向，再和整组一起投影。</p>
+<p>副露和牌河分别调节厚度。以各自初版为 100%，默认副露 230%、牌河 200%。立起的手牌单独计算顶边，拖动这两项不会改变手牌。</p>
+<details open><summary>其他三家只画公开信息</summary><ul>
+<li>仅接收 <code>PlayerSeatState</code> 的公开张数、公开副露、牌河和立直状态。暗手按张数直接建连续牌堆，不生成牌面、实体 ID、点击区域或悬停说明。未知张数保留未知，禁止补猜。其他三家的暗杠只给四张牌背。</li>
+<li>千术的候选、预留、提起、取回和换牌都留在本人操作层。他家没有对应的按钮、文字、音效、动画、停顿提示或牌背高亮。相同公开状态必须产生相同画面。本人对手牌的操作也不广播给他家。</li>
+<li>公开张数已经包含摸牌时，只在有对应的公开摸牌依据时，把最后一张分离。缺少依据就整排显示。吃碰后待打的 11 张依然连在一起。打出后为 10 张，杠后等补牌确认再更新。立直标记只跟随公开牌河与立直棒。</li>
+<li>以玩家自己的右端放置副露。整排只建一次外轮廓、可见表面和分隔线，摸牌有间距才另起一段。侧家沿同一条透视线算出共享接缝，背面花纹使用局部坐标，隐藏内侧不提交。更换牌面、牌边和牌背时，张数和位置保持不变。</li>
+</ul></details>
+<footer>交互设计稿 · 使用示例数据，未接入 Unity。座位与场景按钮仅供预览。</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const names=['本家','上家','对家','下家'];
+const scenarios=['常态','摸牌','出牌','吃后待打','碰后','大明杠','暗杠','立直','加杠'];
+const labels=['13 张连排','摸牌在本人右端，出牌前保留间隔','出牌进入牌河，手牌恢复连排','11 张连排，尚未出牌','10 张连排，副露靠右','已补牌并出牌，手牌 10 张','已补牌并出牌，手牌 10 张','宣言牌在河中横置，立直棒在记分盘旁','原碰位置保留，追加的横牌向桌心展开'];
+const own=['八','九',4,4,6,'s2','s2','s3','s5r','s6','s7','s8','s8'];
+const ready=['四','五','六',4,4,4,6,6,6,'s2','s2','s2','發'];
+let seat=-1,scene=0;
+el('melds').onclick=()=>{seat=-2;scene=0;draw()};
+function buttons(id,items,action){
+ items.forEach((name,i)=>{
+  const b=document.createElement('button');b.textContent=name;b.onclick=()=>{action(i);draw()};el(id).append(b);
+ });
+}
+buttons('seats',names,i=>{seat=i});
+buttons('events',scenarios,i=>{if(seat<0)seat=2;scene=i});
+el('reference').onclick=()=>{seat=-1;scene=0;draw()};
+function select(id,n){[...el(id).children].forEach((b,i)=>b.setAttribute('aria-pressed',n===i))}
+function group(transform,content){return '<g transform="'+transform+'">'+content+'</g>'}
+function box(x,y,w,h,c,r=0){
+ return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+r+'" fill="'+c+'"/>';
+}
+function label(x,y,s,c,size){
+ return '<text x="'+x+'" y="'+y+'" fill="'+c+'" font-size="'+size+'" text-anchor="middle">'+s+'</text>';
+}
+function path(d,c,w){return '<path d="'+d+'" stroke="'+c+'" stroke-width="'+w+'" fill="none"/>'}
+function poly(points,fill){
+ return '<polygon points="'+points.map(p=>p.join(',')).join(' ')+'" fill="'+fill+'" stroke="'+TileSkin.get('edge').line+'" stroke-width=".9" stroke-linejoin="round"/>';
+}
+// 参考图 582 × 343。以浅色顶边朝桌心的一侧为基线，横向正值指向桌心。
+// 沿牌列越靠近镜头越向外展开，沿牌高从顶到底则向内收，两者独立投影。
+function sidePoint(s,i,inward,down){
+ const left=s===1,sign=left?1:-1;
+ const u=left?i:13-i, k=1/(1-.009*u);
+ const run=(left?9.46:9.1)*u*k;
+ const x=(left?110:496)+sign*(inward*k-.32*run);
+ const y=(left?34:106)+run+down*k;
+ return [x*(1080/582),y*1.79];
+}
+function side(s,first,count){
+ const left=s===1,dir=left?-1:1,e=TileSkin.get('edge'),back=TileSkin.get('back');
+ const point=(i,inward,down)=>sidePoint(s,i,inward,down);
+ const width=10.5,lean=4.3,height=13.5;
+ const A=i=>point(i,0,0),B=i=>point(i,-width,0);
+ const C=i=>point(i,lean,height),D=i=>point(i,lean-width,height);
+ const lip=i=>point(i,-2.7,0);
+ const far=left?first:first+count,near=left?first+count:first;
+ const light='color-mix(in srgb,'+e.body+' 27%,white)';
+ let t=poly([A(far),C(far),C(near),A(near)],back.paper)+poly([A(far),A(near),B(near),B(far)],light);
+ t+='<path d="M'+A(far)+'L'+A(near)+'L'+lip(near)+'L'+lip(far)+'Z" fill="'+back.paper+'"/>';
+ for(let j=0;j<count;j++){
+  const i=far-dir*j;
+  if(j)t+=path('M'+C(i)+'L'+A(i)+'L'+B(i),e.line,1.15);
+  const p=A(i),q=A(i-dir),mid=point(i-dir*.5,lean/2,height/2);
+  t+=group('matrix('+[(q[0]-p[0])/18,(q[1]-p[1])/18,(C(i)[0]-p[0])/26,(C(i)[1]-p[1])/26,...mid].join(' ')+')',TileSkin.reverse(true));
+ }
+ t+=path('M'+A(far)+'L'+A(near),e.seam,.8);
+ return t+poly([A(near),B(near),D(near),C(near)],'color-mix(in srgb,'+e.body+' 72%,white)');
+}
+function hiddenHand(s,count,split){
+ if(count==null)return '';
+ const n=count-(split?1:0);
+ if(s===2){
+  const w=26.6,x=755-w*n;
+  return StandingPreview.opposite(n,x,14,w)+(split?StandingPreview.opposite(1,x-w-12,14,w):'');
+ }
+ const main=side(s,0,n),draw=split?side(s,n+.55,1):'';
+ return s===1?main+draw:draw+main;
+}
+function ownHand(count,split,riichi){
+ const n=count-(split?1:0);
+ const row=(values,x)=>StandingPreview.own(values,x,506,54,86,6);
+ return row((riichi?ready:own).slice(0,n),122)+(split?row([5],122+n*54+12):'');
+}
+function meld(s,kind){
+ if(!kind)return '';
+ const examples={
+  chi:{values:['五','四','六'],called:0},
+  pon:{values:[3,3,3],called:1},
+  added:{values:[3,3,3],called:1,added:true},
+  open:{values:['北','北','北','北'],called:3},
+  closed:{values:s===0?[null,'西','西',null]:[null,null,null,null]},
+  dots:{values:[3,1,2],called:0}
+ };
+ const groups=kind==='pair'?[{values:['白','白','白'],called:2},{values:[6,6,6],called:0}]:[examples[kind]];
+ return MeldPreview.draw(s,groups).svg;
+}
+// 预览按钮只生成桌面公开变化。本家明手独立提供，三家暗手没有牌值参数。
+function snapshot(s){
+ const i=seat===s?scene:0;
+ const kind=seat===-2?[null,'chi','dots','pair'][s]:seat===-1?[null,'chi','pon',null][s]:
+  [null,null,null,'chi','pon','open','closed',null,'added'][i];
+ const split=i===1||(seat===-1&&s===2);
+ const count=(kind==='pair'?7:kind?(i===3?11:10):13)+(split?1:0);
+ return {count,split,kind,riichi:i===7,river:i===2||i===7?6:5};
+}
+function badge(s,state){
+ const [x,y]=[[949,555],[59,175],[633,91],[1010,149]][s];
+ const on=s===seat;
+ const tag=state.riichi?'立直':({chi:'吃',pon:'碰',closed:'暗杠',open:'明杠',added:'加杠',dots:'吃',pair:'两碰'}[state.kind]||'');
+ const size=state.split?(state.count-1)+' + 1':state.count+' 张';
+ return group('translate('+x+' '+y+')',box(-51,-24,102,54,'#132b47',9)+
+  label(0,-3,names[s]+(tag?' · '+tag:''),on?'#ffdb87':'#f1f7fc',16)+
+  label(0,19,size,'#afc9e8',15)+(on?box(-15,-25,30,3,'#ffdb87',1.5):''));
+}
+function draw(){
+ select('seats',seat);select('events',seat<0?-1:scene);
+ el('melds').setAttribute('aria-pressed',seat===-2);
+ el('reference').setAttribute('aria-pressed',seat===-1);
+ const states=names.map((_,s)=>snapshot(s));
+ const felt='#152e50';
+ let t=path('M272 100H805L890 459H182Z M272 100L540 260L805 100 M182 459L540 260L890 459',felt,1.2);
+ let center=RiverPreview.center(states.map(v=>v.riichi));
+ const rivers=[['東','九','南',4,'發',5],[5,'中',1,'南','白','八'],['一','九','發',8,'東','五'],['八','中',8,'發','六',1]];
+ states.forEach((state,s)=>{
+  center+=RiverPreview.row(s,0,state.river,state.riichi?6:0,false,rivers[s]);
+ });
+ t+=group('translate(540 265) scale(1.92)',center);
+ states.forEach(({count,split,kind,riichi},s)=>{
+  const tiles=s===0?ownHand(count,split,riichi):hiddenHand(s,count,split);
+  t+='<g data-seat="'+s+'"><g class="hand">'+tiles+'</g><g class="meld">'+meld(s,kind)+'</g></g>';
+  if(s!==0||!kind)t+=badge(s,states[s]);
+ });
+ el('table').innerHTML=StandingPreview.defs+t;
+ el('title').textContent=seat===-2?'三家副露 · 本家视角':seat===-1?'参考布局 · 本家视角':names[seat]+' · '+scenarios[scene];
+ el('description').textContent=seat===-2?'上家吃万子，对家吃筒子，下家两组碰牌沿同一条斜线排列。':seat===-1?'本家 13 张连排，对家碰牌后持 10 张，左端隔开一张摸牌。':labels[scene];
+}
+if(location.hash==='#melds')seat=-2;
+if(location.hash==='#left'){seat=1;scene=1}
+if(location.hash==='#right'){seat=3;scene=1}
+if(location.hash==='#top'){seat=2;scene=1}
+TileSkin.mount(draw);
+</script></html>
