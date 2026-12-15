@@ -1,0 +1,13 @@
+#skin{display:flex;flex-wrap:wrap;gap:12px 18px;align-items:center;justify-content:space-between;margin:14px 0 18px;border:1px solid #ccd6da;background:white;border-radius:12px;padding:10px 16px;font-size:14px}
+#skin>div,#skin label{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+#skin .pickers{gap:10px 14px}
+#skin .depths{display:grid;gap:4px}
+#skin .depths label{flex-direction:row;align-items:center;gap:8px;font-size:13px}
+#skin .depths input{width:98px;margin:0;accent-color:#166760;cursor:pointer}
+#skin .depths span{min-width:39px;color:#166760;font-variant-numeric:tabular-nums;font-weight:bold}
+@media(max-width:1080px){#skin .samples svg[viewBox]{width:148px;height:32px}}
+#skin .samples{background:#243956;border-radius:7px;padding:4px 8px}
+#skin .samples svg{display:block;width:224px;height:39px}
+#skin select{color:#183841;background:#f6f8f8;font:inherit;border:1px solid #bfcfd1;border-radius:6px;padding:7px;cursor:pointer}
+#skin button{font-size:13px;margin:0;padding:7px 10px}
+@media(max-width:680px){#skin{padding:12px}#skin .pickers{gap:10px}#skin label{flex-direction:column;align-items:start;gap:3px}#skin .samples svg{width:185px;height:33px}}

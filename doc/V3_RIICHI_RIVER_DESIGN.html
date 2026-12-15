@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四家牌河与立直 · V3 设计稿</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f2ed;color:#162e40;font:15px/1.66 "Microsoft YaHei",sans-serif}main{max-width:1176px;padding:24px;margin:auto}header,nav,.bar,.line{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}header{margin-bottom:16px}h1{font-size:29px;margin:2px 0}h2{font-size:20px;margin:0 0 10px}p{margin:6px 0}a,small{color:#166264;font-weight:600}small{letter-spacing:.09em}section{border:1px solid #ccd6da;border-radius:16px;overflow:hidden;display:grid;grid-template-columns:minmax(0,1fr) 326px;background:white}.felt{background:radial-gradient(ellipse at 50% 48%,#36598d,#21395c 62%,#132845);color:#f3f6fb;display:flex;flex-direction:column;justify-content:space-between;padding:18px 20px 14px}.bar{font-size:14px;color:#d5e6fa}.bar b{color:#ffe2a1;font-size:16px}svg{height:415px;width:100%;display:block}aside{padding:20px}fieldset{border:none;padding:0;margin:0 0 14px}legend,.line label{font-size:13px;color:#54697c;font-weight:bold;padding:0 0 6px}button{appearance:none;border:1px solid #cad4da;color:#273f54;border-radius:6px;padding:7px 10px;background:white;font:inherit;font-size:14px;cursor:pointer;margin:0 5px 5px 0}button:hover{background:#eef4f7}button[aria-pressed=true]{background:#195b61;color:white;border-color:#195b61}button:disabled{opacity:.45;cursor:default}input{accent-color:#195b61;width:100%;margin:5px 0 14px}#desc{padding:12px 14px;background:#edf4f3;border-radius:8px;font-size:14px;min-height:72px}.line strong{font-size:14px;color:#166264}article{margin:26px auto 36px;max-width:1020px}.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:24px}h3{margin:0;font-size:16px}li{padding:4px 0}ol{padding-left:21px}details{margin-top:16px;border-top:1px solid #cad4da;padding-top:14px}summary{font-weight:bold;cursor:pointer}code{font-size:14px;background:#e3e9e9}footer{font-size:13px;color:#566778;margin-top:18px}.bar span{font-size:13px}#stage{font-size:13px;letter-spacing:.04em}#demo{display:flex;flex-wrap:wrap;margin-bottom:8px}
+@media(max-width:850px){section,.cards{grid-template-columns:1fr}main{padding:14px}svg{height:auto;aspect-ratio:1.4}.felt{padding:12px}aside{padding:14px}h1{font-size:24px}.cards{gap:12px}}
+</style>
+<link rel="stylesheet" href="v3-tile-skin.css">
+<script src="v3-tile-skin.js"></script>
+<script src="v3-river.js"></script>
+<main><header><div><small>V3　/　牌桌布局设计</small><h1>四家牌河与立直</h1></div><nav><a href="V3_FOUR_HANDS_DESIGN.html">四家手牌</a><a href="V3_OWN_HAND_DESIGN.html">本家手牌与取回</a><a href="V3_TILE_LAYOUT_DESIGN.html">查看吃碰杠的排布 →</a></nav></header>
+<div id="skin" role="group" aria-label="麻将牌外观"></div>
+<nav id="demo"></nav>
+<section>
+<div class="felt"><div class="bar"><b id="title"></b><span id="stage"></span></div>
+<svg id="board" viewBox="-207 -151 414 302" role="img" aria-label="四家弃牌围绕记分盘排列，立直横牌及立直棒按座位转向"></svg>
+<div class="bar"><span>白棒红点 · 立直状态</span><span id="stats"></span></div></div>
+<aside>
+<fieldset id="seats"><legend>观察哪一家</legend></fieldset>
+<fieldset id="mode"><legend>立直宣言牌的去向</legend></fieldset>
+<div class="line"><label for="pos">宣言时在牌河中的位置</label><strong id="nth"></strong></div>
+<input type="range" id="pos" value="3" min="1" max="18">
+<div class="line"><label for="count">这家当前留在河里的张数</label><strong id="visible"></strong></div>
+<input type="range" id="count" value="5" min="0" max="24">
+<p id="desc" aria-live="polite"></p>
+</aside></section>
+<article><h2>从参考图取出的三个布局约束</h2>
+<div class="cards">
+<div><h3>四排分别固定起点</h3><p>本家从左往右，对家从右往左，左侧从上往下，右侧从下往上。第一排贴近记分盘，第七张向该玩家退一排。零散的第二排仍从同一端开始。</p></div>
+<div><h3>看出牌者的方向</h3><p>本家和对家的立直牌在屏幕上横放。左右两家的普通牌本来就是横的，立直牌在屏幕上反而竖放。方向在各家局部坐标里计算。</p></div>
+<div><h3>立直棒和宣言牌分开</h3><p>中央靠玩家一侧的白棒红点表示已立直。横牌标记立直位置。被鸣走后，立直棒仍在，横牌可暂时缺席。最近一次出牌另用短时提示，避免混淆。</p></div>
+</div>
+<details><summary>三项外观如何覆盖所有牌</summary>
+<p>顶部从左到右展示手牌、暗牌、暗杠。选一项外观即可查看整桌的变化，切换到吃碰杠页会沿用选择。牌河只有明牌和露出的厚度，改牌背时这里应当完全不变。立直棒、计分和状态提示也不随牌的外观变化。</p>
+<p>牌面提供底色和全部牌种图案，牌边给出可见厚度、倒角和分隔线，牌背覆盖暗牌及盖牌。立直横放只旋转原牌面，露出的短边和长边取同一份牌边。<a href="V3_TILE_LAYOUT_DESIGN.html">查看统一外观设计</a>。</p></details>
+<details open><summary>怎样保持连续牌堆的渲染方式</summary>
+<ol>
+<li>一家的河按当前仍在河里的顺序每六张分一排。每排以固定的玩家侧边线对齐。示意中普通牌占 18 × 26，立直牌占 26 × 18。普通一排长 108，立直一排长 116。四个角按 116 预留，短排不居中，不把已有牌挤窄。第 19 张起示例继续每六张换行，实际容量由桌面空间配置。</li>
+<li>用每张牌沿排向的实际占宽累加公共边界。在横牌处形成一道浅凹，长边多出的 8 只影响本排后续牌。行距按普通牌的长边预留，哪怕一行只有一张横牌，下一排也不跳动。</li>
+<li>一排生成连续表面，牌面按图集分区。相邻面的接触区间取交集，完全贴合的面剔除，横竖交界仅补外露且可见的部分。凹角处拆边并共享交点，外轮廓统一抗锯齿。立直只改变桌面内朝向，厚度和阴影仍沿桌面统一投影。每家可将各排合成一个网格，按行更新。</li>
+<li>立直牌入河前计算落点，飞牌与目标位置只画一份。被鸣走时只移走该实体，并把它交给副露显示。原标记尚未补位时若下一张又被鸣走，继续等首张留河的弃牌。已经留下横牌后，其余普通摸切保持原方向。</li>
+</ol></details>
+<details><summary>数据来源与验收边界</summary>
+<p>用玩家公开快照中的 Discards 顺序排位，用 RiichiDiscard 标识横置位置。Riichi 控制座位立直棒，Tsumogiri 仅表示摸切。不能按巡目取模，也不能仅凭已立直推断哪张该横放。已知立直但缺少横牌证据时保留棒，等待快照。</p>
+<p>本地 LocalSnapshotFacts.cs 的快照会跳过已转入副露的牌，并把待标记状态传至下一张留河牌。该文件构建 TileDiscarded 事件时另有固定 false 的路径。接入时需对照同局事件与快照，核实联机服、重连与回放三条路径。显示层不修改原宣言记录。</p>
+<p>验收包含四席第 1、3、6、7、12、13 张横置，宣言牌被鸣、连续被鸣、下一张留河、四家同时展示的布局压力场景、末排扩展。横牌不得跨入相邻牌河，同排前牌不动，其他排不动，重连和跳过动画的终态一致。</p></details>
+<footer>这是交互式布局示意，按参考图的相对位置绘制。牌种、具体巡目与立直时机为示例，未接入实际对局。四席同时展示仅用于验证空间。</footer>
+</article></main>
+<script>
+const el=id=>document.getElementById(id),seats=['本家','上家','对家','下家'];
+const presets=['参考构图','第 6 张立直','第 7 张立直','宣言牌被鸣','下一张补位','四家空间检查'];
+let owner=0,mode=1,scenario=0,at=3,n=5;
+const setup=[[0,1,3,5],[0,1,6,8],[0,1,7,9],[0,2,6,5],[0,3,6,6],[0,1,6,18]];
+function preset(i){[owner,mode,at,n]=setup[i];scenario=i;draw()}
+function buttons(id,labels,action){labels.forEach((name,i)=>{const b=document.createElement('button'); b.textContent=name;b.onclick=()=>action(i);el(id).append(b)})}
+buttons('demo',presets,preset);
+buttons('seats',seats,i=>{owner=i;scenario=-1;draw()});
+buttons('mode',['普通','留在河中','已被鸣走','后续补位'],i=>{scenario=-1;mode=i;draw()});
+el('pos').oninput=e=>{at=+e.target.value;scenario=-1;draw()};
+el('count').oninput=e=>{n=+e.target.value;scenario=-1;draw()};
+function select(id,idx){[...el(id).children].forEach((b,i)=>b.setAttribute('aria-pressed',idx===i))}
+const {center,row}=RiverPreview;
+function draw(){
+ select('demo',scenario); select('seats',owner);select('mode',mode);
+ const waiting=mode===2,marked=mode===1||mode===3;
+ n=waiting?at-1:Math.max(marked?at:0,n);
+ el('pos').disabled=mode===0;el('pos').value=at;el('count').disabled=waiting;el('count').min=marked?at:0;el('count').value=n;
+ el('nth').textContent=mode?'第 '+at+' 张':'—';el('visible').textContent=n+' 张';
+ const all=scenario===5;
+ const sizes=all?[18,18,18,18]:[5,7,6,6],marks=all?[6,3,7,12]:[0,0,0,0];
+ sizes[owner]=n;marks[owner]=marked?at:0;
+ const active=marks.map((x,i)=>!!x||(i===owner&&waiting));
+ el('title').textContent=all?'四家 · 三排空间检查':seats[owner]+[' · 普通弃牌',' · 立直宣言牌留河',' · 宣言牌已被鸣走',' · 后续弃牌补位'][mode];
+ el('stage').textContent=marked?'第 '+(1+Math.floor((at-1)/6))+' 排，第 '+(1+(at-1)%6)+' 张':waiting?'立直棒保留':'无横置标记';
+ el('stats').textContent=all?'每家 18 张，横置位置各不相同':seats[owner]+' '+n+' 张 · '+Math.ceil(n/6)+' 排';
+ el('desc').textContent=all?'检查四角是否相交。横牌多占的宽度由各家自行预留。':[
+ '普通弃牌沿自己的牌河依次排放。改变张数，观察第七张从哪里开始。',
+ '横牌只让本排后续牌顺移。'+(owner%2?'侧家立直牌在屏幕上呈竖向。':'这家的立直牌在屏幕上呈横向。'),
+ '被鸣的实体已移到副露区，河里不留空格。等下一张留河时再补横牌。',
+ '补位牌与原宣言牌是不同实体。后续摸切照常排列，已放好的横牌保持不动。'
+ ][mode];
+ const extent=Math.max(...sizes)>18?173:Math.max(...sizes)>12?143:114;
+ el('board').setAttribute('viewBox',[-extent*1.33,-extent+7,extent*2.66,extent*2].join(' '));
+ let t='';
+ t+=center(active);
+ for(const s of [2,1,3,0]){
+  const rows=Math.ceil(sizes[s]/6);
+  for(let j=0;j<rows;j++){const r=s===2?rows-1-j:j;t+=row(s,r,Math.min(6,sizes[s]-r*6),marks[s],s===owner&&mode===3)}
+ }
+ el('board').innerHTML=t;
+}
+if(location.hash==='#all') { [owner,mode,at,n]=setup[5];scenario=5 }
+TileSkin.mount(draw);
+</script></html>

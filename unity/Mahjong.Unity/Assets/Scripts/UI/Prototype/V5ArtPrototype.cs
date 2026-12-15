@@ -149,6 +149,7 @@ namespace Mahjong.Unity.UI.Prototype
         private bool _directTableMode;
         private bool _directTableV2Mode;
         private bool _directTableV3Mode;
+        private V3TableControls? _tileControls;
 
         public bool IsPaused => _isPaused;
         public bool IsAutoLooping => _isAutoLooping;
@@ -212,6 +213,16 @@ namespace Mahjong.Unity.UI.Prototype
         private void HandleInput()
         {
             if (Keyboard.current == null) return;
+            if (Keyboard.current.f8Key.wasPressedThisFrame && !(_wallLayoutEditor?.HasInputFocus ?? false))
+            {
+                ShowSeatPrototypeV3();
+                return;
+            }
+            if (_tileControls != null && _tileControls.isActiveAndEnabled)
+            {
+                if (Keyboard.current.cKey.wasPressedThisFrame) QueuePrototypeScreenshot();
+                return;
+            }
             if (_wallLayoutEditor?.HasInputFocus ?? false) return;
             bool wallPrototype = _directTableMode && (_activePage == "seat-prototype" || _activePage == "seat-prototype-v2" || _activePage == "seat-prototype-v3");
             bool screenshotPressed = Keyboard.current.cKey.wasPressedThisFrame;
@@ -705,7 +716,14 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (_stageRoot == null || _seatPrototypeV3Page != null) return;
             _seatPrototypeV3Page = CreatePage("Prototype Mahjong V3 Reference Layout", _stageRoot);
-            BuildSeatPrototypeContent(_seatPrototypeV3Page.transform, false, true);
+            string[] args = Environment.GetCommandLineArgs();
+            if (Array.IndexOf(args, "--prototype-layout") >= 0 || Array.IndexOf(args, "--prototype-axis-editor") >= 0)
+                BuildSeatPrototypeContent(_seatPrototypeV3Page.transform, false, true);
+            else
+            {
+                _tileControls = _seatPrototypeV3Page.AddComponent<V3TableControls>();
+                _tileControls.Build(_tiles, _theme != null && _theme.fontAsset != null ? _theme.fontAsset.sourceFontFile : null, args);
+            }
             _seatPrototypeV3Page.SetActive(false);
         }
 

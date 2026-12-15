@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>麻将牌的统一排布设计 · V3</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f2ec;color:#142e33;font:16px/1.72 "Microsoft YaHei",sans-serif}main{max-width:1060px;margin:auto;padding:32px 24px 70px}h1,h2,p{margin:0 0 12px}h1{font-size:clamp(25px,4vw,36px);letter-spacing:-.03em}h2{font-size:22px;margin-top:30px}small{color:#487975;font-size:13px;font-weight:bold;letter-spacing:.08em}header{margin-bottom:22px}section{display:grid;grid-template-columns:1.7fr 1fr;background:white;border:1px solid #d4ddd8;border-radius:14px;overflow:hidden}.board{background:#103e43;color:#eff9f3;padding:18px;display:flex;flex-direction:column;justify-content:space-between}.top,.key{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;font-size:14px}.key{color:#b8d5d0;justify-content:flex-start;font-size:13px}.key i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}svg{width:100%;height:310px;display:block}.controls{padding:20px 22px}fieldset{border:0;margin:0 0 12px;padding:0;min-width:0}legend{font-size:14px;font-weight:bold;margin-bottom:5px}button{cursor:pointer;font:inherit;font-size:14px;padding:7px 11px;border:1px solid #d6dfdb;border-radius:6px;color:inherit;background:white;margin:0 4px 5px 0}button[aria-pressed=true]{background:#176961;border-color:#176961;color:white}button:disabled{color:#a6b1ad;background:#f2f4f2;cursor:default}#notes{font-size:14px;color:#465d5d;margin:0;min-height:48px}table{border-collapse:collapse;width:100%;text-align:left;font-size:15px}th,td{border-bottom:1px solid #ccd6d1;padding:11px 9px;vertical-align:top}th{background:#e4ebe6}td:first-child{font-weight:bold;white-space:nowrap}code{background:#e5e9e4;padding:2px 4px;overflow-wrap:anywhere}li{margin-bottom:9px}ol,ul{padding-left:24px}summary{cursor:pointer;color:#176961;font-weight:bold}details{margin-top:22px}#size{font-family:Consolas,monospace;color:#f6d491}article{max-width:900px;margin:auto}footer{border-top:1px solid #ccd6d1;padding-top:16px;font-size:13px;color:#4f6562;margin-top:30px}@media(max-width:760px){section{grid-template-columns:1fr}main{padding:20px 12px}svg{height:255px}td,th{padding:8px 4px;font-size:13px}.controls{padding:15px}}
+</style>
+<link rel="stylesheet" href="v3-tile-skin.css">
+<script src="v3-tile-skin.js"></script>
+<script src="v3-meld.js"></script>
+<main>
+<header><small>V3 牌桌编辑器　/　设计提案　·　<a href="V3_FOUR_HANDS_DESIGN.html">四家手牌</a>　·　<a href="V3_OWN_HAND_DESIGN.html">本家手牌与取回</a>　·　<a href="V3_RIICHI_RIVER_DESIGN.html">四家牌河与立直演示 →</a></small><h1>同一排里，横牌和竖牌各占多少位置？</h1>
+<p>先在玩家面前摆好每张牌，再把整组投影到牌桌。试着把「碰」切换成「加杠」，观察牌组宽度和横牌位置。</p></header>
+<div id="skin" role="group" aria-label="麻将牌外观"></div>
+<section>
+<div class="board">
+<div class="top"><strong id="caption"></strong><span id="size"></span></div>
+<svg viewBox="0 0 520 310" role="img" aria-label="牌组桌面透视与基线示意" id="diagram"></svg>
+<div class="key"><span><i style="background:#f2bc5e"></i>鸣入牌或立直牌</span><span><i style="background:#77dcca"></i>加杠牌</span><span>虚线为靠玩家一侧的基线</span></div>
+</div>
+<div class="controls">
+<fieldset id="kind"><legend>场景</legend></fieldset>
+<fieldset id="source"><legend>相对鸣牌人的来牌方向</legend></fieldset>
+<fieldset id="seat"><legend>鸣牌人或出牌人在屏幕的位置</legend></fieldset>
+<p id="notes" aria-live="polite"></p></div>
+</section>
+<article>
+<h2>一组牌可以有不同宽度的列</h2>
+<p>示意图放大了各家在桌面上的投影，数字是投影前的设计单位。普通牌宽 34、长 44，列间距 2，横置后占宽 44、高 34。横牌和竖牌靠玩家的一边对齐。左侧牌列向左下延伸，右侧向右下延伸。对家横排，短边向桌面远处收拢。三家的可见厚度都落在牌面下方。彩色描边只用于说明身份。</p>
+<table><thead><tr><th>情形</th><th>从鸣牌人自己的左手向右看</th><th>排布尺寸</th></tr></thead><tbody>
+<tr><td>吃</td><td>上家给的实体牌横放在最左，其余两张按牌序排列。示例吃进五万，横牌仍是五万。</td><td>116 × 44</td></tr>
+<tr><td>碰</td><td>上家、对家、下家给的牌分别横放在左、中、右。</td><td>116 × 44</td></tr>
+<tr><td>大明杠</td><td>四列一横三竖。建议上家第 1 列，对家第 2 列，下家第 4 列，位置由同一张配置表指定。</td><td>152 × 44</td></tr>
+<tr><td>加杠</td><td>沿用原碰的横牌，在它靠桌心的一侧再平放一张横牌。两张都能看清，原来的另外两列不移动。</td><td>116 × 70</td></tr>
+<tr><td>暗杠</td><td>本家已知时外两张盖背、中两张朝上。只有暗杠占位信息时四张均盖背，不猜牌种。</td><td>142 × 44</td></tr>
+<tr><td>立直弃牌</td><td>一行仍按六张换行。横牌多占 10，后续牌顺移，下一行仍从原点排。</td><td>224 × 44</td></tr>
+</tbody></table>
+<h2>连续牌堆如何处理横竖交接</h2>
+<p>每张牌提供方向、占位和图案。一个牌堆统一生成网格，连续面共用几何边界。横竖交接时先将长边在短边端点处分段，剔除贴合的部分，保留可见台阶。上图的 2 单位间距用于展示分列，紧密摆放时可用材质画缝，实际分离的组才留空并补端面。<a href="V3_RIICHI_RIVER_DESIGN.html">查看无物理缝隙的牌河示意</a>。</p>
+<h2>整桌换肤只需三项</h2>
+<p>顶部从左到右展示手牌、暗牌和暗杠。切换暗杠时，本家的中间两张露牌面，其他三家只展示四张牌背。示意页用矢量图案和配色模拟三项资源，实际 Unity 设计采用同一份全桌外观配置 <code>TileSkin</code>。</p>
+<table><thead><tr><th>外观入口</th><th>美术提供的内容</th><th>用在什么地方</th></tr></thead><tbody>
+<tr><td>牌面 Face</td><td>一套正视图集，含底色、留白和图案。用稳定牌种键定位 34 种牌和三种赤五。</td><td>手牌、摸牌、明副露、牌河、立直横牌和飞牌。白板也有自己的正面。</td></tr>
+<tr><td>牌边 Edge</td><td>一份边缘材质，含厚度面的纹理、倒角明暗和接缝。可用一条从正面到背面的双色纹理。</td><td>顶、底、左右四个窄面和横竖交界处的可见部分。按实际边长映射，裁掉隐藏部分时保留原纹理坐标。</td></tr>
+<tr><td>牌背 Back</td><td>一张正视背面，含底色、花纹和背面装饰。</td><td>对手暗牌、暗杠盖牌和牌山。隐藏牌只取背面与牌边，图案不依赖实际牌种。</td></tr>
+</tbody></table>
+<p><b>使用牌体自身的面来选资源。</b>先区分正面、四周窄面、背面，再按座位和姿态投影。横放时牌面和牌背随牌旋转。牌边纹理沿厚度方向从正面过渡到背面，不能根据屏幕上下左右猜测。缩放、透视、排列、选中描边和立直提示与换肤独立。</p>
+<p><b>所有场景共用配置。</b>整堆网格保留表面类别、牌种索引和局部纹理坐标。外观切换时统一更新共享材质与图集映射，布局、顶点位置和点击范围保持不变。图集留边防串色，缺图时保留上套有效配置。手牌、牌山、牌河、副露、动画、编辑预览都从同一入口取材，禁止在各组额外指定固定底色、底面贴图或图案。</p>
+<p><b>迁移与验收。</b>将原型里的 SideUv、BottomUv 和裸露的厚度底色收进 Edge，背面贴图归 Back，裁出的牌面和明牌底衬归 Face。沿用原图集时由导入器处理裁切。单换一项只改变对应表面，整套切换时检查四席、立直横牌、暗杠、飞牌落地和重新载入后的外观一致。</p>
+<h2>统一布局和渲染的边界</h2>
+<ol>
+<li><b>从可见状态确定每张牌的身份。</b>由 <code>PlayerMeldState</code> 中的 Kind、TileIds、CalledTileId、FromSeat、IsPlaceholder 加所属座位生成排布。来牌方向取 <code>(FromSeat − ownerSeat + 4) % 4</code>，3、2、1 依次对应上家、对家、下家。用实体 ID 匹配鸣入牌，保留赤五。加杠优先用原碰与新副露的实体差集，冷加载须由已确认的追加顺序或明确字段识别。抢杠窗口结束并确认加杠后再改变牌组。缺失来源时显示中性占位并记诊断。</li>
+<li><b>单牌描述姿态，牌组描述排列。</b>单牌包含可见身份或占位、立起或平放、正面或背面、桌面内旋转角、所在列和列内位置。牌组提供锚点、朝向、列间距、组间距、摸牌间隔及可用区域。横放改变牌体和图案，单独转图案只用于美术校正。加杠向桌心延伸，真正的牌山上下堆叠才使用高度。</li>
+<li><b>先测量，再定位。</b>在座位局部坐标中，沿行向右为 u，朝桌心为 v，高度为 z。列宽取列内最大的占宽，列高取列内各牌占高之和加间距。下一列起点为本列起点加列宽和间距。副露固定在玩家右端，后续组向左增长，组间留白。区域按最大允许组合预留空间，超界先压组距再等比缩放整区，禁止单独挤扁横牌。手牌用独立的立姿测量，平放牌的 34 × 44 仅为示例。</li>
+<li><b>投影一次。</b>先绕单牌局部中心转向，再按列定位。将每张牌八个角通过同一组座位基向量和透视参数投到屏幕。宽和长沿桌面，厚度沿高度，不能把投影后的整个 UI 连同厚度旋转。近远缩放只应用一次。按投影后的可见面、遮挡顺序绘制牌身和字，点选从前向后检查相同的轮廓。</li>
+<li><b>一份结果供所有显示入口使用。</b>每张牌输出稳定标识、顶点、图案方向、遮挡顺序与命中轮廓。静态画面、飞牌终点、编辑器骨架和点击共用结果。飞牌途中隐藏对应静态牌，落地切换到同一位置。组内新牌加入时只重排受影响的组。单牌可独立布局，不要求每张牌单独创建 Canvas。</li>
+</ol>
+<h2>编辑器和接入顺序</h2>
+<p>保留 V3 拖动整组、调透视和调厚度的操作。增加场景、来牌方向、列距、加杠间隔和基线预览。旧 JSON 没有混排数据时仍按原来的轴长和张数恢复；新布局保存局部参数和示例类型，实际对局从当前投影取牌。</p>
+<p>第一步用相同的姿态计算接通吃、碰、三种杠和立直弃牌，让静态与动画共用。第二步接入手牌、摸牌与四家牌河，之后再接牌山。保留既有全竖排样例作回归对照。</p>
+<details><summary>代码依据和验收场景</summary>
+<p>V3 的 MahjongExplicitFrontWallGraphic.BuildSkeleton 用单一牌宽和轴长求平均步距。V5ArtPrototype.RebuildMelds 与 AnimateMeldCallRoutine 各自写死位置，吃牌示例一个横第 1 张，另一个横第 3 张。AddTileToRiverP0 用列号乘 36，Tile2D5View 会转动根节点。RoundStateMachine.MeldsWithAddedKan 保留原碰来源和鸣入牌，并把新增实体追加到末尾。</p>
+<ul><li>四个座位分别覆盖吃、三方向的碰／大明杠／加杠、暗杠可见与占位。包含吃中张和带赤五的副露，切换视角不改变来牌身份。</li><li>检查立直横牌放在第 1、3、6 位和第 7 张换行。检查四组副露和加杠所需纵深。牌面无意外相交，牌缝无漏面。</li><li>对比正常落地、跳过动画、重新加载后的顶点和命中范围。加杠不移动原碰其余牌，暗杠占位不请求隐藏图案。旧布局截图与几何按原基线复核。</li></ul></details>
+<footer>本页为布局设计示意，数字只表示局部尺寸。未接入 Unity 或对局状态。</footer></article></main><script>
+const $=id=>document.getElementById(id);
+const labels={kind:['吃','碰','大明杠','加杠','暗杠','立直弃牌'],source:['上家','对家','下家'],seat:['下方','左侧','上方','右侧']};
+const state={kind:1,source:1,seat:3};
+for(const [key,options] of Object.entries(labels)) options.forEach((text,i)=>{
+ const b=document.createElement('button');b.textContent=text;b.onclick=()=>{state[key]=i;draw()};$(key).append(b);
+});
+function draw(){
+ const {kind:k,seat:s}=state,src=k===0?0:state.source;
+ for(const key in labels) [...$(key).querySelectorAll('button')].forEach((b,i)=>{
+  b.disabled=key==='source'&&(k>=4||k===0&&i!==0);
+  b.setAttribute('aria-pressed',key==='source'?k<4&&i===src:i===state[key])
+ });
+ const call=[0,src,[0,1,3][src],src,-1,2][k];
+ const faces=[['五','四','六'],['發','發','發'],['東','東','東','東'],['發','發','發'],['','中','中',''],['一','九','南','八','白','北']][k];
+ const spec={values:faces.map(f=>k===4&&s!==0?null:f||null),called:call,added:k===3};
+ const {width,height}=MeldPreview.measure(spec,2);
+ $('size').textContent=width+' × '+height;
+ $('caption').textContent=labels.kind[k]+(k<4?' · 来自'+labels.source[src]:'')+'  /  '+labels.seat[s];
+ $('notes').textContent=['吃进五万。按来牌身份横放，另外两张保持牌序。','横牌占宽比竖牌多 10。切换来牌方向可看横牌移位。','四张占四列。对家来牌暂定横放在第 2 列。','新增横牌向桌心延伸。和碰牌等宽，多占 26 的纵深。',s===0?'本家可见暗杠中间两张牌。':'他家暗杠只展示四张牌背。','第三张南为立直牌。后面各张都顺移 10。'][k];
+ $('diagram').innerHTML=MeldPreview.detail(s,spec);
+}
+TileSkin.mount(draw);
+</script></html>

@@ -36,6 +36,19 @@ V3 opens at 1200×690 (40:23). Press `C` to save a timestamped PNG under the sel
 
 While this direct table-only Player is focused, press **C** to save a PNG in the active build root's `screenshots/` folder. Each press uses a unique timestamped name (`table-YYYYMMDD-HHmmss-fff-<n>.png`); these captures are independent of the Player folder and remain with that build's evidence.
 
+## Open the native tile layout editor
+
+Run the Windows Player with the Unity tile renderer and perspective layout:
+
+```powershell
+cd player
+.\ui_proto.exe -screen-fullscreen 0 -screen-width 1280 -screen-height 720 --prototype-mahjong-table-v3 --v3-perspective --v3-panel
+```
+
+Press `P` or click the top-right projection button to compare perspective and parallel layouts. `F2` opens the tile or compass editor. The command-line options `--v3-scene FullRiver --v3-river-count 24` display four full discard rows. Existing `--prototype-layout` and `--prototype-axis-editor` commands keep the axis editor.
+
+The Unity preview source and detailed controls are documented in [V3_UNITY_TABLE.md](../doc/V3_UNITY_TABLE.md).
+
 ## Compare the redesigned wall prototype (V2)
 
 Use the same launcher with `-PrototypeVersion v2` to open the separate V2 page at 1200×690 (the supplied reference is 600×345):

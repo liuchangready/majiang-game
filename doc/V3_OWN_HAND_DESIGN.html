@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本家手牌与取回 · V3</title>
+<link rel="stylesheet" href="v3-tile-skin.css">
+<script src="v3-tile-skin.js"></script>
+<script src="v3-standing.js"></script>
+<style>
+*{box-sizing:border-box}body{background:#f4f3ee;color:#173247;margin:0;font:15px/1.65 "Microsoft YaHei",sans-serif}
+main{max-width:1180px;padding:24px;margin:auto}header,nav,.head,.actions,.controls,.status{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header,.head,.actions{justify-content:space-between}h1{font-size:28px;margin:0}small,a{color:#17645f;font-weight:bold}small{letter-spacing:.08em}a{text-decoration:none}a:hover{text-decoration:underline}nav{gap:20px}
+button{border:1px solid #c1d2d2;background:#fff;color:#173247;cursor:pointer;border-radius:7px;font:inherit;padding:7px 15px;touch-action:manipulation}
+button:hover{background:#e9f1f1}button:disabled{background:#f0f2f2;border-color:#e0e5e5;color:#89969e;cursor:default}
+button[aria-pressed=true],button.primary:not(:disabled){background:#166760;color:white;border-color:#166760}button.primary:hover:not(:disabled){background:#104c48}
+section{border-radius:15px;background:white;margin-top:14px;overflow:hidden;border:1px solid #cbd7db}
+.felt{background:radial-gradient(ellipse at 48% 45%,#385d90,#223f66 68%,#162e50);color:#eff6fb;padding:18px 22px 10px}
+.head strong{font-size:17px;color:#ffe1a2}.head span{color:#d6e5f6;font-size:14px}
+#stage{display:block;width:100%;overflow:visible;user-select:none;-webkit-user-select:none}
+#stage [role=button]{cursor:pointer;outline:0;touch-action:manipulation}
+.hit{fill:transparent;stroke:none}#stage [role=button]:focus-visible .hit{stroke:#fbe193;stroke-width:3}
+@media(hover:hover){#stage [role=button]:hover .hit{fill:#ffe7ae;fill-opacity:.22;stroke:#f9d980;stroke-width:2}}
+.actions{padding:14px 20px;min-height:80px}.status{flex:1;min-width:260px;gap:2px;display:grid}#tip{color:#526a7a;font-size:14px}p{margin:6px 0}h2{font-size:20px;margin:24px 0 8px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:28px}.cards h3{font-size:16px;margin:4px 0}details{border-top:1px solid #cad5d9;padding:14px 0;margin:20px 0}summary{font-weight:bold;cursor:pointer}li{padding:4px 0}footer{color:#526979;font-size:13px}
+#modes{gap:7px}.controls{gap:8px}code{background:#e2e9e9}
+@media(max-width:730px){main{padding:12px}h1{font-size:23px}.felt{padding:12px 7px}button{padding:6px 10px;font-size:14px}.cards{grid-template-columns:1fr;gap:10px}.actions{padding:12px}.head{padding:0 6px}.head strong,.head span{font-size:13px}.status{min-width:100%}nav{gap:12px}#stage{min-width:615px}.zoom{overflow:auto;scrollbar-width:thin}}
+</style>
+<main><header><div><small>V3　/　牌桌布局设计</small><h1>本家手牌与取回</h1></div><nav><a href="V3_FOUR_HANDS_DESIGN.html">四家手牌</a><a href="V3_TILE_LAYOUT_DESIGN.html">吃碰杠</a><a href="V3_RIICHI_RIVER_DESIGN.html">四家牌河与立直 →</a></nav></header>
+<div id="skin" role="group" aria-label="麻将牌外观"></div>
+<nav id="modes" aria-label="手牌场景"></nav>
+<section>
+<div class="felt"><div class="head"><strong id="scene"></strong><span id="counts"></span></div>
+<div class="zoom"><svg id="stage" viewBox="0 0 1080 303" role="group" aria-label="本家手牌，可用鼠标或键盘选牌"></svg></div></div>
+<div class="actions"><div class="status" aria-live="polite"><b id="current"></b><span id="tip"></span></div>
+<div class="controls"><button id="reset">重置示例</button><button id="other">打出此牌</button><button id="take" class="primary">取回手牌</button></div></div>
+</section>
+<h2>一个动作，两种落点</h2>
+<div class="cards">
+<div><h3>从手里提起</h3><p>选牌时上提 30，原来的空位保留。点「取回手牌」或再点一次提起的牌即可放回。换选另一张时，前一张先回原位。点「打出此牌」才进入牌河。</p></div>
+<div><h3>从候选中取牌</h3><p>点候选牌，同样上提并显示金色边框。右端虚线框标记摸牌位。点「取回手牌」后，只把选中的一张放到这里。可以先改选，取消高亮不等同于取消技能。</p></div>
+<div><h3>取回后再决定</h3><p>技能取回的牌与普通摸牌共用右端位置。可以再次提起或放回。打出摸牌，原手牌不动；打出其他牌，摸牌并入手牌后统一理牌。</p></div>
+</div>
+<details><summary>连续牌堆、输入与对局状态</summary><ul>
+<li>以 1280 × 720 作为整桌设计基准，底部手牌建议单张宽 64、高 96，上沿露出 6 的背边。摸牌间隔 14。示意页把底部操作区单独放大。普通手牌共用牌堆表面和分隔线，提起一张只在原位两侧断开并补可见的窄面。放回时复用原边界。</li>
+<li>使用「来源、实体标识、落点、可用操作」描述当前选择。牌位按身份绑定，两张四筒可以分别选中。原手牌回原槽，原摸牌回摸牌槽，技能选择回摸牌槽。候选只作预览，未确认前不计入手牌；已在候选区显示的原摸牌不重复绘制。选中轮廓与落点提示独立于牌面、牌边和牌背。</li>
+<li>同一个「取回手牌」按钮按来源分派。放回原牌只清本地选择，不提交出牌。技能取牌提交当前有效候选并等待确认，等待期间禁用重复提交，成功后按本人快照落位。被拒绝、过期或重连时以当前有效状态重建，不自行补牌。确认打出后没有撤销入口。</li>
+<li>袖里藏花展示本人本回合两选一和三选一示例。只有获取到第三张合法候选才显示第三项。原摸牌、岭上牌和备选牌沿用同一选择方式。他家回合的预留牌要等本人下一次普通摸牌才进入摸牌位，界面应标注「下次摸牌」，不能提前放入手牌。偷梁换柱如果接入，须等额替换指定手牌，不增加张数。</li>
+<li>点选牌或用 Tab 聚焦后按回车选择。按 Esc 取消当前选择。立直后按实际合法操作控制可选牌。示例中的手牌、候选和出牌只作本家视角预览，不在其他座位显示。</li>
+</ul></details>
+<footer>交互设计稿 · 示例数据在本页即时切换，未接入 Unity 对局。</footer></main>
+<script>
+const byId=id=>document.getElementById(id);
+const modes=['手牌取回','摸牌取回','袖里藏花 · 二选一','袖里藏花 · 三选一','碰牌后','立直后'];
+const sample=['八','九',4,4,6,'s2','s2','s3','s5r','s6','s7','s8','s8'];
+const order=['一','四','五','六','八','九',1,3,4,5,6,8,'s2','s3','s5r','s6','s7','s8','東','南','西','北','白','發','中'];
+const W=64,H=96,gap=14,left=70,Y=174,depth=6,lift=30;
+const tileName=v=>typeof v==='number'?'一二三四五六七八'[v-1]+'筒':v[0]==='s'?(v==='s5r'?'赤':'')+'一二三四五六七八'[v[1]-1]+'索':('一四五六八九'.includes(v)?v+'万':v);
+const tile=(face,id)=>({face,id});
+let mode,hand,drawn,offers,chosen,river,finished,message;
+function setup(index){
+ mode=index;
+ const base=mode===5?['四','五','六',4,4,4,6,6,6,'s2','s2','s2','發']:sample;
+ hand=base.slice(0,mode===4?10:13).map((v,i)=>tile(v,'hand'+i));
+ const original=tile(mode===5?'北':5,'drawn');
+ offers=mode===2||mode===3?[original,tile('s8','second'),tile('發','third')].slice(0,mode):[];
+ drawn=offers.length?null:original;
+ river=['北',1,'南',6,'白'];
+ finished=false;message='';
+ chosen=offers.length?offers[1]:mode===1||mode===5?drawn:hand[3];
+ render();
+}
+function available(t){
+ if(finished)return false;
+ if(offers.length)return offers.includes(t);
+ return mode!==5||t===drawn;
+}
+function choose(t){
+ if(!available(t))return;
+ if(chosen===t){clearSelection();return}
+ chosen=t;message='';render();
+}
+function clearSelection(){
+ if(!chosen)return;
+ message=offers.length?'已取消高亮，可重新选择候选牌。':tileName(chosen.face)+' 已放回原位。';
+ chosen=null;render();
+}
+function take(){
+ if(!chosen||!available(chosen))return;
+ if(!offers.length){clearSelection();return}
+ drawn=chosen;offers=[];chosen=null;
+ message=tileName(drawn.face)+' 已取回，放在右侧摸牌位。';
+ render();
+}
+function discard(){
+ if(offers.length||!chosen||!available(chosen))return;
+ river.push(chosen.face);
+ const fromDraw=chosen===drawn;
+ if(!fromDraw){
+  hand=hand.filter(t=>t!==chosen);
+  if(drawn)hand.push(drawn);
+  hand.sort((a,b)=>order.indexOf(a.face)-order.indexOf(b.face));
+ }
+ message='已打出'+tileName(chosen.face)+(fromDraw?'，原手牌保持不动。':'，摸牌已并入手牌。');
+ chosen=drawn=null;finished=true;render();
+}
+function rect(x,y,w,h,fill,r=0,extra=''){
+ return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+r+'" fill="'+fill+'" '+extra+'/>';
+}
+function textAt(x,y,s,c='#d6e6f9',size=15,anchor='middle'){
+ return '<text x="'+x+'" y="'+y+'" fill="'+c+'" font-size="'+size+'" text-anchor="'+anchor+'">'+s+'</text>';
+}
+function face(v,x,y,w,h,angle=0){
+ const horizontal=Math.abs(angle)===90;
+ return '<g transform="translate('+(x+w/2)+' '+(y+h/2)+') rotate('+angle+') scale('+(horizontal?h:w)/18+' '+(horizontal?w:h)/26+')">'+TileSkin.glyph(v)+'</g>';
+}
+function outline(x,y,w,h){
+ return rect(x-1,y-1,w+2,h+depth+2,'none',5,'stroke="#ffda80" stroke-width="3"');
+}
+function target(x){
+ return rect(x+1,Y+1,W-2,H+depth-2,'#0b233e',5,'stroke="#ffdb8d" stroke-width="2" stroke-dasharray="6 4"')+
+ textAt(x+W/2,Y+58,'摸牌位','#ffdc8c',15);
+}
+function standing(values,x,y){return StandingPreview.own(values,x,y,W,H+depth,depth)}
+function pile(values,x,y,w,h,d){
+ const edge=TileSkin.get('edge'),span=w*values.length;
+ if(!values.length)return '';
+ let p=rect(x+1,y+4,span,h+d,'#0b203a',3)+rect(x,y,span,h+d,edge.body,3,'stroke="'+edge.line+'" stroke-width="1"')+
+ rect(x,y,span,h,TileSkin.get('face').paper,3);
+ values.forEach((v,i)=>{
+  if(i)p+=rect(x+w*i-.7,y,1.4,h+d,edge.seam);
+  p+=face(v,x+w*i,y,w,h);
+ });
+ return p;
+}
+function button(t,x,y,label){
+ return '<g role="button" tabindex="0" aria-pressed="'+(chosen===t)+'" aria-label="'+label+'，'+tileName(t.face)+'" data-id="'+t.id+'">'+rect(x,y,W,H+depth,'transparent',4,'class="hit"')+'</g>';
+}
+function render(){
+ const taking=offers.length>0;
+ const board=byId('stage'),drawX=left+hand.length*W+gap;
+ let svg='',hits='';
+ const selected=hand.indexOf(chosen),drawSelected=chosen&&chosen===drawn;
+ const glow='#ffdc8c',edge=TileSkin.get('edge');
+ [...byId('modes').children].forEach((b,i)=>b.setAttribute('aria-pressed',i===mode));
+ byId('scene').textContent=finished?'已出牌 · 等待下一巡':taking?'袖里藏花 · 选一张取回':mode===5?'已立直 · 仅可摸切':mode===4?'已碰牌 · 本家回合':'本家回合 · 选择手牌';
+ byId('counts').textContent='手牌 '+hand.length+' 张　·　摸牌 '+(drawn?1:0)+' 张'+(taking?'　·　候选 '+offers.length+' 张':'')+(mode===4?'　·　碰 1 组':'');
+ if(taking){
+  const pitch=94,start=540-((offers.length-1)*pitch+W)/2;
+  svg+=textAt(65,54,'选一张取回',glow,19,'start')+textAt(65,82,'候选牌仅自己可见','#c3d6ed',15,'start');
+  offers.forEach((t,i)=>{
+   const x=start+i*pitch,y=38-(chosen===t?lift:0);
+   svg+=standing([t.face],x,y);
+   if(chosen===t)svg+=outline(x,y,W,H);
+   svg+=textAt(x+W/2,159,['原摸牌','候选二','候选三'][i],chosen===t?glow:'#d4e3f4',14);
+   hits+=button(t,x,y,['原摸牌','候选二','候选三'][i]);
+  });
+  if(chosen){
+   const x=start+offers.indexOf(chosen)*pitch+W+8,tx=drawX+W/2;
+   svg+='<path d="M'+x+' 13 H'+(tx-20)+' Q'+tx+' 13 '+tx+' 33 V154" fill="none" stroke="'+glow+'" stroke-width="1.8" stroke-dasharray="5 5"/><path d="M'+(tx-6)+' 149l6 9 6-9Z" fill="'+glow+'"/>';
+   svg+=textAt(tx-18,82,'取回到这里',glow,15,'end');
+  }
+ }else{
+  const start=540-3*37;
+  svg+=rect(start-6,2,234,27,'#142941',5)+textAt(540,21,'东一局　·　本家牌河','#c9d8e9',14);
+  const riverDepth=TileSkin.riverDepth(4);
+  svg+=pile(river,start,32,37,49,riverDepth);
+  if(finished)svg+=rect(start+5*37,31,37,50+riverDepth,'none',2,'stroke="'+glow+'" stroke-width="2"');
+  if(mode===5)svg+=rect(500,94,80,7,'white',3)+'<circle cx="540" cy="97.5" r="2.6" fill="#c82f31"/>';
+  if(chosen){
+   const tx=drawSelected?drawX+W/2:left+selected*W+W/2;
+   svg+=textAt(tx,129,(drawSelected?'摸牌':'第 '+(selected+1)+' 张')+' · '+tileName(chosen.face),glow,15);
+  }
+ }
+ const values=hand.map(t=>t.face);
+ if(selected<0)svg+=standing(values,left,Y);
+ else{
+  const x=left+selected*W;
+  svg+=standing(values.slice(0,selected),left,Y)+standing(values.slice(selected+1),x+W,Y);
+  svg+=rect(x,Y,W,H+depth,'#0f2845',3,'stroke="'+glow+'" stroke-dasharray="4 4"')+
+       textAt(x+W/2,Y+H-4,'↓',glow,19);
+  svg+=standing([chosen.face],x,Y-lift)+outline(x,Y-lift,W,H);
+ }
+ hand.forEach((t,i)=>{
+  const x=left+i*W;
+  if(available(t))hits+=button(t,x,Y-(selected===i?lift:0),'手牌第'+(i+1)+'张');
+  else if(!finished)svg+=rect(x,Y,W,H+depth,'#122948','0','opacity=".29"');
+ });
+ if(drawn){
+  const y=drawSelected?Y-lift:Y;
+  if(drawSelected)svg+=rect(drawX,Y,W,H+depth,'#0f2845',3,'stroke="'+glow+'" stroke-dasharray="4 4"')+textAt(drawX+W/2,Y+H-4,'↓',glow,19);
+  svg+=standing([drawn.face],drawX,y);
+  if(drawSelected)svg+=outline(drawX,y,W,H);
+  if(available(drawn))hits+=button(drawn,drawX,y,'右侧摸牌');
+ }
+ if(taking)svg+=target(drawX);
+ if(mode===4){
+  const x=867,y=214,d=TileSkin.meldDepth(5);
+  svg+=textAt(x+70,196,'碰 · 对家','#d6e6f9',14)+pile(['中'],x,y,40,56,d)+pile(['中'],x+96,y,40,56,d);
+  svg+=rect(x+40,y+16,56,40+d,edge.body,2)+rect(x+40,y+16,56,40,TileSkin.get('face').paper,2)+face('中',x+40,y+16,56,40,-90);
+ }
+ if(drawn||taking)svg+=textAt(drawX+W/2,298,'摸牌','#c5d6ec',14);
+ svg+=textAt(left,298,'手牌','#c5d6ec',14,'start');
+ const focused=document.activeElement?.dataset?.id;
+ board.innerHTML=StandingPreview.defs+svg+hits;
+ const tiles=[...hand,...offers,drawn].filter(Boolean);
+ board.querySelectorAll('[data-id]').forEach(g=>{
+  const t=tiles.find(v=>v.id===g.dataset.id);
+  g.onclick=()=>choose(t);
+  g.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();choose(t)}};
+  if(g.dataset.id===focused)g.focus({preventScroll:true});
+ });
+ byId('current').textContent=chosen?tileName(chosen.face)+' · '+(taking?'可取回至摸牌位':drawSelected?'可放回摸牌位':'可放回第 '+(selected+1)+' 个牌位'):message||'请选择一张牌';
+ byId('tip').textContent=finished?'本巡展示结束。可重置或切换场景。':taking?'点候选牌改选，确认取回后另外的候选不进入手牌。':mode===5?'已立直，示例中只有右侧摸牌可操作。':chosen?'可以改选其他牌，或再点一次当前牌放回原位。':'点选手牌或摸牌，提起后可放回或打出。';
+ byId('take').disabled=!chosen;
+ byId('other').disabled=!chosen;
+ byId('other').textContent=taking?'取消选择':'打出此牌';
+}
+modes.forEach((name,index)=>{
+ const b=document.createElement('button');b.textContent=name;b.onclick=()=>setup(index);byId('modes').append(b);
+});
+byId('reset').onclick=()=>setup(mode);
+byId('take').onclick=take;
+byId('other').onclick=()=>offers.length?clearSelection():discard();
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&e.target.tagName!=='SELECT')clearSelection()});
+setup(location.hash==='#skill'?2:0);
+TileSkin.mount(render);
+</script></html>
