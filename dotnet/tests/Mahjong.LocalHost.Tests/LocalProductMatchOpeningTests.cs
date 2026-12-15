@@ -1,0 +1,258 @@
+#nullable enable
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Mahjong.Client;
+using Mahjong.Contracts;
+using Mahjong.Contracts.Wire;
+using Mahjong.Domain;
+using Mahjong.Domain.Stacking;
+using Mahjong.TableRuntime;
+using Xunit;
+
+namespace Mahjong.LocalHost.Tests
+{
+    [Collection("LocalHostSerial")]
+    public sealed class LocalProductMatchOpeningTests
+    {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task FourthFirstDiscardSettlesOnlyFourMatchingWinds(bool sameWind)
+        {
+            await using var harness = new P41Harness();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            CancellationToken ct = timeout.Token;
+            var lastTile = new TileId(sameWind ? 108 : 112);
+            RoundStateMachine opening = DealFourWindsFixture(lastTile);
+            if (sameWind)
+            {
+                RoundStateMachine firstGo = opening;
+                for (int seat = 1; seat < 4; seat++)
+                    firstGo = firstGo.Execute(RoundCommand.Discard(firstGo.RoundId, seat,
+                        new TileId(108 + seat), Array.Empty<int>())).State!;
+                RoundTransition window = firstGo.Execute(RoundCommand.Discard(firstGo.RoundId, 0, lastTile, new[] { 1 }));
+                Assert.Equal(RoundPhase.ResponseWindow, window.State!.Phase);
+                Assert.False(window.State.IsFourWindsPending);
+                RoundStateMachine pending = window.State.Execute(RoundCommand.Pass(firstGo.RoundId, 1)).State!;
+                Assert.True(pending.IsFourWindsPending);
+                Assert.Equal(firstGo.Tiles.WallRemaining, pending.Tiles.WallRemaining);
+                RoundStateMachine restored = RoundRecoveryCodec.Decode(RoundRecoveryCodec.Encode(
+                    RoundRecovery.Capture(pending))).ToStateMachine();
+                Assert.True(restored.IsFourWindsPending);
+                Assert.False(restored.Execute(RoundCommand.Draw(restored.RoundId, 1)).IsAccepted);
+            }
+
+            harness.Options.InitialRound = opening;
+            harness.Options.SeatPlan = LocalTableSeatPlan.AllFourHumanSeats;
+            await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(harness.Options, ct);
+            async Task<(TableSession Session, LocalTableRuntime Runtime)> ConnectAsync(int seat)
+            {
+                LocalTableConnectionTicket ticket = room.CreatePlayerTicket(seat);
+                ITableChannel channel = await room.ConnectAsync(ticket, ct);
+                var session = new TableSession(channel, new InMemoryOutboxStore());
+                await session.OpenAsync(new TableSessionOpenRequest(ticket.Value, "four-winds-seat-" + seat), ct);
+                while (session.State != TableConnectionState.Ready)
+                {
+                    Assert.True(session.State != TableConnectionState.Faulted,
+                        session.LastError + " " + DebugTerminationSink.LastTermination?.Detail);
+                    await session.PumpOnceAsync(ct);
+                }
+                return (session, ((LocalTableChannel)channel).RuntimeForMatch!);
+            }
+
+            async Task<PlayerSnapshot> DiscardAsync(TableSession session, int seat, TileId tile)
+            {
+                while (session.PlayerSnapshot?.PrivateView?.Decision == null) await session.PumpOnceAsync(ct);
+                PlayerSnapshot before = session.PlayerSnapshot!;
+                var decision = before.PrivateView.Decision;
+                var discard = decision.Actions.Single(action =>
+                    action.ActionType == (uint)ProtocolActionType.DiscardTile && action.TileIds.Contains((uint)tile.Value));
+                var payload = CommandPayloadFactory.SubmitAction(before.RoundId, decision.DecisionId,
+                    decision.ControlEpoch, ProtocolActionType.DiscardTile, tileIds: discard.TileIds.ToArray(), optionId: discard.OptionId);
+                var command = new ProtocolCommand(CommandKind.SubmitAction, payload, new RequestId("first-discard-" + seat),
+                    session.Binding!.Scope.ScopeId, new StateVersion(before.StateVersion), new RoundId(before.RoundId),
+                    new DecisionId(decision.DecisionId), new ControlEpoch(decision.ControlEpoch));
+                Assert.True((await session.SubmitAsync(command, ct)).Sent);
+                return before;
+            }
+
+            (TableSession player, LocalTableRuntime runtime) = await ConnectAsync(0);
+            var sessions = new[] { player, (await ConnectAsync(1)).Session, (await ConnectAsync(2)).Session,
+                (await ConnectAsync(3)).Session };
+            for (int seat = 1; seat < sessions.Length; seat++)
+                await DiscardAsync(sessions[seat], seat, new TileId(108 + seat));
+
+            PlayerSnapshot before = await DiscardAsync(player, 0, lastTile);
+
+            var expectedPhase = sameWind ? GamePhase.RoundEnd : GamePhase.CheatWindow;
+            try
+            {
+                do { await player.PumpOnceAsync(ct); }
+                while (player.PlayerSnapshot!.StateVersion <= before.StateVersion ||
+                       player.PlayerSnapshot.PublicView.Board.Phase != expectedPhase);
+            }
+            catch (OperationCanceledException exception)
+            {
+                var authority = runtime.ActorForTest.GetRoundStateForHost();
+                throw new InvalidOperationException(
+                    "Client=" + player.PlayerSnapshot?.PublicView.Board.Phase + "; authority=" + authority.Phase +
+                    "; pendingFourWinds=" + authority.IsFourWindsPending + "; projection=" + runtime.ActorForTest.PublicationFault +
+                    "; driver=" + runtime.DriverForTest.DescribeDriverForTest(), exception);
+            }
+            PlayerSnapshot after = player.PlayerSnapshot;
+            Assert.Equal(before.PublicView.Board.WallRemaining - (sameWind ? 0U : 1U), after.PublicView.Board.WallRemaining);
+            if (sameWind)
+            {
+                Assert.Equal("FOUR_WINDS", Assert.Single(after.PublicView.SettlementEvents, item => item.DrawGame != null).DrawGame.Reason);
+                Assert.Equal(before.PublicView.Board.Scores.Select(score => score.Score), after.PublicView.Board.Scores.Select(score => score.Score));
+            }
+            else
+            {
+                Assert.Equal(1, after.PublicView.Board.CurrentSeat);
+                Assert.Empty(after.PublicView.SettlementEvents);
+            }
+
+            foreach (TableSession session in sessions) await session.CloseAsync("TEST_DONE", ct);
+        }
+
+        private static RoundStateMachine DealFourWindsFixture(TileId lastTile)
+        {
+            const int dealerSeat = 1;
+            var spec = new RoundSpec("four-winds", dealerSeat, 1, 0, 0,
+                new long[] { 25_000L, 25_000L, 25_000L, 25_000L }, 0, automaticFourWinds: true);
+            TileId[] order = Enumerable.Range(0, TileId.Count).Select(id => new TileId(id)).ToArray();
+            TilePositionMap layout = TilePositionMap.CreateDealt(RecordedRandomDraw.Create("layout", order), dealerSeat);
+            for (int seat = 0; seat < 4; seat++)
+            {
+                TileId anchor = layout.TilesInZone(TileZone.Hand, seat).First(tile => tile.TypeIndex < 27);
+                int from = Array.IndexOf(order, seat == 0 ? lastTile : new TileId(108 + seat));
+                int to = Array.IndexOf(order, anchor);
+                (order[from], order[to]) = (order[to], order[from]);
+            }
+
+            return RoundStateMachine.CreateDealt(spec,
+                TilePositionMap.CreateDealt(RecordedRandomDraw.Create("winds", order), dealerSeat));
+        }
+
+        [Fact]
+        public async Task MatchRoundAppliesOpeningChoiceAndKeepsTileConservation()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            int roundAiCreated = 0;
+            var options = new LocalMatchHostOptions
+            {
+                SaveDirectory = Path.Combine(harness.Root, "product-opening"),
+                MatchId = "product-opening",
+                OwnerInstanceId = "product-opening-owner",
+                Environment = harness.Options.Environment,
+                Rules = new MatchRuleConfig(MatchLength.Tonpuusen),
+                RoundAiFactory = () =>
+                {
+                    roundAiCreated++;
+                    return new LocalAiOptions();
+                }
+            };
+            LocalMatchCoordinator match = await LocalMatchCoordinator.OpenAsync(options, ct);
+            try
+            {
+                match.ConfigureNextRound("octopus", false, new ShuffleSelection?[]
+                {
+                    new ShuffleSelection(ShuffleTarget.Kokushi), null, null, null
+                });
+                LocalMatchRound round = await match.OpenRoundAsync(ct);
+                Assert.Equal(1, roundAiCreated);
+                var session = new TableSession(round.Channel, new InMemoryOutboxStore());
+                using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connect.CancelAfter(TimeSpan.FromSeconds(5));
+                await session.OpenAsync(new TableSessionOpenRequest(round.Ticket, "product-opening-client"), connect.Token);
+                while (session.State != TableConnectionState.Ready)
+                    await session.PumpOnceAsync(connect.Token);
+                LocalTableRuntime runtime = ((LocalTableChannel)round.Channel).RuntimeForMatch!;
+                Assert.True(runtime.StoreForTest.UsesFourSecondTurns);
+                TableTimingSnapshot timing = await runtime.ActorForTest.GetTimingSnapshotAsync(ct);
+                Assert.All(timing.Seats, seat => Assert.Equal(20_000L, seat.RemainingReserveMillis));
+                for (int attempt = 0; timing.Seats[0].Timing == null && attempt < 100; attempt++)
+                {
+                    await Task.Delay(20, ct);
+                    timing = await runtime.ActorForTest.GetTimingSnapshotAsync(ct);
+                }
+                DecisionTiming firstTurn = Assert.IsType<DecisionTiming>(timing.Seats[0].Timing);
+                Assert.Equal(4_000L, firstTurn.BaseMillis);
+                Assert.Equal(24_000L, firstTurn.DeadlineMillis - firstTurn.OpensAtMillis);
+
+                RoundStateMachine state = runtime.ActorForTest.GetRoundStateForHost();
+                Assert.False(state.Spec.ConfirmSeatZeroDraw);
+                ConservationReport conservation = TilePositionMap.Validate(state.Tiles);
+                Assert.True(conservation.IsValid);
+                Assert.Equal(136, conservation.AssignedCount);
+                Assert.Equal(90, runtime.ActorForTest.GetCheatLedgerForHost().Balances[0]);
+                Assert.Throws<InvalidOperationException>(() =>
+                    match.ConfigureNextRound("player", false, null));
+                await session.CloseAsync("TEST_DONE", CancellationToken.None);
+                LocalMatchRound recovered = await match.OpenRoundAsync(ct);
+                Assert.Equal(round.RoundId, recovered.RoundId);
+                Assert.Equal(2, roundAiCreated);
+                await recovered.Channel.OpenAsync(
+                    new TableChannelConnectRequest(recovered.Ticket, "product-opening-recovered", null), ct);
+                LocalTableRuntime recoveredRuntime = ((LocalTableChannel)recovered.Channel).RuntimeForMatch!;
+                Assert.True(recoveredRuntime.StoreForTest.UsesFourSecondTurns);
+            }
+            finally
+            {
+                await match.DisposeAsync();
+            }
+        }
+
+        [Fact]
+        public void MatchClockSpendsOnlyTimeOverFourSecondsAndResetsForNextRound()
+        {
+            var clock = new DecisionClock(LocalSnapshotFacts.ConfigureDecisionClock(useFourSecondTurns: true));
+            clock.BeginRound("east-1", 0L);
+
+            DecisionTiming first = clock.Open(new DecisionKey("east-1", 0, "first"), 0L);
+            Assert.True(clock.Complete(first.Key, 4_000L));
+            Assert.Equal(20_000L, clock.RemainingReserve(0));
+
+            DecisionTiming second = clock.Open(new DecisionKey("east-1", 0, "second"), 12_000L);
+            Assert.True(clock.Complete(second.Key, 19_000L));
+            Assert.Equal(17_000L, clock.RemainingReserve(0));
+            Assert.Equal(20_000L, clock.RemainingReserve(1));
+
+            DecisionTiming third = clock.Open(new DecisionKey("east-1", 0, "third"), 30_000L);
+            Assert.Equal(51_000L, third.DeadlineMillis);
+            Assert.False(clock.Expire(third.Key, third.Generation, 50_999L));
+            Assert.True(clock.Expire(third.Key, third.Generation, 51_000L));
+            Assert.Equal(0L, clock.RemainingReserve(0));
+            DecisionTiming fourth = clock.Open(new DecisionKey("east-1", 0, "fourth"), 60_000L);
+            Assert.Equal(64_000L, fourth.DeadlineMillis);
+
+            clock.BeginRound("east-2", 65_000L);
+            DecisionTiming nextRound = clock.Open(new DecisionKey("east-2", 0, "first"), 65_000L);
+            Assert.Equal(89_000L, nextRound.DeadlineMillis);
+        }
+
+        [Fact]
+        public async Task LegacyRoundRetainsItsClockWhenReopenedWithNewMatchOptions()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            harness.Options.AutoPlay = false;
+            await using (LocalTableRuntime initial = await LocalTableRuntime.OpenAsync(harness.Options, ct))
+            {
+                TableTimingSnapshot timing = await initial.ActorForTest.GetTimingSnapshotAsync(ct);
+                Assert.All(timing.Seats, seat => Assert.Equal(3_000L, seat.RemainingReserveMillis));
+            }
+
+            harness.Options.UseFourSecondTurns = true;
+            await using LocalTableRuntime restored = await LocalTableRuntime.OpenAsync(harness.Options, ct);
+            Assert.False(restored.StoreForTest.UsesFourSecondTurns);
+            TableTimingSnapshot recovered = await restored.ActorForTest.GetTimingSnapshotAsync(ct);
+            Assert.All(recovered.Seats, seat => Assert.Equal(3_000L, seat.RemainingReserveMillis));
+        }
+    }
+}

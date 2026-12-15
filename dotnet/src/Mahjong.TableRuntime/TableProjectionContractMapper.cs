@@ -281,11 +281,22 @@ namespace Mahjong.TableRuntime
             }
 
             ValidateOwnerMatchesSnapshot(source, owner);
+            long? runtimeOfferRemainingMs = null;
+            if (source.Public.Clocks.Count == 4)
+            {
+                ClockView seatClock = source.Public.Clocks[source.Seat];
+                if (seatClock.DecisionSeat == source.Seat)
+                {
+                    runtimeOfferRemainingMs = seatClock.DeadlineRemainingMs;
+                }
+            }
+
             PrivateCheatView cheat = MapOwnerCheat(
                 owner.Cheat,
                 time,
                 source.Private.Cheat != null && source.Private.Cheat.HasPreparation,
-                OwnerSelectableTileIds(owner));
+                OwnerSelectableTileIds(owner),
+                runtimeOfferRemainingMs);
             var ownerMelds = new List<MeldView>(owner.Melds.Count);
             for (int i = 0; i < owner.Melds.Count; i++)
             {
@@ -352,7 +363,8 @@ namespace Mahjong.TableRuntime
             TableOwnerCheatView owner,
             TableProjectionTimeContext time,
             bool hasPreparation = false,
-            IReadOnlyList<uint>? selectableTileIds = null)
+            IReadOnlyList<uint>? selectableTileIds = null,
+            long? runtimeOfferRemainingMillis = null)
         {
             if (owner == null)
             {
@@ -379,9 +391,12 @@ namespace Mahjong.TableRuntime
             TileMarkView? tileMark = owner.MarkGroups.Count == 0 && (selectableTileIds == null || selectableTileIds.Count == 0)
                 ? null
                 : MapTileMark(owner.MarkGroups, selectableTileIds ?? Array.Empty<uint>());
+            long? offerRemaining = owner.LifecycleMode == Mahjong.Domain.Cheat.CheatLifecycleMode.RuntimeArming
+                ? runtimeOfferRemainingMillis
+                : (long?)null;
             SleeveBloomView? immediate = owner.ImmediateOffer == null
                 ? null
-                : MapSleeveBloom(owner.ImmediateOffer, time);
+                : MapSleeveBloom(owner.ImmediateOffer, time, offerRemaining);
             SleeveBloomView? offTurn = owner.OffTurnOffer == null
                 ? null
                 : MapSleeveBloom(owner.OffTurnOffer, time);
@@ -393,7 +408,7 @@ namespace Mahjong.TableRuntime
                     owner.Reservation.WindowId);
             BeamSwapView? beam = owner.BeamSwapOffer == null
                 ? null
-                : MapBeamSwap(owner.BeamSwapOffer);
+                : MapBeamSwap(owner.BeamSwapOffer, owner.MarkGroups, owner.LifecycleMode, offerRemaining);
 
             return new PrivateCheatView(
                 owner.Balance,
@@ -408,7 +423,14 @@ namespace Mahjong.TableRuntime
                 reservation,
                 owner.WindowId,
                 beam,
-                null);
+                null,
+                (uint)owner.ArmedKind,
+                checked((ulong)owner.ArmRevision),
+                checked((uint)owner.CompletedDrawOrdinal),
+                checked((uint)owner.NextDrawOrdinal),
+                checked((uint)owner.TargetDrawOrdinal),
+                owner.SkipReason,
+                (uint)owner.LifecycleMode);
         }
 
         /// <summary>
@@ -842,7 +864,8 @@ namespace Mahjong.TableRuntime
 
         private static SleeveBloomView MapSleeveBloom(
             TableOwnerSleeveBloomOfferView offer,
-            TableProjectionTimeContext time)
+            TableProjectionTimeContext time,
+            long? runtimeRemainingMillis = null)
         {
             bool hasDeadline = offer.DeadlineMillis > 0;
             bool bootMatches = string.IsNullOrEmpty(offer.BootId) ||
@@ -850,6 +873,11 @@ namespace Mahjong.TableRuntime
             long remaining = hasDeadline && bootMatches
                 ? Remaining(offer.DeadlineMillis, time.MonotonicNowMs)
                 : 0;
+            if (!hasDeadline && runtimeRemainingMillis.HasValue)
+            {
+                hasDeadline = true;
+                remaining = runtimeRemainingMillis.Value;
+            }
             return new SleeveBloomView(
                 offer.OfferId,
                 offer.Mode == Mahjong.Domain.Cheat.SleeveBloomOfferMode.Immediate
@@ -862,28 +890,57 @@ namespace Mahjong.TableRuntime
                 offer.WindowId,
                 null,
                 unchecked((uint)offer.CreatedTurnNumber),
-                MapDrawKind(offer.DrawKind));
+                MapDrawKind(offer.DrawKind),
+                offer.ThirdTileId,
+                offer.FirstCanTsumo,
+                offer.FirstCanClosedKan,
+                offer.SecondCanTsumo,
+                offer.SecondCanClosedKan,
+                offer.ThirdCanTsumo,
+                offer.ThirdCanClosedKan);
         }
 
-        private static BeamSwapView MapBeamSwap(TableOwnerBeamSwapOfferView offer)
+        private static BeamSwapView MapBeamSwap(
+            TableOwnerBeamSwapOfferView offer,
+            IReadOnlyList<TableOwnerMarkGroupView> markGroups,
+            Mahjong.Domain.Cheat.CheatLifecycleMode lifecycleMode,
+            long? runtimeRemainingMillis = null)
         {
+            var marked = new HashSet<uint>();
+            for (int g = 0; g < markGroups.Count; g++)
+            {
+                IReadOnlyList<uint> tiles = markGroups[g].TileIds;
+                for (int t = 0; t < tiles.Count; t++)
+                {
+                    marked.Add(tiles[t]);
+                }
+            }
+
+            bool redactUnmarked = lifecycleMode == Mahjong.Domain.Cheat.CheatLifecycleMode.RuntimeArming;
             var candidates = new List<BeamSwapCandidateView>(offer.Candidates.Count);
             for (int i = 0; i < offer.Candidates.Count; i++)
             {
                 TableOwnerBeamSwapCandidateView candidate = offer.Candidates[i];
+                uint? visibleTileId = !redactUnmarked || marked.Contains(candidate.TileId)
+                    ? candidate.TileId
+                    : (uint?)null;
                 candidates.Add(new BeamSwapCandidateView(
                     unchecked((uint)candidate.SlotIndex),
                     MapSlotKind(candidate.SlotKind),
                     unchecked((uint)candidate.SlotIndex),
-                    candidate.TileId));
+                    visibleTileId,
+                    "cand-" + i));
             }
 
+            bool hasDeadline = lifecycleMode == Mahjong.Domain.Cheat.CheatLifecycleMode.RuntimeArming &&
+                               runtimeRemainingMillis.HasValue;
+            long remaining = hasDeadline ? runtimeRemainingMillis!.Value : 0L;
             return new BeamSwapView(
                 offer.OfferId,
                 candidates,
                 offer.EligibleHandTileIds,
-                false,
-                0,
+                hasDeadline,
+                remaining,
                 offer.DrawnTileId);
         }
 
@@ -1004,6 +1061,16 @@ namespace Mahjong.TableRuntime
                 }
 
                 return null;
+            }
+
+            if (source.IsClosedKan != (meld.Type == ProtocolMeldType.ClosedKan))
+            {
+                throw Invalid("The supplemental kan meld disagrees with the committed closed-kan flag.");
+            }
+
+            if (source.IsClosedKan && meld.TileIds.Count != 4)
+            {
+                throw Invalid("A closed kan requires all four owner tile identities.");
             }
 
             if (source.TileIds.Count == 4)

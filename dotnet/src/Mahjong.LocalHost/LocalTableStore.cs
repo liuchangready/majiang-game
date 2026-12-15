@@ -6,6 +6,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Contracts;
+using Mahjong.Domain;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -590,11 +591,23 @@ namespace Mahjong.LocalHost
 
                 var save = new LocalSave
                 {
-                    FileFormatVersion = 1,
+                    FileFormatVersion = _options.UseFourSecondTurns ? LocalSave.FourSecondTurnFileFormatVersion : 1,
                     RoomId = _options.RoomId,
                     Origin = LocalSaveOrigin.Local,
                     RulesetVersion = _options.RulesetVersion
                 };
+                if (_options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy)
+                {
+                    RoundRecoveryState initial = RoundRecoveryCodec.Decode(initialCheckpoint.StatePayload);
+                    if (initial.Version == 0 && initial.Events.Count == 0 && initial.Tiles.DrawnTile.HasValue &&
+                        initial.Tiles.DrawnTile.Value.Seat == initial.Spec.DealerSeat)
+                    {
+                        if (save.FileFormatVersion == 1) save.FileFormatVersion = 2;
+                        save.MortalOpeningRoundId = initial.Spec.RoundId;
+                        save.MortalOpeningDealerSeat = initial.Spec.DealerSeat;
+                        save.MortalOpeningDealerDraw = initial.Tiles.DrawnTile.Value.Tile.Value;
+                    }
+                }
                 ApplyCheckpointToSave(save, initialCheckpoint, initialCheckpoint.TimingVersion);
                 save.CurrentState.ControlEpoch = _leaseEpoch.Value;
                 save.CurrentState.StateVersion = initialCheckpoint.StateVersion;
@@ -607,6 +620,26 @@ namespace Mahjong.LocalHost
                 PersistOrThrow(save, cancellationToken);
                 _save = save;
                 return default;
+            }
+        }
+
+        // A resumed round keeps the policy selected when its first checkpoint was committed.
+        internal bool UsesFourSecondTurns
+        {
+            get { lock (_gate) return _save?.FileFormatVersion == LocalSave.FourSecondTurnFileFormatVersion; }
+        }
+
+        internal TileId? MortalOpeningDealerDraw(TableCheckpoint checkpoint, RoundStateMachine round)
+        {
+            lock (_gate)
+            {
+                if (_save == null ||
+                    _save.MortalOpeningRoundId != round.RoundId ||
+                    _save.MortalOpeningDealerSeat != round.DealerSeat ||
+                    !_save.MortalOpeningDealerDraw.HasValue ||
+                    TablePayloadSha256.Compute(LocalSaveCodec.EncodeCheckpoint(checkpoint)) != _save.CheckpointSha256)
+                    return null;
+                return new TileId(_save.MortalOpeningDealerDraw.Value);
             }
         }
 

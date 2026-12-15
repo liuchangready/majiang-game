@@ -81,7 +81,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             TestScreenshotHelper.CaptureFrame(fileName, width, height);
         }
 
-        private IEnumerator LoadAndBindTableSceneAsync(bool hasDecision = true)
+        private IEnumerator LoadAndBindTableSceneAsync(bool hasDecision = true, Action<PlayerSnapshot>? configureBaseline = null)
         {
             var root = AppRoot.EnsureInitialized(new AppConfig());
             var loadTask = root.Router.LoadAsync(SceneId.Table);
@@ -116,6 +116,7 @@ namespace Mahjong.Unity.Tests.PlayMode
 
             var syncCorrelationId = _channel.SentEnvelopes[_channel.SentEnvelopes.Count - 1].CorrelationId;
             var sync = CreatePlayerBaselineEnvelope("session_table_1", "room_table_1", 0, correlationId: syncCorrelationId, hasDecision: hasDecision);
+            configureBaseline?.Invoke(sync.SyncResponse.Player);
             _channel.EnqueueEnvelope(sync);
             pump = _session.PumpOnceAsync(CancellationToken.None);
             while (!pump.IsCompleted) yield return null;
@@ -131,6 +132,33 @@ namespace Mahjong.Unity.Tests.PlayMode
             }
 
             Canvas.ForceUpdateCanvases();
+        }
+
+        [UnityTest]
+        public IEnumerator TurnCountdown_ShowsTurnTimeBeforeSpendingRoundReserve()
+        {
+            yield return LoadAndBindTableSceneAsync();
+            var label = FormalField<TextMeshProUGUI>("_turnCountdownText");
+            var active = CreatePlayerPushEnvelope().PlayerUpdate.Snapshot;
+            active.PrivateView.Decision.DeadlineRemainingMs = 24_000;
+            active.PublicView.Clocks.Add(new ClockView
+            {
+                DecisionSeat = 0, DeadlineRemainingMs = 24_000, ReserveRemainingMs = 20_000
+            });
+            _presenter!.OnSessionViewChanged(this, FormalProbeView(active));
+            var update = typeof(TablePresenter).GetMethod("UpdateCountdown", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            update.Invoke(_presenter, null);
+            StringAssert.IsMatch(@"^本回合 (4\.0|3\.[89])秒  \|  本局储备 20\.0秒$", label.text);
+
+            var reserve = CreatePlayerPushEnvelope(stateVersion: 3, eventSeq: 103, projectionSeq: 3).PlayerUpdate.Snapshot;
+            reserve.PrivateView.Decision.DeadlineRemainingMs = 17_000;
+            reserve.PublicView.Clocks.Add(new ClockView
+            {
+                DecisionSeat = 0, DeadlineRemainingMs = 17_000, ReserveRemainingMs = 20_000
+            });
+            _presenter.OnSessionViewChanged(this, FormalProbeView(reserve));
+            update.Invoke(_presenter, null);
+            StringAssert.IsMatch(@"^本回合 0\.0秒  \|  本局储备 (17\.0|16\.[89])秒$", label.text);
         }
 
         private SessionViewState FormalProbeView(PlayerSnapshot snap, bool baseline = false, TableConnectionState state = TableConnectionState.Ready)
@@ -740,6 +768,35 @@ namespace Mahjong.Unity.Tests.PlayMode
         }
 
         [UnityTest]
+        public IEnumerator LiteMatch_TableAutomaticallyOpensConfirmedSettlementOnce()
+        {
+            LocalLiteRunContext.Initialize(Path.Combine(Application.temporaryCachePath,
+                "lite-table-settlement-" + Guid.NewGuid().ToString("N")), "test", "test", "test");
+            try
+            {
+                yield return LoadAndBindTableSceneAsync();
+                var navigation = new RecordingAutoSettlementNavigation();
+                _presenter!.Bind(_coordinator, navigation, _coordinator, navigation.OpenSettlement);
+                yield return null;
+                Assert.AreEqual(0, navigation.AutomaticOpens, "An active hand must remain on the table.");
+
+                var snapshot = CreatePlayerBaselineEnvelope(stateVersion: 4, eventSeq: 104, hasDecision: false).SyncResponse.Player;
+                snapshot.PublicView.Board.Phase = GamePhase.RoundEnd;
+                snapshot.PublicView.SettlementRoundId = "round_1";
+                var state = FormalProbeView(snapshot);
+                _presenter.OnSessionViewChanged(this, state);
+                yield return null;
+                Assert.AreEqual(1, navigation.AutomaticOpens);
+                Assert.AreEqual("round_1", navigation.OpenedRoundId);
+
+                _presenter.OnSessionViewChanged(this, state);
+                yield return null;
+                Assert.AreEqual(1, navigation.AutomaticOpens);
+            }
+            finally { LocalLiteRunContext.ResetForTest(); }
+        }
+
+        [UnityTest]
         public IEnumerator Step08_Reconnect_BaselineReset_And_SettlementNavigation()
         {
             yield return LoadAndBindTableSceneAsync();
@@ -889,6 +946,54 @@ namespace Mahjong.Unity.Tests.PlayMode
             ExecuteEvents.Execute(b.gameObject, e, ExecuteEvents.pointerDownHandler);
             ExecuteEvents.Execute(b.gameObject, e, ExecuteEvents.pointerUpHandler);
             ExecuteEvents.Execute(b.gameObject, e, ExecuteEvents.pointerClickHandler);
+        }
+
+        private static Vector2 ButtonScreenCenter(Canvas canvas, Button button)
+        {
+            var rect = button.GetComponent<RectTransform>();
+            var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            Vector3 worldCenter = rect.TransformPoint(rect.rect.center);
+            return RectTransformUtility.WorldToScreenPoint(camera, worldCenter);
+        }
+
+        private static bool RaycastHitsTarget(Vector2 screenPoint, GameObject target, out List<RaycastResult> results)
+        {
+            results = new List<RaycastResult>();
+            var pointer = new PointerEventData(EventSystem.current) { position = screenPoint };
+            EventSystem.current.RaycastAll(pointer, results);
+            return results.Count > 0 &&
+                   (results[0].gameObject == target || results[0].gameObject.transform.IsChildOf(target.transform));
+        }
+
+        private static void RaycastAndClickButton(Canvas canvas, Button button)
+        {
+            Vector2 center = ButtonScreenCenter(canvas, button);
+            Assert.IsTrue(
+                RaycastHitsTarget(center, button.gameObject, out var results),
+                $"Expected raycast at {center} to hit {button.name}, top hit was {(results.Count > 0 ? results[0].gameObject.name : "<none>")}");
+            var pointer = new PointerEventData(EventSystem.current)
+            {
+                button = PointerEventData.InputButton.Left,
+                pointerId = -1,
+                position = center
+            };
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerClickHandler);
+        }
+
+        private static void AssertButtonContainedInPanel(Canvas canvas, RectTransform panel, RectTransform button)
+        {
+            var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            var corners = new Vector3[4];
+            button.GetWorldCorners(corners);
+            for (int i = 0; i < corners.Length; i++)
+            {
+                Vector2 screenCorner = RectTransformUtility.WorldToScreenPoint(camera, corners[i]);
+                Assert.IsTrue(
+                    RectTransformUtility.RectangleContainsScreenPoint(panel, screenCorner, camera),
+                    $"Corner {i} ({screenCorner}) of {button.name} extends outside {panel.name}.");
+            }
         }
 
         [UnityTest]
@@ -1233,6 +1338,421 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.IsTrue(dialog.activeInHierarchy);
             _presenter.OnSessionViewChanged(this, FormalProbeView(snap, false, TableConnectionState.Closed));
             Assert.IsFalse(dialog.activeInHierarchy, "dialog must close when authorization is lost");
+        }
+
+        [UnityTest]
+        public IEnumerator LiteSleevePreselectionCanBeCancelledBeforeAnOrdinaryDraw() => LiteConfirmDraw(cancel: true);
+
+        [UnityTest]
+        public IEnumerator LiteTileMarkRemainsVisibleBetweenTurnsAndSubmitsFourSelectedTiles() =>
+            LiteCheatAfterAutomaticDraw(CommandKind.SubmitTileMark);
+
+        [UnityTest]
+        public IEnumerator LiteSleeveBloomCanActivateAfterAnAutomaticDraw() =>
+            LiteCheatAfterAutomaticDraw(CommandKind.SubmitSleeveBloom);
+
+        [UnityTest]
+        public IEnumerator LiteBeamSwapCanActivateAfterAnAutomaticDraw() =>
+            LiteCheatAfterAutomaticDraw(CommandKind.SubmitBeamSwap);
+
+        private IEnumerator LiteCheatAfterAutomaticDraw(CommandKind expected)
+        {
+            static void UseOpeningBoard(PlayerSnapshot snapshot)
+            {
+                var board = snapshot.PublicView.Board;
+                board.Phase = GamePhase.CheatWindow;
+                board.LastDiscard = null;
+                board.DoraIndicators.RemoveAt(1);
+                foreach (PlayerPublicView seat in board.Players)
+                {
+                    seat.Discards.Clear();
+                    seat.Melds.Clear();
+                    seat.ConcealedMelds.Clear();
+                    seat.Riichi = false;
+                }
+            }
+
+            yield return LoadAndBindTableSceneAsync(false, UseOpeningBoard);
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-lite-cheats-" + Guid.NewGuid().ToString("N")), "test", "test", "test");
+            try
+            {
+                var mark = FormalButton("TileMarkButton");
+                var sleeve = FormalButton("SleeveBloomButton");
+                var beam = FormalButton("BeamSwapButton");
+                var buttons = new[] { mark, sleeve, beam };
+                var dealt = CreatePlayerPushEnvelope().PlayerUpdate.Snapshot;
+                UseOpeningBoard(dealt);
+                _presenter!.OnSessionViewChanged(this, FormalProbeView(dealt));
+                Assert.IsTrue(mark.interactable, "mark remains usable after the initial deal");
+                Assert.IsFalse(sleeve.interactable, "the dealer extra tile cannot activate Sleeve Bloom");
+                Assert.IsFalse(beam.interactable, "the dealer extra tile cannot activate Beam Swap");
+
+                var waiting = CreatePlayerPushEnvelope(stateVersion: 3, eventSeq: 103, projectionSeq: 3,
+                    hasDecision: false).PlayerUpdate.Snapshot;
+                UseOpeningBoard(waiting);
+                waiting.PublicView.Board.CurrentSeat = 1;
+                waiting.PrivateView.ClearDrawnTileId();
+                waiting.PublicView.Board.Players[0].Discards.Add(new DiscardView { TileId = 26, TurnNumber = 1 });
+                _presenter.OnSessionViewChanged(this, FormalProbeView(waiting));
+                foreach (Button button in buttons)
+                {
+                    Assert.IsTrue(button.gameObject.activeInHierarchy, button.name);
+                    Assert.IsFalse(button.interactable, button.name);
+                }
+                StringAssert.Contains("100", FormalField<TextMeshProUGUI>("_cheatPointsText").text);
+
+                var drawn = CreatePlayerPushEnvelope(stateVersion: 4, eventSeq: 104, projectionSeq: 4).PlayerUpdate.Snapshot;
+                UseOpeningBoard(drawn);
+                drawn.PublicView.Board.WallRemaining--;
+                drawn.PublicView.Board.Players[0].Discards.Add(new DiscardView { TileId = 26, TurnNumber = 1 });
+                drawn.PrivateView.DrawnTileId = 28;
+                _presenter.OnSessionViewChanged(this, FormalProbeView(drawn));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                foreach (Button button in buttons) Assert.IsTrue(button.interactable, button.name);
+
+                if (expected == CommandKind.SubmitTileMark)
+                {
+                    RaycastAndClickButton(_canvas!, mark);
+                    Assert.IsTrue(FormalField<GameObject>("_tileMarkDialog").activeInHierarchy);
+                    for (int tile = 0; tile < 4; tile++) _presenter.OnHandTileClicked(tile);
+                    FormalClick(FormalButton("ConfirmTileMarkButton"));
+                }
+                else
+                {
+                    RaycastAndClickButton(_canvas!, expected == CommandKind.SubmitSleeveBloom ? sleeve : beam);
+                }
+                for (int frame = 0; frame < 30 && GetUnresolvedOutboxCount() == 0; frame++) yield return null;
+                Assert.AreEqual(1, GetUnresolvedOutboxCount());
+                Assert.AreEqual(expected, _presenter.InteractionState.Pending!.Intent.Kind);
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator LiteArmedKanDrawSubmitsSleeveBloomOnlyOnDrawConfirmation() => LiteConfirmDraw(cancel: false);
+
+        [UnityTest]
+        public IEnumerator LiteRiichiPreselectionWaitsForTheOwnersDraw() => LiteConfirmDraw(cancel: false, preselectOffTurn: true);
+
+        private IEnumerator LiteConfirmDraw(bool cancel, bool preselectOffTurn = false)
+        {
+            yield return LoadAndBindTableSceneAsync(false);
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-confirm-draw-" + Guid.NewGuid().ToString("N")), "test", "test", "test");
+            try
+            {
+                Button sleeve = FormalButton("SleeveBloomButton");
+                if (preselectOffTurn)
+                {
+                    var foreignDiscard = CreatePlayerBaselineEnvelope(stateVersion: 2, hasDecision: false).SyncResponse.Player;
+                    foreignDiscard.Cursor.ProjectionSeq = 2;
+                    foreignDiscard.PublicView.Board.CurrentSeat = 1;
+                    foreignDiscard.PublicView.Board.Players[0].Riichi = true;
+                    foreignDiscard.PrivateView.ClearDrawnTileId();
+                    _presenter!.OnSessionViewChanged(this, FormalProbeView(foreignDiscard));
+                    yield return null;
+                    Canvas.ForceUpdateCanvases();
+                    RaycastAndClickButton(_canvas!, sleeve);
+                    Assert.AreEqual(0, GetUnresolvedOutboxCount());
+
+                    var awaitingDecision = foreignDiscard.Clone();
+                    awaitingDecision.StateVersion = 3;
+                    awaitingDecision.Cursor.ProjectionSeq = 3;
+                    awaitingDecision.PublicView.Board.CurrentSeat = 0;
+                    awaitingDecision.PublicView.Board.Phase = GamePhase.Draw;
+                    _presenter.OnSessionViewChanged(this, FormalProbeView(awaitingDecision));
+                }
+
+                ulong version = preselectOffTurn ? 4UL : 2UL;
+                var snapshot = CreatePlayerBaselineEnvelope(stateVersion: version).SyncResponse.Player;
+                snapshot.Cursor.ProjectionSeq = version;
+                snapshot.PublicView.Board.Phase = cancel || preselectOffTurn ? GamePhase.Draw : GamePhase.KanDraw;
+                snapshot.PublicView.Board.Players[0].Riichi = preselectOffTurn;
+                snapshot.PrivateView.ClearDrawnTileId();
+                snapshot.PrivateView.Decision.Actions.Clear();
+                snapshot.PrivateView.Decision.Actions.Add(new LegalActionView
+                {
+                    ActionType = (uint)ProtocolActionType.DrawTile,
+                    OptionId = "draw"
+                });
+                _presenter!.OnSessionViewChanged(this, FormalProbeView(snapshot));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                Button draw = FormalButton("DiscardButton");
+                Assert.IsTrue(sleeve.gameObject.activeInHierarchy);
+                Assert.IsTrue(draw.gameObject.activeInHierarchy);
+                if (!preselectOffTurn)
+                {
+                    RaycastAndClickButton(_canvas!, sleeve);
+                    yield return null;
+                }
+                if (cancel)
+                {
+                    RaycastAndClickButton(_canvas!, sleeve);
+                    yield return null;
+                }
+                Assert.AreEqual(0, GetUnresolvedOutboxCount(), "Preselection and cancellation must not submit a paid command.");
+                RaycastAndClickButton(_canvas!, draw);
+                for (int i = 0; i < 30; i++) yield return null;
+
+                Assert.AreEqual(1, GetUnresolvedOutboxCount());
+                Assert.AreEqual(cancel ? CommandKind.SubmitAction : CommandKind.SubmitSleeveBloom,
+                    _presenter.InteractionState.Pending!.Intent.Kind);
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator OctopusThirdSleeveCandidate_IsShownAndClickedThroughClientOutbox()
+        {
+            yield return LoadAndBindTableSceneAsync(false);
+            var snap = CreatePlayerBaselineEnvelope(stateVersion: 2, hasDecision: false).SyncResponse.Player;
+            snap.Cursor.ProjectionSeq = 2;
+            snap.PrivateView.Cheat.SleeveBloom = new SleeveBloomView
+            {
+                OfferId = "octopus-third-offer",
+                Mode = "IMMEDIATE",
+                DrawKind = SleeveBloomDrawKind.Normal,
+                FirstTileId = 0,
+                SecondTileId = 4,
+                ThirdTileId = 8
+            };
+            _presenter!.OnSessionViewChanged(this, FormalProbeView(snap));
+            _presenter.OpenSleeveBloomDialog();
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            var dialog = FormalField<GameObject>("_sleeveBloomDialog");
+            Button third = FormalButton("SleeveBloomCandidate3");
+            Assert.IsTrue(dialog.activeInHierarchy);
+            Assert.IsTrue(third.gameObject.activeInHierarchy, "third choice should only appear for a confirmed third candidate");
+            AssertButtonContainedInPanel(_canvas!, dialog.GetComponent<RectTransform>(), third.GetComponent<RectTransform>());
+            RaycastAndClickButton(_canvas!, third);
+            for (int i = 0; i < 30; i++) yield return null;
+
+            Assert.AreEqual(1, GetUnresolvedOutboxCount(), "third choice must submit through the canonical Client outbox");
+            TableCommandIntent intent = _presenter.InteractionState.Pending!.Intent;
+            Assert.AreEqual(CommandKind.SubmitSleeveBloomChoice, intent.Kind);
+            Assert.AreEqual(
+                CommandPayloadFactory.SubmitSleeveBloomChoice("octopus-third-offer", SleeveBloomChoice.Third).Digest,
+                intent.Command.Payload.Digest);
+        }
+
+        [UnityTest]
+        public IEnumerator SleeveBloomThirdCandidate_IsHiddenAndRejectedWhenProjectionOmitsIt()
+        {
+            yield return LoadAndBindTableSceneAsync(false);
+            var snap = CreatePlayerBaselineEnvelope(stateVersion: 2, hasDecision: false).SyncResponse.Player;
+            snap.Cursor.ProjectionSeq = 2;
+            snap.PrivateView.Cheat.SleeveBloom = new SleeveBloomView
+            {
+                OfferId = "two-candidate-offer",
+                Mode = "IMMEDIATE",
+                DrawKind = SleeveBloomDrawKind.Normal,
+                FirstTileId = 0,
+                SecondTileId = 4
+            };
+            _presenter!.OnSessionViewChanged(this, FormalProbeView(snap));
+            _presenter.OpenSleeveBloomDialog();
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            Button third = FormalButton("SleeveBloomCandidate3");
+            Assert.IsFalse(third.gameObject.activeInHierarchy, "third choice must remain hidden when the confirmed offer has two candidates");
+            Vector2 hiddenCenter = ButtonScreenCenter(_canvas!, third);
+            Assert.IsFalse(
+                RaycastHitsTarget(hiddenCenter, third.gameObject, out _),
+                "hidden third candidate button must not intercept pointer raycasts");
+            _presenter.OnSleeveChoiceClicked(SleeveBloomChoice.Third);
+            for (int i = 0; i < 20; i++) yield return null;
+            Assert.AreEqual(0, GetUnresolvedOutboxCount(), "unavailable third choice must not reach the Client outbox");
+        }
+
+        private sealed class RecordingLiteMenuNavigation : IAppNavigation, ILocalLiteNavigation
+        {
+            public string? StartedScenarioId { get; private set; }
+            public string? StartedCharacterId { get; private set; }
+            public bool IsLocalGameStartAvailable => true;
+            public void OpenLobby() { }
+            public void BackToMenu() { }
+            public void RequestQuit() { }
+            public Task<LocalGameStartResult> StartLocalGameAsync() => StartLocalGameAsync(null);
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId) =>
+                StartLocalGameAsync(scenarioId, "player");
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId)
+            {
+                StartedScenarioId = scenarioId;
+                StartedCharacterId = characterId;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
+            public Task<LocalGameStartResult> RestartLocalGameAsync() => Task.FromResult(LocalGameStartResult.Started());
+            public Task<bool> ReturnToMenuLiteAsync() => Task.FromResult(true);
+        }
+
+        [UnityTest]
+        public IEnumerator LiteAutoSort_SelectsDisplayedPhysicalTileAndCanBeTurnedOff()
+        {
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-hand-sort-" + Guid.NewGuid().ToString("N")),
+                "test", "test", "sort-playmode");
+            try
+            {
+                yield return LoadAndBindTableSceneAsync();
+                var snap = CreatePlayerBaselineEnvelope(stateVersion: 2).SyncResponse.Player;
+                snap.Cursor.ProjectionSeq = 2;
+                var tiles = snap.PrivateView.ClosedTiles;
+                for (int i = 0; i < tiles.Count / 2; i++)
+                {
+                    uint first = tiles[i];
+                    tiles[i] = tiles[tiles.Count - 1 - i];
+                    tiles[tiles.Count - 1 - i] = first;
+                }
+                snap.PrivateView.Decision.Actions.Clear();
+                snap.PrivateView.Decision.Actions.Add(new LegalActionView
+                {
+                    ActionType = 4, OptionId = "discard_zero", TileIds = { 0 }
+                });
+                snap.PrivateView.Decision.Actions.Add(new LegalActionView
+                {
+                    ActionType = 4, OptionId = "discard_twenty_four", TileIds = { 24 }
+                });
+                _presenter!.OnSessionViewChanged(this, FormalProbeView(snap));
+                Assert.AreEqual(24u, _presenter.LatestView!.Own!.ClosedTiles[0],
+                    "authority order must remain untouched");
+
+                // Recreate the button as if the table bound a projection before Start,
+                // when no tile is selected and the cancel button is disabled.
+                Button cancel = FormalButton("CancelSelectionButton");
+                Assert.IsFalse(cancel.interactable);
+                UnityEngine.Object.DestroyImmediate(FormalButton("LocalLiteHandSortButton").gameObject);
+                typeof(TablePresenter).GetMethod("EnsureHandSortButton", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(_presenter, null);
+                Button sort = FormalButton("LocalLiteHandSortButton");
+                Assert.IsTrue(sort.gameObject.activeInHierarchy && sort.IsInteractable(),
+                    "The sort button must accept input independently of its disabled template.");
+                // Let newly created graphics and layout register with the raycaster.
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                Button firstTile = FormalField<Button[]>("_handTileButtons")[0];
+                var face = firstTile.transform.Find("TileFaceImage")?.GetComponent<Image>();
+                Assert.IsTrue(face != null && face.isActiveAndEnabled && face.raycastTarget,
+                    "A rendered hand face must provide a pointer target after hiding its label.");
+                RaycastAndClickButton(_canvas!, firstTile);
+                Assert.AreEqual(0u, _presenter.InteractionState.Selection.Action!.TileIds[0],
+                    "sorted visual index must select the matching entity");
+
+                RaycastAndClickButton(_canvas!, sort);
+                RaycastAndClickButton(_canvas!, firstTile);
+                Assert.AreEqual(24u, _presenter.InteractionState.Selection.Action!.TileIds[0],
+                    "sort-off visual index must select the original first entity");
+
+                RaycastAndClickButton(_canvas!, sort);
+                RaycastAndClickButton(_canvas!, firstTile);
+                Assert.AreEqual(0u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(0, GetUnresolvedOutboxCount(), "sorting is presentation-only");
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator LiteMenu_CharacterButtonsAndPlayButton_AreIndependentRaycastTargets_AndOctopusStartsLocalGame()
+        {
+            foreach (AppRoot existing in UnityEngine.Object.FindObjectsByType<AppRoot>(
+                         FindObjectsInactive.Include,
+                         FindObjectsSortMode.None))
+            {
+                UnityEngine.Object.DestroyImmediate(existing.gameObject);
+            }
+
+            var root = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true });
+            Task<bool> loadTask = root.Router.LoadAsync(SceneId.Menu);
+            while (!loadTask.IsCompleted) yield return null;
+            Assert.IsTrue(loadTask.Result, "Failed to load real Menu scene");
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            var menu = UnityEngine.Object.FindFirstObjectByType<MenuPresenter>();
+            Assert.IsNotNull(menu, "MenuPresenter must exist in Menu scene");
+            var canvas = menu!.GetComponentInParent<Canvas>();
+            Assert.IsNotNull(canvas, "Menu Canvas must exist");
+
+            var recordingNav = new RecordingLiteMenuNavigation();
+            menu.Initialize(recordingNav, true);
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            Button[] canvasButtons = canvas!.GetComponentsInChildren<Button>(true);
+            Button playButton = Array.Find(canvasButtons, b => b.name == "PlayButton")!;
+            Button testButton = Array.Find(canvasButtons, b => b.name == "LocalLiteTestButton")!;
+            Button quitButton = Array.Find(canvasButtons, b => b.name == "QuitButton")!;
+            Button characterMenuButton = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacterMenuButton")!;
+            Button playerBtn = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacter-player")!;
+            Button octopusBtn = Array.Find(canvasButtons, b => b.name == "LocalLiteCharacter-octopus")!;
+            Assert.IsNotNull(playButton);
+            Assert.IsNotNull(testButton);
+            Assert.IsNotNull(quitButton);
+            Assert.IsNotNull(characterMenuButton);
+            Assert.IsNotNull(playerBtn);
+            Assert.IsNotNull(octopusBtn);
+            Assert.IsFalse(playerBtn.gameObject.activeInHierarchy);
+            Assert.IsFalse(octopusBtn.gameObject.activeInHierarchy);
+
+            foreach (Button target in new[] { playButton, testButton, quitButton, characterMenuButton })
+            {
+                Vector2 center = ButtonScreenCenter(canvas!, target);
+                Assert.IsTrue(
+                    RaycastHitsTarget(center, target.gameObject, out var hits),
+                    $"Expected raycast at {center} on {target.name}, actual top={(hits.Count > 0 ? hits[0].gameObject.name : "<none>")}");
+            }
+
+            RaycastAndClickButton(canvas!, characterMenuButton);
+            yield return null;
+            Assert.IsTrue(playerBtn.gameObject.activeInHierarchy);
+            Assert.IsTrue(octopusBtn.gameObject.activeInHierarchy);
+            foreach (Button target in new[] { playerBtn, octopusBtn })
+            {
+                Vector2 center = ButtonScreenCenter(canvas!, target);
+                Assert.IsTrue(
+                    RaycastHitsTarget(center, target.gameObject, out var hits),
+                    $"Expected raycast at {center} on {target.name}, actual top={(hits.Count > 0 ? hits[0].gameObject.name : "<none>" )}");
+            }
+
+            // The picker closes after each choice; reopen it for each real pointer selection.
+            RaycastAndClickButton(canvas!, octopusBtn);
+            yield return null;
+            RaycastAndClickButton(canvas!, characterMenuButton);
+            yield return null;
+            RaycastAndClickButton(canvas!, playerBtn);
+            yield return null;
+            RaycastAndClickButton(canvas!, characterMenuButton);
+            yield return null;
+            RaycastAndClickButton(canvas!, octopusBtn);
+            yield return null;
+
+            RaycastAndClickButton(canvas!, playButton);
+            yield return null;
+            Assert.AreEqual("octopus", recordingNav.StartedCharacterId);
+            Assert.IsNull(recordingNav.StartedScenarioId);
+
+            foreach (AppRoot existing in UnityEngine.Object.FindObjectsByType<AppRoot>(
+                         FindObjectsInactive.Include,
+                         FindObjectsSortMode.None))
+            {
+                UnityEngine.Object.DestroyImmediate(existing.gameObject);
+            }
         }
 
         [UnityTest]
@@ -3416,7 +3936,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             return _outbox!.LoadUnresolvedAsync(CancellationToken.None).GetAwaiter().GetResult().Count;
         }
 
-        private sealed class MockNavigation : IAppNavigation
+        private class MockNavigation : IAppNavigation
         {
             public bool LobbyOpened { get; private set; }
             public bool BackToMenuCalled { get; private set; }
@@ -3430,6 +3950,25 @@ namespace Mahjong.Unity.Tests.PlayMode
             public bool IsLocalGameStartAvailable => false;
             public System.Threading.Tasks.Task<LocalGameStartResult> StartLocalGameAsync() =>
                 System.Threading.Tasks.Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.LocalHostUnavailableCode));
+        }
+
+        private sealed class RecordingAutoSettlementNavigation : MockNavigation, ILocalLiteMatchNavigation
+        {
+            public int AutomaticOpens { get; private set; }
+            public string? OpenedRoundId { get; private set; }
+            public LocalLiteMatchProgress? CurrentMatchProgress => null;
+
+            public bool TryOpenLocalMatchSettlement(string roundId)
+            {
+                AutomaticOpens++;
+                OpenedRoundId = roundId;
+                return true;
+            }
+
+            public Task<LocalGameStartResult> StartPreparedLocalMatchAsync(Mahjong.Domain.MatchLength length,
+                string characterId, ILocalLiteOpeningPreparation preparation) => throw new NotSupportedException();
+            public Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(ILocalLiteOpeningPreparation preparation) =>
+                throw new NotSupportedException();
         }
     }
 }

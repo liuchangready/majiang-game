@@ -21,6 +21,7 @@
     "Mahjong.Client.dll",
     "Mahjong.Contracts.dll",
     "Mahjong.Contracts.Wire.dll",
+    "Mahjong.Domain.dll",
     "Google.Protobuf.dll"
   ],
   "autoReferenced": false,

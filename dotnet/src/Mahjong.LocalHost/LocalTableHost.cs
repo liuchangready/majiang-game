@@ -7,6 +7,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Security.Cryptography;
 using Mahjong.Client;
+using Mahjong.Domain.Cheat;
+using Mahjong.Domain.Stacking;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -57,6 +59,31 @@ namespace Mahjong.LocalHost
 
         public LocalTableSeatPlan SeatPlan { get; set; } = LocalTableSeatPlan.SingleHumanSeatZero;
 
+        public string PlayerCharacterId { get; set; } = PlayerCharacterIds.Player;
+
+        public bool ConfirmSeatZeroDraw { get; set; }
+
+        /// <summary>
+        /// Optional seat-zero opening plan. The trusted local host shapes the wall before
+        /// dealing and charges the private cheat ledger in the initial checkpoint.
+        /// </summary>
+        public ShuffleTarget? OpeningShuffleTarget { get; set; }
+
+        private IReadOnlyList<ShuffleSelection?>? _openingSelections;
+
+        /// <summary>Frozen four-seat opening choices; null keeps legacy single-seat setup.</summary>
+        public IReadOnlyList<ShuffleSelection?>? OpeningSelections
+        {
+            get => _openingSelections;
+            set
+            {
+                if (value == null) { _openingSelections = null; return; }
+                var copy = new ShuffleSelection?[value.Count];
+                for (int i = 0; i < copy.Length; i++) copy[i] = value[i];
+                _openingSelections = Array.AsReadOnly(copy);
+            }
+        }
+
         /// <summary>AI profile and seeded cheat configuration for automated seats.</summary>
         public LocalAiOptions Ai { get; set; } = new LocalAiOptions();
 
@@ -69,6 +96,15 @@ namespace Mahjong.LocalHost
 
         /// <summary>Optional pre-built initial round (match coordination).</summary>
         internal Mahjong.Domain.RoundStateMachine? InitialRound { get; set; }
+
+        /// <summary>Match coordinator already shaped InitialRound using OpeningSelections.</summary>
+        internal bool PrebuiltOpeningSelections { get; set; }
+
+        /// <summary>New match rounds use 4 seconds per decision and a 20-second round reserve.</summary>
+        public bool UseFourSecondTurns { get; set; }
+
+        /// <summary>Cheat lifecycle mode for new rounds. Existing isolated hosts default to Legacy.</summary>
+        public CheatLifecycleMode CheatLifecycleMode { get; set; } = CheatLifecycleMode.Legacy;
 
         /// <summary>Test/controlled hosts may disable the autonomous AI ticker.</summary>
         internal bool AutoPlay { get; set; } = true;
@@ -119,6 +155,29 @@ namespace Mahjong.LocalHost
             if (SeatPlan == null || MaxSpectators < 0 || MaxSpectators > 64)
             {
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "SeatPlan or spectator limit is invalid.");
+            }
+
+            if (!PlayerCharacterIds.IsSupported(PlayerCharacterId))
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "PlayerCharacterId is unsupported.");
+
+            if (OpeningShuffleTarget.HasValue &&
+                (!ShuffleTargetRules.IsDefined(OpeningShuffleTarget.Value) || InitialRound != null ||
+                 OpeningSelections != null || !SeatPlan.Contains(0)))
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                    "OpeningShuffleTarget is invalid for this local round.");
+
+            if (OpeningSelections != null)
+            {
+                if ((InitialRound != null && !PrebuiltOpeningSelections) || OpeningSelections.Count != 4 || OpeningShuffleTarget.HasValue || !SeatPlan.Contains(0))
+                    throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                        "OpeningSelections must be four fresh-round seat choices.");
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    ShuffleSelection? selection = OpeningSelections[seat];
+                    if (selection != null && selection.Cost() > LocalSnapshotFacts.CheatEconomy.InitialPoints)
+                        throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                            "Opening selection exceeds the initial cheat balance.");
+                }
             }
 
             if (Ai == null)

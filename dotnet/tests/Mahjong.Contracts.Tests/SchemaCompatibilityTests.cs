@@ -17,7 +17,7 @@ namespace Mahjong.Protocol.Tests
 {
     public sealed class SchemaCompatibilityTests
     {
-        private const string ExpectedSchemaFingerprint = "efcdb08d49fa430ac70cc1f61c1d6b9c13806bfb558e0f3be2639c3399123796";
+        private const string ExpectedSchemaFingerprint = "a54b545904a599a6742e8ec76deef204f1fcd1112f2ee15a8c3935f5bfc5c30d";
 
         [Fact]
         public void EnvelopeFieldNumbersAreStable()
@@ -121,7 +121,10 @@ namespace Mahjong.Protocol.Tests
             {
                 (1, "cheat_points"), (2, "ledger_entries"), (3, "tile_mark"), (4, "sleeve_bloom"),
                 (5, "beam_swap"), (6, "preparation"), (13, "off_turn_sleeve_bloom"),
-                (14, "sleeve_bloom_reservation"), (15, "window_id")
+                (14, "sleeve_bloom_reservation"), (15, "window_id"),
+                (16, "armed_cheat_kind"), (17, "arm_revision"), (18, "completed_draw_ordinal"),
+                (19, "next_draw_ordinal"), (20, "target_draw_ordinal"), (21, "cheat_skip_reason"),
+                (22, "cheat_lifecycle_mode")
             });
             AssertFields(PlayerPublicView.Descriptor, new (int, string)[]
             {
@@ -136,7 +139,9 @@ namespace Mahjong.Protocol.Tests
             {
                 (1, "offer_id"), (2, "mode"), (3, "first_tile_id"), (4, "second_tile_id"),
                 (5, "deadline_remaining_ms"), (6, "window_id"), (7, "reserved_tile_id"),
-                (15, "created_turn_number"), (16, "draw_kind"), (17, "has_deadline")
+                (15, "created_turn_number"), (16, "draw_kind"), (17, "has_deadline"), (18, "third_tile_id"),
+                (19, "first_can_tsumo"), (20, "first_can_closed_kan"), (21, "second_can_tsumo"),
+                (22, "second_can_closed_kan"), (23, "third_can_tsumo"), (24, "third_can_closed_kan")
             });
             AssertFields(SleeveBloomReservationView.Descriptor, new (int, string)[]
             {
@@ -149,7 +154,7 @@ namespace Mahjong.Protocol.Tests
             });
             AssertFields(BeamSwapCandidateView.Descriptor, new (int, string)[]
             {
-                (1, "slot"), (2, "tile_id"), (8, "slot_kind"), (9, "slot_index")
+                (1, "slot"), (2, "tile_id"), (8, "slot_kind"), (9, "slot_index"), (10, "candidate_id")
             });
             AssertFields(BeamSwapView.Descriptor, new (int, string)[]
             {

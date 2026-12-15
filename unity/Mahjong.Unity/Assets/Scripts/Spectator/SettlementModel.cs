@@ -511,6 +511,8 @@ namespace Mahjong.Unity.Spectator
                 case "MARK_TILE": return "落汗";
                 case "SLEEVE_BLOOM": return "袖里藏花";
                 case "BEAM_SWAP": return "偷梁换柱";
+                case "TOUTIANHUANRI": return "偷天换日";
+                case "KANCHUAN": return "看穿";
                 case "INITIAL_GRANT": return "开局发放";
                 case "ROUND_RESET": return "局末重置";
                 case "CHEAT_LEDGER": return "绝技账本结算";

@@ -157,7 +157,14 @@ namespace Mahjong.TableRuntime
             TableOwnerSleeveBloomOfferView? offTurnOffer,
             TableOwnerSleeveBloomReservationView? reservation,
             string? windowId,
-            TableOwnerBeamSwapOfferView? beamSwapOffer)
+            TableOwnerBeamSwapOfferView? beamSwapOffer,
+            CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy,
+            ArmedDrawCheatKind armedKind = ArmedDrawCheatKind.None,
+            long armRevision = 0L,
+            int completedDrawOrdinal = 0,
+            int nextDrawOrdinal = 1,
+            int targetDrawOrdinal = 0,
+            string? skipReason = null)
         {
             if (balance < 0)
             {
@@ -188,6 +195,13 @@ namespace Mahjong.TableRuntime
             Reservation = reservation;
             WindowId = TableProjectionCopy.OptionalId(windowId);
             BeamSwapOffer = beamSwapOffer;
+            LifecycleMode = lifecycleMode;
+            ArmedKind = armedKind;
+            ArmRevision = armRevision;
+            CompletedDrawOrdinal = completedDrawOrdinal;
+            NextDrawOrdinal = nextDrawOrdinal;
+            TargetDrawOrdinal = targetDrawOrdinal;
+            SkipReason = skipReason ?? string.Empty;
         }
 
         public int Balance { get; }
@@ -205,6 +219,20 @@ namespace Mahjong.TableRuntime
         public string WindowId { get; }
 
         public TableOwnerBeamSwapOfferView? BeamSwapOffer { get; }
+
+        public CheatLifecycleMode LifecycleMode { get; }
+
+        public ArmedDrawCheatKind ArmedKind { get; }
+
+        public long ArmRevision { get; }
+
+        public int CompletedDrawOrdinal { get; }
+
+        public int NextDrawOrdinal { get; }
+
+        public int TargetDrawOrdinal { get; }
+
+        public string SkipReason { get; }
     }
 
     public sealed class TableOwnerLedgerEntryView
@@ -267,11 +295,19 @@ namespace Mahjong.TableRuntime
             string? windowId,
             long deadlineMillis,
             long createdAtMillis,
-            string? bootId = null)
+            string? bootId = null,
+            uint? thirdTileId = null,
+            bool firstCanTsumo = false,
+            bool firstCanClosedKan = false,
+            bool secondCanTsumo = false,
+            bool secondCanClosedKan = false,
+            bool thirdCanTsumo = false,
+            bool thirdCanClosedKan = false)
         {
             OfferId = ProtocolText.RequireId(offerId, nameof(offerId));
             FirstTileId = TableProjectionCopy.Tile(firstTileId, nameof(firstTileId));
             SecondTileId = TableProjectionCopy.Tile(secondTileId, nameof(secondTileId));
+            if (thirdTileId.HasValue) ThirdTileId = TableProjectionCopy.Tile(thirdTileId.Value, nameof(thirdTileId));
             WindowId = TableProjectionCopy.OptionalId(windowId);
             DrawKind = drawKind;
             CreatedTurnNumber = createdTurnNumber;
@@ -279,6 +315,12 @@ namespace Mahjong.TableRuntime
             DeadlineMillis = deadlineMillis;
             CreatedAtMillis = createdAtMillis;
             BootId = bootId ?? string.Empty;
+            FirstCanTsumo = firstCanTsumo;
+            FirstCanClosedKan = firstCanClosedKan;
+            SecondCanTsumo = secondCanTsumo;
+            SecondCanClosedKan = secondCanClosedKan;
+            ThirdCanTsumo = thirdCanTsumo;
+            ThirdCanClosedKan = thirdCanClosedKan;
         }
 
         public string OfferId { get; }
@@ -288,6 +330,8 @@ namespace Mahjong.TableRuntime
         public uint FirstTileId { get; }
 
         public uint SecondTileId { get; }
+
+        public uint? ThirdTileId { get; }
 
         public int CreatedTurnNumber { get; }
 
@@ -300,6 +344,18 @@ namespace Mahjong.TableRuntime
         public string BootId { get; }
 
         public long CreatedAtMillis { get; }
+
+        public bool FirstCanTsumo { get; }
+
+        public bool FirstCanClosedKan { get; }
+
+        public bool SecondCanTsumo { get; }
+
+        public bool SecondCanClosedKan { get; }
+
+        public bool ThirdCanTsumo { get; }
+
+        public bool ThirdCanClosedKan { get; }
     }
 
     public sealed class TableOwnerSleeveBloomReservationView
@@ -807,7 +863,7 @@ namespace Mahjong.TableRuntime
             }
 
             CheatPrivateView cheatView = RequireCheat(cheat).ViewFor(seat);
-            TableOwnerCheatView ownerCheat = BuildOwnerCheat(cheatView, seat);
+            TableOwnerCheatView ownerCheat = BuildOwnerCheat(round, cheatView, seat, context);
             return new TableOwnerPrivateView(
                 seat,
                 closed,
@@ -1268,7 +1324,7 @@ namespace Mahjong.TableRuntime
             PrivateCheatView contractCheat = BuildContractCheat(
                 cheatView,
                 privateFacts != null && privateFacts.HasPreparation,
-                seat);
+                seat, context);
 
             PlayerControlView? contractControl = control == null
                 ? null
@@ -1290,7 +1346,7 @@ namespace Mahjong.TableRuntime
                 contractControl);
         }
 
-        private static PrivateCheatView BuildContractCheat(CheatPrivateView view, bool hasPreparation, int seat)
+        private static PrivateCheatView BuildContractCheat(CheatPrivateView view, bool hasPreparation, int seat, TableProjectionContext context)
         {
             if (view.Seat != seat)
             {
@@ -1317,20 +1373,38 @@ namespace Mahjong.TableRuntime
                     StableReason(entry.Reason)));
             }
 
-            bool hasSleeve = view.ImmediateOffer != null ||
+            bool hasSleeve = (!context.HideImmediateSleeveOffer && view.ImmediateOffer != null) ||
                              view.OffTurnOffer != null ||
                              view.Reservation != null ||
-                             !string.IsNullOrEmpty(view.WindowId);
+                             (!context.HideOffTurnSleeveWindow && !string.IsNullOrEmpty(view.WindowId));
             return new PrivateCheatView(
                 view.Balance,
                 ledger,
                 view.MarkGroups.Count > 0,
                 hasSleeve,
                 view.BeamSwapOffer != null,
-                hasPreparation);
+                hasPreparation,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                (uint)view.ArmedKind,
+                checked((ulong)view.ArmRevision),
+                checked((uint)view.CompletedDrawOrdinal),
+                checked((uint)view.NextDrawOrdinal),
+                checked((uint)view.TargetDrawOrdinal),
+                view.SkipReason,
+                (uint)view.LifecycleMode);
         }
 
-        private static TableOwnerCheatView BuildOwnerCheat(CheatPrivateView view, int seat)
+        private static TableOwnerCheatView BuildOwnerCheat(
+            RoundStateMachine round,
+            CheatPrivateView view,
+            int seat,
+            TableProjectionContext context)
         {
             if (view.Seat != seat)
             {
@@ -1382,18 +1456,44 @@ namespace Mahjong.TableRuntime
                 view.Balance,
                 ledger,
                 marks,
-                MapOffer(view.ImmediateOffer),
-                MapOffer(view.OffTurnOffer),
+                context.HideImmediateSleeveOffer ? null : MapOffer(round, seat, view.ImmediateOffer),
+                MapOffer(round, seat, view.OffTurnOffer),
                 MapReservation(view.Reservation),
-                view.WindowId,
-                MapBeamOffer(view.BeamSwapOffer));
+                context.HideOffTurnSleeveWindow ? null : view.WindowId,
+                MapBeamOffer(view.BeamSwapOffer),
+                view.LifecycleMode,
+                view.ArmedKind,
+                view.ArmRevision,
+                view.CompletedDrawOrdinal,
+                view.NextDrawOrdinal,
+                view.TargetDrawOrdinal,
+                view.SkipReason);
         }
 
-        private static TableOwnerSleeveBloomOfferView? MapOffer(SleeveBloomOffer? offer)
+        private static TableOwnerSleeveBloomOfferView? MapOffer(
+            RoundStateMachine round,
+            int seat,
+            SleeveBloomOffer? offer)
         {
             if (offer == null)
             {
                 return null;
+            }
+
+            bool firstCanTsumo = false;
+            bool firstCanClosedKan = false;
+            bool secondCanTsumo = false;
+            bool secondCanClosedKan = false;
+            bool thirdCanTsumo = false;
+            bool thirdCanClosedKan = false;
+            if (offer.Mode == Mahjong.Domain.Cheat.SleeveBloomOfferMode.Immediate && round.IsRiichi(seat))
+            {
+                (firstCanTsumo, firstCanClosedKan) = round.EvaluateRiichiDrawOptions(seat, offer.FirstTile);
+                (secondCanTsumo, secondCanClosedKan) = round.EvaluateRiichiDrawOptions(seat, offer.SecondTile);
+                if (offer.ThirdTile.HasValue)
+                {
+                    (thirdCanTsumo, thirdCanClosedKan) = round.EvaluateRiichiDrawOptions(seat, offer.ThirdTile.Value);
+                }
             }
 
             return new TableOwnerSleeveBloomOfferView(
@@ -1406,7 +1506,14 @@ namespace Mahjong.TableRuntime
                 offer.WindowId,
                 offer.DeadlineMillis,
                 offer.CreatedAtMillis,
-                offer.BootId);
+                offer.BootId,
+                offer.ThirdTile.HasValue ? unchecked((uint)offer.ThirdTile.Value.Value) : (uint?)null,
+                firstCanTsumo,
+                firstCanClosedKan,
+                secondCanTsumo,
+                secondCanClosedKan,
+                thirdCanTsumo,
+                thirdCanClosedKan);
         }
 
         private static TableOwnerSleeveBloomReservationView? MapReservation(SleeveBloomReservation? reservation)
