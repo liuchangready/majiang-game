@@ -178,6 +178,10 @@ namespace Mahjong.TableRuntime
     {
         private readonly ReadOnlyCollection<long> _reserves;
         private readonly ReadOnlyCollection<TableRecoveredDecision> _decisions;
+        private readonly ReadOnlyCollection<long?> _turnContinuationBase;
+        private readonly ReadOnlyCollection<long> _turnContinuationGrace;
+        private readonly ReadOnlyCollection<bool> _turnContinuationGraceApplied;
+        private readonly ReadOnlyCollection<string?> _turnContinuationRoundIds;
 
         public TableTimingCheckpoint(
             string roundId,
@@ -185,7 +189,11 @@ namespace Mahjong.TableRuntime
             IReadOnlyList<TableRecoveredDecision> decisions,
             ulong capturedAtUtcMs = 0UL,
             long capturedMonotonicMillis = 0L,
-            string bootId = "")
+            string bootId = "",
+            IReadOnlyList<long?>? turnContinuationBaseMillis = null,
+            IReadOnlyList<long>? turnContinuationGraceMillis = null,
+            IReadOnlyList<bool>? turnContinuationGraceApplied = null,
+            IReadOnlyList<string?>? turnContinuationRoundIds = null)
         {
             RoundId = roundId ?? string.Empty;
             if (capturedMonotonicMillis < 0)
@@ -224,8 +232,39 @@ namespace Mahjong.TableRuntime
                 }
             }
 
+            var contBase = new long?[4];
+            var contGrace = new long[4];
+            var contApplied = new bool[4];
+            var contRounds = new string?[4];
+            for (int seat = 0; seat < 4; seat++)
+            {
+                if (turnContinuationBaseMillis != null && turnContinuationBaseMillis.Count == 4)
+                {
+                    contBase[seat] = turnContinuationBaseMillis[seat];
+                }
+
+                if (turnContinuationGraceMillis != null && turnContinuationGraceMillis.Count == 4)
+                {
+                    contGrace[seat] = turnContinuationGraceMillis[seat];
+                }
+
+                if (turnContinuationGraceApplied != null && turnContinuationGraceApplied.Count == 4)
+                {
+                    contApplied[seat] = turnContinuationGraceApplied[seat];
+                }
+
+                if (turnContinuationRoundIds != null && turnContinuationRoundIds.Count == 4)
+                {
+                    contRounds[seat] = turnContinuationRoundIds[seat];
+                }
+            }
+
             _reserves = new ReadOnlyCollection<long>(reserves);
             _decisions = new ReadOnlyCollection<TableRecoveredDecision>(copy);
+            _turnContinuationBase = new ReadOnlyCollection<long?>(contBase);
+            _turnContinuationGrace = new ReadOnlyCollection<long>(contGrace);
+            _turnContinuationGraceApplied = new ReadOnlyCollection<bool>(contApplied);
+            _turnContinuationRoundIds = new ReadOnlyCollection<string?>(contRounds);
         }
 
         public string RoundId { get; }
@@ -240,13 +279,28 @@ namespace Mahjong.TableRuntime
 
         public string BootId { get; }
 
+        public IReadOnlyList<long?> TurnContinuationBaseMillis => _turnContinuationBase;
+
+        public IReadOnlyList<long> TurnContinuationGraceMillis => _turnContinuationGrace;
+
+        public IReadOnlyList<bool> TurnContinuationGraceApplied => _turnContinuationGraceApplied;
+
+        public IReadOnlyList<string?> TurnContinuationRoundIds => _turnContinuationRoundIds;
+
         public TableRecoveryTiming ToRecoveryTiming() =>
-            new TableRecoveryTiming(_decisions, _reserves);
+            new TableRecoveryTiming(
+                _decisions,
+                _reserves,
+                _turnContinuationBase,
+                _turnContinuationGrace,
+                _turnContinuationGraceApplied,
+                _turnContinuationRoundIds);
     }
 
     public static class TableTimingCheckpointCodec
     {
-        public const int FormatVersion = 3;
+        public const int FormatVersion = 4;
+        private const int V3FormatVersion = 3;
         private const int Magic = 0x4D4A5443; // MJTC
 
         public static byte[] Encode(TableTimingCheckpoint checkpoint)
@@ -316,6 +370,25 @@ namespace Mahjong.TableRuntime
                     }
                 }
 
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    long? contBaseVal = checkpoint.TurnContinuationBaseMillis[seat];
+                    writer.Write(contBaseVal.HasValue);
+                    if (contBaseVal.HasValue)
+                    {
+                        writer.Write(contBaseVal.Value);
+                    }
+
+                    writer.Write(checkpoint.TurnContinuationGraceMillis[seat]);
+                    writer.Write(checkpoint.TurnContinuationGraceApplied[seat]);
+                    string? contRound = checkpoint.TurnContinuationRoundIds[seat];
+                    writer.Write(contRound != null);
+                    if (contRound != null)
+                    {
+                        writer.Write(contRound);
+                    }
+                }
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -337,7 +410,7 @@ namespace Mahjong.TableRuntime
                 }
 
                 int schema = reader.ReadInt32();
-                if (schema != 2 && schema != FormatVersion)
+                if (schema != 2 && schema != V3FormatVersion && schema != FormatVersion)
                 {
                     throw new InvalidDataException("Unsupported timing checkpoint schema " + schema + ".");
                 }
@@ -428,6 +501,25 @@ namespace Mahjong.TableRuntime
                         recoveryGraceApplied));
                 }
 
+                var contBase = new long?[4];
+                var contGrace = new long[4];
+                var contApplied = new bool[4];
+                var contRounds = new string?[4];
+                if (schema >= FormatVersion)
+                {
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        if (reader.ReadBoolean())
+                        {
+                            contBase[seat] = reader.ReadInt64();
+                        }
+
+                        contGrace[seat] = reader.ReadInt64();
+                        contApplied[seat] = reader.ReadBoolean();
+                        contRounds[seat] = reader.ReadBoolean() ? reader.ReadString() : null;
+                    }
+                }
+
                 if (stream.Position != payload.Length)
                 {
                     throw new InvalidDataException("Timing checkpoint payload has trailing bytes.");
@@ -439,7 +531,11 @@ namespace Mahjong.TableRuntime
                     decisions,
                     capturedUtc,
                     capturedMonotonic,
-                    bootId);
+                    bootId,
+                    contBase,
+                    contGrace,
+                    contApplied,
+                    contRounds);
             }
         }
     }
@@ -492,9 +588,15 @@ namespace Mahjong.TableRuntime
             InitialPoints = initialPoints;
             _balances = new ReadOnlyCollection<int>(balances);
             _entries = new ReadOnlyCollection<CheatLedgerEntry>(entries);
+            FormatSchemaVersion = TableCheatLedgerCheckpointCodec.FormatVersion;
         }
 
         public TableCheatLedgerCheckpoint(CheatState state)
+            : this(state, TableCheatLedgerCheckpointCodec.FormatVersion)
+        {
+        }
+
+        internal TableCheatLedgerCheckpoint(CheatState state, int formatSchemaVersion)
         {
             if (state == null)
             {
@@ -508,6 +610,7 @@ namespace Mahjong.TableRuntime
             TotalVersion = state.Version;
             Fingerprint = state.Fingerprint;
             _state = state;
+            FormatSchemaVersion = formatSchemaVersion;
         }
 
         public int InitialPoints { get; }
@@ -521,6 +624,8 @@ namespace Mahjong.TableRuntime
 
         /// <summary>CheatState fingerprint for the modeled aggregate.</summary>
         public ulong Fingerprint { get; }
+
+        internal int FormatSchemaVersion { get; }
 
         internal CheatState? FullState => _state;
 
@@ -620,7 +725,10 @@ namespace Mahjong.TableRuntime
 
     public static class TableCheatLedgerCheckpointCodec
     {
-        public const int FormatVersion = 4;
+        public const int FormatVersion = 7;
+        internal const int V6SchemaVersion = 6;
+        internal const int ThirdTileAndCharacterSchemaVersion = 5;
+        private const int LegacyFormatVersion = 4;
         private const int Magic = 0x4D4A4C43; // MJLC
 
         public static byte[] Encode(TableCheatLedgerCheckpoint checkpoint)
@@ -637,11 +745,12 @@ namespace Mahjong.TableRuntime
                     new SleeveBloomState(),
                     new BeamSwapState());
 
+            bool writeV7 = state.LifecycleMode != CheatLifecycleMode.Legacy || !state.Arming.IsDefault;
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
-                writer.Write(FormatVersion);
+                writer.Write(writeV7 ? FormatVersion : V6SchemaVersion);
                 writer.Write(checkpoint.TotalVersion);
                 writer.Write(checkpoint.Fingerprint);
                 writer.Write(checkpoint.InitialPoints);
@@ -664,10 +773,59 @@ namespace Mahjong.TableRuntime
                 WriteTileMarks(writer, state.TileMarks);
                 WriteSleeveBloom(writer, state.SleeveBloom);
                 WriteBeamSwap(writer, state.BeamSwap);
+                writer.Write(state.PlayerCharacterId);
+                writer.Write(state.CharacterTraitsVersion);
+                if (writeV7)
+                {
+                    writer.Write((byte)state.LifecycleMode);
+                    WriteArming(writer, state.Arming);
+                }
 
                 writer.Flush();
                 return stream.ToArray();
             }
+        }
+
+        private static void WriteArming(BinaryWriter writer, DrawCheatArmingState arming)
+        {
+            writer.Write(arming.Version);
+            for (int seat = 0; seat < 4; seat++)
+            {
+                writer.Write((byte)arming.ArmedKind(seat));
+                writer.Write(arming.ArmRevision(seat));
+                writer.Write(arming.DrawOrdinal(seat));
+                writer.Write(arming.TargetDrawOrdinal(seat));
+                writer.Write(arming.SkipReason(seat) ?? string.Empty);
+                writer.Write(arming.SkipDrawOrdinal(seat));
+            }
+        }
+
+        private static DrawCheatArmingState ReadArming(BinaryReader reader)
+        {
+            long version = reader.ReadInt64();
+            var kinds = new ArmedDrawCheatKind[4];
+            var revs = new long[4];
+            var draws = new int[4];
+            var targets = new int[4];
+            var skips = new string[4];
+            var skipOrds = new int[4];
+            for (int seat = 0; seat < 4; seat++)
+            {
+                byte kindByte = reader.ReadByte();
+                if (!Enum.IsDefined(typeof(ArmedDrawCheatKind), kindByte))
+                {
+                    throw new InvalidDataException("Cheat arming kind is invalid.");
+                }
+
+                kinds[seat] = (ArmedDrawCheatKind)kindByte;
+                revs[seat] = reader.ReadInt64();
+                draws[seat] = reader.ReadInt32();
+                targets[seat] = reader.ReadInt32();
+                skips[seat] = reader.ReadString();
+                skipOrds[seat] = reader.ReadInt32();
+            }
+
+            return DrawCheatArmingState.Restore(kinds, revs, draws, targets, skips, skipOrds, version);
         }
 
         public static TableCheatLedgerCheckpoint Decode(byte[] payload)
@@ -686,7 +844,10 @@ namespace Mahjong.TableRuntime
                 }
 
                 int schema = reader.ReadInt32();
-                if (schema != FormatVersion)
+                if (schema != LegacyFormatVersion &&
+                    schema != ThirdTileAndCharacterSchemaVersion &&
+                    schema != V6SchemaVersion &&
+                    schema != FormatVersion)
                 {
                     throw new InvalidDataException("Unsupported cheat checkpoint schema " + schema + ".");
                 }
@@ -720,22 +881,48 @@ namespace Mahjong.TableRuntime
                 // Replays the real ledger entries and verifies balances before returning.
                 CheatLedger ledger = CheatLedger.FromSnapshot(initial, balances, entries);
                 TileMarkState tileMarks = ReadTileMarks(reader);
-                SleeveBloomState sleeve = ReadSleeveBloom(reader);
+                bool hasCharacterFields = schema >= ThirdTileAndCharacterSchemaVersion;
+                SleeveBloomState sleeve = ReadSleeveBloom(reader, hasCharacterFields);
                 BeamSwapState beam = ReadBeamSwap(reader);
+                string characterId = hasCharacterFields ? reader.ReadString() : PlayerCharacterIds.Player;
+                int characterTraitsVersion = hasCharacterFields
+                    ? reader.ReadInt32()
+                    : PlayerCharacterIds.CurrentTraitsVersion;
+                CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy;
+                DrawCheatArmingState arming = DrawCheatArmingState.Empty;
+                if (schema >= FormatVersion)
+                {
+                    byte modeByte = reader.ReadByte();
+                    if (!Enum.IsDefined(typeof(CheatLifecycleMode), modeByte))
+                    {
+                        throw new InvalidDataException("Cheat checkpoint lifecycle mode is invalid.");
+                    }
+
+                    lifecycleMode = (CheatLifecycleMode)modeByte;
+                    arming = ReadArming(reader);
+                }
 
                 if (stream.Position != payload.Length)
                 {
                     throw new InvalidDataException("Cheat checkpoint payload has trailing bytes.");
                 }
 
-                var state = new CheatState(ledger, tileMarks, sleeve, beam);
+                var state = new CheatState(
+                    ledger,
+                    tileMarks,
+                    sleeve,
+                    beam,
+                    characterId,
+                    characterTraitsVersion,
+                    lifecycleMode,
+                    arming);
                 if (state.Version != totalVersion || state.Fingerprint != fingerprint)
                 {
                     throw new InvalidDataException(
                         "Cheat checkpoint version/fingerprint does not match its full private state.");
                 }
 
-                return new TableCheatLedgerCheckpoint(state);
+                return new TableCheatLedgerCheckpoint(state, schema);
             }
         }
 
@@ -840,17 +1027,17 @@ namespace Mahjong.TableRuntime
             }
         }
 
-        private static SleeveBloomState ReadSleeveBloom(BinaryReader reader)
+        private static SleeveBloomState ReadSleeveBloom(BinaryReader reader, bool includesThirdCandidate)
         {
             long version = reader.ReadInt64();
             int windowSeq = reader.ReadInt32();
             int usedOnTurn = reader.ReadInt32();
-            SleeveBloomOffer? immediate = ReadOffer(reader);
+            SleeveBloomOffer? immediate = ReadOffer(reader, includesThirdCandidate);
             int offerCount = ReadCount(reader, 4, "off-turn offer");
             var offers = new SleeveBloomOffer[offerCount];
             for (int i = 0; i < offerCount; i++)
             {
-                offers[i] = ReadOffer(reader) ??
+                offers[i] = ReadOffer(reader, includesThirdCandidate) ??
                     throw new InvalidDataException("An off-turn offer slot cannot be empty.");
             }
 
@@ -894,9 +1081,11 @@ namespace Mahjong.TableRuntime
             writer.Write(offer.DeadlineMillis);
             writer.Write(offer.CreatedAtMillis);
             writer.Write(offer.BootId);
+            writer.Write(offer.ThirdTile.HasValue);
+            if (offer.ThirdTile.HasValue) writer.Write(offer.ThirdTile.Value.Value);
         }
 
-        private static SleeveBloomOffer? ReadOffer(BinaryReader reader)
+        private static SleeveBloomOffer? ReadOffer(BinaryReader reader, bool includesThirdCandidate)
         {
             if (!reader.ReadBoolean())
             {
@@ -924,6 +1113,9 @@ namespace Mahjong.TableRuntime
             long deadline = reader.ReadInt64();
             long createdAt = reader.ReadInt64();
             string bootId = reader.ReadString();
+            TileId? third = includesThirdCandidate && reader.ReadBoolean()
+                ? new TileId(reader.ReadInt32())
+                : (TileId?)null;
             return new SleeveBloomOffer(
                 offerId,
                 seat,
@@ -935,7 +1127,8 @@ namespace Mahjong.TableRuntime
                 windowId,
                 deadline,
                 createdAt,
-                bootId);
+                bootId,
+                third);
         }
 
         private static void WriteBeamSwap(BinaryWriter writer, BeamSwapState state)
@@ -1069,7 +1262,9 @@ namespace Mahjong.TableRuntime
     /// </summary>
     public static class TableCheatCommandCodec
     {
-        public const int FormatVersion = 2;
+        public const int FormatVersion = 3;
+        private const int V2FormatVersion = 2;
+        private const int CandidateIdFormatVersion = 4;
         private const int Magic = 0x4D4A4348; // MJCH
 
         public static byte[] Encode(RoundCheatJournal journal)
@@ -1079,11 +1274,12 @@ namespace Mahjong.TableRuntime
                 throw new ArgumentNullException(nameof(journal));
             }
 
+            int schema = journal.Command.Payload.CandidateId != null ? CandidateIdFormatVersion : FormatVersion;
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
-                writer.Write(FormatVersion);
+                writer.Write(schema);
                 RoundCheatCommand command = journal.Command;
                 writer.Write(command.RoundId);
                 writer.Write(command.Seat);
@@ -1116,7 +1312,7 @@ namespace Mahjong.TableRuntime
                 }
 
                 int schema = reader.ReadInt32();
-                if (schema != FormatVersion)
+                if (schema != V2FormatVersion && schema != FormatVersion && schema != CandidateIdFormatVersion)
                 {
                     throw new InvalidDataException("Unsupported cheat command journal schema " + schema + ".");
                 }
@@ -1130,7 +1326,7 @@ namespace Mahjong.TableRuntime
                 }
 
                 string requestId = reader.ReadString();
-                RoundCheatPayload request = ReadPayload(reader, (RoundCheatAction)action);
+                RoundCheatPayload request = ReadPayload(reader, (RoundCheatAction)action, schema);
                 int turn = reader.ReadInt32();
                 long now = reader.ReadInt64();
                 int ordinal = reader.ReadInt32();
@@ -1192,9 +1388,38 @@ namespace Mahjong.TableRuntime
                 writer.Write((byte)payload.TargetSlot.Value.Kind);
                 writer.Write(payload.TargetSlot.Value.Index);
             }
+
+            writer.Write(payload.CandidateIndex.HasValue);
+            if (payload.CandidateIndex.HasValue)
+            {
+                writer.Write(payload.CandidateIndex.Value);
+            }
+
+            writer.Write(payload.ArmKind.HasValue);
+            if (payload.ArmKind.HasValue)
+            {
+                writer.Write((byte)payload.ArmKind.Value);
+            }
+
+            writer.Write(payload.ExpectedArmRevision.HasValue);
+            if (payload.ExpectedArmRevision.HasValue)
+            {
+                writer.Write(payload.ExpectedArmRevision.Value);
+            }
+
+            writer.Write(payload.ExpectedTargetDrawOrdinal.HasValue);
+            if (payload.ExpectedTargetDrawOrdinal.HasValue)
+            {
+                writer.Write(payload.ExpectedTargetDrawOrdinal.Value);
+            }
+
+            if (payload.CandidateId != null)
+            {
+                WriteNullableString(writer, payload.CandidateId);
+            }
         }
 
-        private static RoundCheatPayload ReadPayload(BinaryReader reader, RoundCheatAction action)
+        private static RoundCheatPayload ReadPayload(BinaryReader reader, RoundCheatAction action, int schema)
         {
             string? groupId = ReadNullableString(reader);
             int tileCount = reader.ReadInt32();
@@ -1229,6 +1454,45 @@ namespace Mahjong.TableRuntime
                 }
 
                 targetSlot = SlotOf((BeamSwapSlotKind)kind, index);
+            }
+
+            int? candidateIndex = null;
+            string? candidateId = null;
+            ArmedDrawCheatKind? armKind = null;
+            long? expectedArmRevision = null;
+            int? expectedTargetDrawOrdinal = null;
+            if (schema >= FormatVersion)
+            {
+                if (reader.ReadBoolean())
+                {
+                    candidateIndex = reader.ReadInt32();
+                }
+
+                if (reader.ReadBoolean())
+                {
+                    byte armByte = reader.ReadByte();
+                    if (!Enum.IsDefined(typeof(ArmedDrawCheatKind), armByte))
+                    {
+                        throw new InvalidDataException("Cheat command arm kind is invalid.");
+                    }
+
+                    armKind = (ArmedDrawCheatKind)armByte;
+                }
+
+                if (reader.ReadBoolean())
+                {
+                    expectedArmRevision = reader.ReadInt64();
+                }
+
+                if (reader.ReadBoolean())
+                {
+                    expectedTargetDrawOrdinal = reader.ReadInt32();
+                }
+
+                if (schema >= CandidateIdFormatVersion)
+                {
+                    candidateId = ReadNullableString(reader);
+                }
             }
 
             switch (action)
@@ -1271,7 +1535,14 @@ namespace Mahjong.TableRuntime
                         throw new InvalidDataException("Beam swap choice journal payload is incomplete.");
                     }
 
-                    return RoundCheatPayload.BeamSwapChoice(offerId, swapAction.Value, handTile, targetSlot);
+                    return RoundCheatPayload.BeamSwapChoice(offerId, swapAction.Value, handTile, targetSlot, candidateIndex, candidateId);
+                case RoundCheatAction.ArmDrawCheat:
+                    if (!armKind.HasValue)
+                    {
+                        throw new InvalidDataException("Arm draw cheat journal payload is incomplete.");
+                    }
+
+                    return RoundCheatPayload.ArmDrawCheat(armKind.Value, expectedArmRevision, expectedTargetDrawOrdinal);
                 default:
                     throw new InvalidDataException("Cheat command action is invalid.");
             }
@@ -1330,7 +1601,8 @@ namespace Mahjong.TableRuntime
     /// <summary>Durable journal for an authority cheat sweep/timeout (no client request id).</summary>
     public static class TableCheatSystemCodec
     {
-        public const int FormatVersion = 2;
+        public const int FormatVersion = 3;
+        private const int V2FormatVersion = 2;
         private const int Magic = 0x4D4A4353; // MJCS
 
         public static byte[] Encode(TableCheatSystemJournal journal)
@@ -1352,6 +1624,17 @@ namespace Mahjong.TableRuntime
                 writer.Write(journal.RoundOrdinal);
                 writer.Write((byte)journal.LastDrawKind);
                 writer.Write(journal.BootId);
+                IReadOnlyList<int>? eligible = journal.DiscardEligibleSeats;
+                writer.Write(eligible != null);
+                if (eligible != null)
+                {
+                    writer.Write(eligible.Count);
+                    for (int i = 0; i < eligible.Count; i++)
+                    {
+                        writer.Write(eligible[i]);
+                    }
+                }
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -1373,7 +1656,7 @@ namespace Mahjong.TableRuntime
                 }
 
                 int schema = reader.ReadInt32();
-                if (schema != FormatVersion)
+                if (schema != V2FormatVersion && schema != FormatVersion)
                 {
                     throw new InvalidDataException("Unsupported cheat system journal schema " + schema + ".");
                 }
@@ -1395,6 +1678,21 @@ namespace Mahjong.TableRuntime
                 }
 
                 string bootId = reader.ReadString();
+                int[]? eligible = null;
+                if (schema >= FormatVersion && reader.ReadBoolean())
+                {
+                    int eligibleCount = reader.ReadInt32();
+                    if (eligibleCount < 0 || eligibleCount > 3)
+                    {
+                        throw new InvalidDataException("Cheat system discard eligible seat count is invalid.");
+                    }
+
+                    eligible = new int[eligibleCount];
+                    for (int i = 0; i < eligibleCount; i++)
+                    {
+                        eligible[i] = reader.ReadInt32();
+                    }
+                }
 
                 if (stream.Position != payload.Length)
                 {
@@ -1408,7 +1706,8 @@ namespace Mahjong.TableRuntime
                     now,
                     ordinal,
                     (SleeveBloomDrawKind)drawKind,
-                    bootId);
+                    bootId,
+                    eligible);
             }
         }
     }

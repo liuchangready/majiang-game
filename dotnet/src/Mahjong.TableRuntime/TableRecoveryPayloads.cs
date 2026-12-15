@@ -162,13 +162,39 @@ namespace Mahjong.TableRuntime
                     timing.RecoveryGraceApplied));
             }
 
+            var mutableReserves = new long[4];
+            var contBase = new long?[4];
+            var contGrace = new long[4];
+            var contApplied = new bool[4];
+            var contRounds = new string?[4];
+            for (int seat = 0; seat < 4; seat++)
+            {
+                mutableReserves[seat] = reserves[seat];
+                clock.SnapshotTurnContinuation(
+                    seat,
+                    nowMillis,
+                    out contBase[seat],
+                    out contGrace[seat],
+                    out long adjustedReserve,
+                    out contApplied[seat],
+                    out contRounds[seat]);
+                if (contBase[seat].HasValue && clock.Timing(seat) == null)
+                {
+                    mutableReserves[seat] = adjustedReserve;
+                }
+            }
+
             return new TableTimingCheckpoint(
                 clock.ActiveRoundId ?? string.Empty,
-                reserves,
+                mutableReserves,
                 decisions,
                 utcNowMs,
                 nowMillis,
-                bootId);
+                bootId,
+                contBase,
+                contGrace,
+                contApplied,
+                contRounds);
         }
     }
 

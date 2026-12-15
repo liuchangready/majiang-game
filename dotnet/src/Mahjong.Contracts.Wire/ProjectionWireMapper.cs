@@ -660,7 +660,14 @@ namespace Mahjong.Contracts.Wire
             var view = new PrivateCheatView
             {
                 CheatPoints = source.CheatPoints,
-                WindowId = RequireOptionalId(source.WindowId, "cheat.window_id")
+                WindowId = RequireOptionalId(source.WindowId, "cheat.window_id"),
+                ArmedCheatKind = source.ArmedCheatKind,
+                ArmRevision = source.ArmRevision,
+                CompletedDrawOrdinal = source.CompletedDrawOrdinal,
+                NextDrawOrdinal = source.NextDrawOrdinal,
+                TargetDrawOrdinal = source.TargetDrawOrdinal,
+                CheatSkipReason = source.CheatSkipReason ?? string.Empty,
+                CheatLifecycleMode = source.CheatLifecycleMode
             };
 
             for (int i = 0; i < source.Ledger.Count; i++)
@@ -761,8 +768,16 @@ namespace Mahjong.Contracts.Wire
                 DeadlineRemainingMs = source.DeadlineRemainingMs,
                 WindowId = source.WindowId ?? string.Empty,
                 CreatedTurnNumber = source.CreatedTurnNumber,
-                DrawKind = MapSleeveBloomDrawKind(source.DrawKind)
+                DrawKind = MapSleeveBloomDrawKind(source.DrawKind),
+                FirstCanTsumo = source.FirstCanTsumo,
+                FirstCanClosedKan = source.FirstCanClosedKan,
+                SecondCanTsumo = source.SecondCanTsumo,
+                SecondCanClosedKan = source.SecondCanClosedKan,
+                ThirdCanTsumo = source.ThirdCanTsumo,
+                ThirdCanClosedKan = source.ThirdCanClosedKan
             };
+            if (source.ThirdTileId.HasValue)
+                view.ThirdTileId = RequireTile(source.ThirdTileId.Value, "sleeve_bloom.third_tile_id");
             if (source.ReservedTileId.HasValue)
             {
                 view.ReservedTileId = RequireTile(source.ReservedTileId.Value, "sleeve_bloom.reserved_tile_id");
@@ -787,7 +802,8 @@ namespace Mahjong.Contracts.Wire
                 {
                     Slot = candidate.Slot,
                     SlotKind = MapBeamSlotKind(candidate.SlotKind),
-                    SlotIndex = candidate.SlotIndex
+                    SlotIndex = candidate.SlotIndex,
+                    CandidateId = candidate.CandidateId ?? string.Empty
                 };
                 if (candidate.TileId.HasValue)
                 {

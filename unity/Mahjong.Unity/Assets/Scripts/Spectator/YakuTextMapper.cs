@@ -103,7 +103,7 @@ namespace Mahjong.Unity.Spectator
             {
                 "RYUUKYOKU_INTERVAL" or "EXHAUSTIVE_DRAW" => "荒牌流局",
                 "KYUUSHU_KYUUHAI" => "九种九牌",
-                "SUUFON_RENDA" => "四风连打",
+                "SUUFON_RENDA" or "FOUR_WINDS" => "四风连打",
                 "SUUKAN_SANGA" => "四杠散了",
                 "SUUCHA_RIICHI" => "四家立直",
                 "SANGOU_HOUCHI" => "三家和了",

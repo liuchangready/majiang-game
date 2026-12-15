@@ -20,7 +20,14 @@ namespace Mahjong.Domain.Cheat
             SleeveBloomOffer? offTurnOffer,
             SleeveBloomReservation? reservation,
             string? windowId,
-            BeamSwapOffer? beamSwapOffer)
+            BeamSwapOffer? beamSwapOffer,
+            CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy,
+            ArmedDrawCheatKind armedKind = ArmedDrawCheatKind.None,
+            long armRevision = 0L,
+            int completedDrawOrdinal = 0,
+            int nextDrawOrdinal = 1,
+            int targetDrawOrdinal = 0,
+            string? skipReason = null)
         {
             Seat = seat;
             Balance = balance;
@@ -31,6 +38,13 @@ namespace Mahjong.Domain.Cheat
             Reservation = reservation;
             WindowId = windowId;
             BeamSwapOffer = beamSwapOffer;
+            LifecycleMode = lifecycleMode;
+            ArmedKind = armedKind;
+            ArmRevision = armRevision;
+            CompletedDrawOrdinal = completedDrawOrdinal;
+            NextDrawOrdinal = nextDrawOrdinal;
+            TargetDrawOrdinal = targetDrawOrdinal;
+            SkipReason = skipReason ?? string.Empty;
         }
 
         public int Seat { get; }
@@ -50,6 +64,20 @@ namespace Mahjong.Domain.Cheat
         public string? WindowId { get; }
 
         public BeamSwapOffer? BeamSwapOffer { get; }
+
+        public CheatLifecycleMode LifecycleMode { get; }
+
+        public ArmedDrawCheatKind ArmedKind { get; }
+
+        public long ArmRevision { get; }
+
+        public int CompletedDrawOrdinal { get; }
+
+        public int NextDrawOrdinal { get; }
+
+        public int TargetDrawOrdinal { get; }
+
+        public string SkipReason { get; }
     }
 
     /// <summary>

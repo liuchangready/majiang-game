@@ -285,6 +285,16 @@ namespace Mahjong.Domain
                     "Command roundId '" + command.RoundId + "' does not match '" + RoundId + "'.");
             }
 
+            if ((IsFourKansPending || IsFourWindsPending) &&
+                command.Action != RoundActionKind.DeclareAbortiveDraw)
+            {
+                return RoundPreparation.Rejected(
+                    RoundTransitionErrorCode.WrongPhase,
+                    IsFourKansPending
+                        ? "Four-kans abortive draw is pending; only settlement is allowed."
+                        : "Four-winds abortive draw is pending; only settlement is allowed.");
+            }
+
             try
             {
                 switch (command.Action)
@@ -444,7 +454,8 @@ namespace Mahjong.Domain
         internal RoundPreparation PrepareDraw(int seat, Func<TileId, bool>? isProtected)
         {
             CheckSeat(seat);
-            if (Phase != RoundPhase.Draw || Window != null)
+            bool kanDraw = Phase == RoundPhase.KanDraw && Spec.ConfirmsDraw(seat);
+            if (IsFourWindsPending || IsFourKansPending || (Phase != RoundPhase.Draw && !kanDraw) || Window != null)
             {
                 throw new RoundRuleViolation(
                     RoundTransitionErrorCode.WrongPhase,
@@ -458,14 +469,14 @@ namespace Mahjong.Domain
                     "Seat " + seat + " is not the current player (" + CurrentSeat + ").");
             }
 
-            TransitionResult drawn = Tiles.DrawFromWall(seat, isProtected);
+            TransitionResult drawn = kanDraw ? Tiles.DrawReplacement(seat, isProtected) : Tiles.DrawFromWall(seat, isProtected);
             if (!drawn.IsSuccess)
             {
                 throw FromTileError(drawn);
             }
 
             var events = new List<RoundEvent>();
-            Add(events, RoundEventType.TileDrawn, seat, drawn.ResultTile, null);
+            Add(events, kanDraw ? RoundEventType.RinshanDrawn : RoundEventType.TileDrawn, seat, drawn.ResultTile, null);
             return Build(drawn.State!, RoundPhase.CheatWindow, seat, null, null, events);
         }
 
@@ -911,6 +922,18 @@ namespace Mahjong.Domain
 
             var events = new List<RoundEvent>();
             TilePositionMap afterPending = RevealPendingKanDora(dryRun.State!, events, out _);
+            IReadOnlyList<RoundMeld> melds = AppendMeld(new RoundMeld(
+                RoundMeldKind.ClosedKan,
+                command.Seat,
+                command.Seat,
+                tiles[0],
+                tiles));
+            if (Spec.AutomaticFourKans && HasFourKans(melds))
+            {
+                Add(events, RoundEventType.KanDeclared, command.Seat, tiles[0], "CLOSED_KAN");
+                return PrepareKanDraw(afterPending, command.Seat, events, melds, 0, isProtectedWallTile);
+            }
+
             TransitionResult dora = afterPending.RevealDoraIndicator();
             if (!dora.IsSuccess)
             {
@@ -919,28 +942,7 @@ namespace Mahjong.Domain
 
             Add(events, RoundEventType.DoraRevealed, -1, dora.ResultTile, null);
             Add(events, RoundEventType.KanDeclared, command.Seat, tiles[0], "CLOSED_KAN");
-            TransitionResult replacement = dora.State!.DrawReplacement(command.Seat, isProtectedWallTile);
-            if (!replacement.IsSuccess)
-            {
-                throw FromTileError(replacement);
-            }
-
-            Add(events, RoundEventType.RinshanDrawn, command.Seat, replacement.ResultTile, null);
-            IReadOnlyList<RoundMeld> melds = AppendMeld(new RoundMeld(
-                RoundMeldKind.ClosedKan,
-                command.Seat,
-                command.Seat,
-                tiles[0],
-                tiles));
-            return Build(
-                replacement.State!,
-                RoundPhase.CheatWindow,
-                command.Seat,
-                null,
-                null,
-                events,
-                melds: melds,
-                pendingKanDoraCount: 0);
+            return PrepareKanDraw(dora.State!, command.Seat, events, melds, 0, isProtectedWallTile);
         }
 
         private RoundPreparation PrepareRiichi(
@@ -1439,22 +1441,7 @@ namespace Mahjong.Domain
                 window.TargetTile,
                 tiles));
             Add(events, RoundEventType.KanDeclared, claim.Seat, window.TargetTile, "OPEN_KAN");
-            TransitionResult replacement = afterPending.DrawReplacement(claim.Seat, isProtectedWallTile);
-            if (!replacement.IsSuccess)
-            {
-                throw FromTileError(replacement);
-            }
-
-            Add(events, RoundEventType.RinshanDrawn, claim.Seat, replacement.ResultTile, null);
-            return Build(
-                replacement.State!,
-                RoundPhase.CheatWindow,
-                claim.Seat,
-                null,
-                null,
-                events,
-                melds: melds,
-                pendingKanDoraCount: 1);
+            return PrepareKanDraw(afterPending, claim.Seat, events, melds, 1, isProtectedWallTile);
         }
 
         private RoundPreparation CommitAddedKan(
@@ -1467,7 +1454,37 @@ namespace Mahjong.Domain
             TilePositionMap afterPending = RevealPendingKanDora(afterKan, events, out _);
             IReadOnlyList<RoundMeld> melds = MeldsWithAddedKan(seat, tile);
             Add(events, RoundEventType.KanDeclared, seat, tile, "ADDED_KAN");
-            TransitionResult replacement = afterPending.DrawReplacement(seat, isProtectedWallTile);
+            return PrepareKanDraw(afterPending, seat, events, melds, 1, isProtectedWallTile);
+        }
+
+        private RoundPreparation PrepareKanDraw(
+            TilePositionMap afterKan,
+            int seat,
+            List<RoundEvent> events,
+            IReadOnlyList<RoundMeld> melds,
+            int pendingKanDoraCount,
+            Func<TileId, bool>? isProtectedWallTile)
+        {
+            if (Spec.AutomaticFourKans && HasFourKans(melds))
+            {
+                return Build(
+                    afterKan,
+                    RoundPhase.Draw,
+                    seat,
+                    null,
+                    null,
+                    events,
+                    melds: melds,
+                    pendingKanDoraCount: 0);
+            }
+
+            if (Spec.ConfirmsDraw(seat))
+            {
+                return Build(afterKan, RoundPhase.KanDraw, seat, null, null, events,
+                    melds: melds, pendingKanDoraCount: pendingKanDoraCount);
+            }
+
+            TransitionResult replacement = afterKan.DrawReplacement(seat, isProtectedWallTile);
             if (!replacement.IsSuccess)
             {
                 throw FromTileError(replacement);
@@ -1483,7 +1500,7 @@ namespace Mahjong.Domain
                 null,
                 events,
                 melds: melds,
-                pendingKanDoraCount: 1);
+                pendingKanDoraCount: pendingKanDoraCount);
         }
 
         private TilePositionMap RevealPendingKanDora(
@@ -1505,6 +1522,58 @@ namespace Mahjong.Domain
             }
 
             return map;
+        }
+
+        // DRAW can be a settlement boundary before the next seat receives its tile.
+        public bool IsFourWindsPending => Phase == RoundPhase.Draw && Window == null && HasFourWinds(Tiles);
+
+        public bool IsFourKansPending => Spec.AutomaticFourKans && Phase == RoundPhase.Draw && Window == null && HasFourKans(Melds);
+
+        private static bool HasFourKans(IReadOnlyList<RoundMeld> melds)
+        {
+            int kanCount = 0;
+            int seatMask = 0;
+            int distinctSeats = 0;
+            for (int i = 0; i < melds.Count; i++)
+            {
+                RoundMeldKind kind = melds[i].Kind;
+                if (kind == RoundMeldKind.ClosedKan ||
+                    kind == RoundMeldKind.OpenKan ||
+                    kind == RoundMeldKind.AddedKan)
+                {
+                    kanCount++;
+                    int bit = 1 << melds[i].Seat;
+                    if ((seatMask & bit) == 0)
+                    {
+                        seatMask |= bit;
+                        distinctSeats++;
+                    }
+                }
+            }
+
+            return kanCount == 4 && distinctSeats >= 2;
+        }
+
+        private bool HasFourWinds(TilePositionMap tiles)
+        {
+            if (!Spec.AutomaticFourWinds || tiles.KanCount != 0 ||
+                tiles.CountAt(TileZone.Meld) != 0 || tiles.CountAt(TileZone.Discard) != 4)
+            {
+                return false;
+            }
+
+            int wind = -1;
+            for (int seat = 0; seat < 4; seat++)
+            {
+                IReadOnlyList<TileId> river = tiles.TilesInZone(TileZone.Discard, seat);
+                if (river.Count != 1) return false;
+
+                int type = river[0].TypeIndex;
+                if (type < 27 || type > 30 || (wind >= 0 && wind != type)) return false;
+                wind = type;
+            }
+
+            return true;
         }
 
         private RoundPreparation AdvanceToNextDraw(
@@ -1535,7 +1604,8 @@ namespace Mahjong.Domain
                     pendingKanDoraCount: pendingKanDoraCount);
             }
 
-            if (deferAutomaticDraw != null && deferAutomaticDraw(nextSeat))
+            if (HasFourWinds(currentTiles) || Spec.ConfirmsDraw(nextSeat) ||
+                (deferAutomaticDraw != null && deferAutomaticDraw(nextSeat)))
             {
                 return Build(
                     currentTiles,
@@ -1892,6 +1962,77 @@ namespace Mahjong.Domain
         /// participate, the other three copies must be exactly held, and both the wait set and
         /// every regular decomposition structure must be unchanged by the kan.
         /// </summary>
+        public (bool canTsumo, bool canClosedKan) EvaluateRiichiDrawOptions(int seat, TileId candidateTile)
+        {
+            CheckSeat(seat);
+            if (!_riichiDeclared[seat])
+            {
+                return (false, false);
+            }
+
+            var closed = new List<TileId>(Tiles.TilesInZone(TileZone.Hand, seat));
+            DrawnTileEvidence? drawn = Tiles.DrawnTile;
+            if (drawn.HasValue && drawn.Value.Seat == seat)
+            {
+                closed.Remove(drawn.Value.Tile);
+            }
+
+            var melds = new List<Meld>();
+            for (int i = 0; i < _melds.Count; i++)
+            {
+                if (_melds[i].Seat == seat)
+                {
+                    RoundMeld rm = _melds[i];
+                    MeldType kind = rm.Kind switch
+                    {
+                        RoundMeldKind.Chi => MeldType.Chi,
+                        RoundMeldKind.Pon => MeldType.Pon,
+                        RoundMeldKind.OpenKan => MeldType.OpenKan,
+                        RoundMeldKind.AddedKan => MeldType.AddedKan,
+                        _ => MeldType.ClosedKan
+                    };
+                    melds.Add(new Meld(kind, rm.Tiles, rm.Kind == RoundMeldKind.ClosedKan ? -1 : rm.FromSeat, rm.CalledTile));
+                }
+            }
+
+            int seatWind = ((seat - DealerSeat + 4) % 4) + 1;
+            bool isRinshan = drawn.HasValue && drawn.Value.Seat == seat && drawn.Value.Source == DrawSource.Rinshan;
+            bool isHaitei = !isRinshan && Tiles.WallRemaining == 0;
+            var winContext = new WinContext(
+                candidateTile,
+                isTsumo: true,
+                isClosed: true,
+                seatWind: seatWind,
+                roundWind: RoundWind,
+                isRiichi: true,
+                isRinshan: isRinshan,
+                isHaitei: isHaitei,
+                isHoutei: false,
+                isChankan: false);
+            var playerHand = new PlayerHand(closed, melds, candidateTile);
+            bool canTsumo = WinningScoreEvaluator.CanWinWithYaku(playerHand, winContext, seat == DealerSeat);
+
+            bool canClosedKan = false;
+            if (Tiles.KanCount < 4 && Tiles.RinshanPointer < 4 && Tiles.WallRemaining > 0)
+            {
+                var sameType = new List<TileId>(4) { candidateTile };
+                for (int i = 0; i < closed.Count; i++)
+                {
+                    if (closed[i].SameType(candidateTile) && closed[i] != candidateTile)
+                    {
+                        sameType.Add(closed[i]);
+                    }
+                }
+
+                if (sameType.Count == 4 && CanClosedKanAfterRiichiCore(seat, closed, candidateTile, sameType))
+                {
+                    canClosedKan = true;
+                }
+            }
+
+            return (canTsumo, canClosedKan);
+        }
+
         private bool CanClosedKanAfterRiichi(int seat, IReadOnlyList<TileId> kanTiles)
         {
             if (!IsMenzen(seat))
@@ -1912,7 +2053,16 @@ namespace Mahjong.Domain
                 return false;
             }
 
-            var closed = hand;
+            return CanClosedKanAfterRiichiCore(seat, hand, drawn, kanTiles);
+        }
+
+        private bool CanClosedKanAfterRiichiCore(int seat, List<TileId> closed, TileId drawn, IReadOnlyList<TileId> kanTiles)
+        {
+            if (!IsMenzen(seat))
+            {
+                return false;
+            }
+
             if (closed.Count != 13 - (MeldCount(seat) * 3))
             {
                 return false;
@@ -2363,6 +2513,9 @@ namespace Mahjong.Domain
             MixInt(RoundNumber);
             MixInt(HonbaSticks);
             MixInt(Spec.RiichiSticks);
+            if (Spec.ConfirmSeatZeroDraw) MixInt(1);
+            if (Spec.AutomaticFourWinds) MixInt(2);
+            if (Spec.AutomaticFourKans) MixInt(3);
             for (int i = 0; i < Spec.Scores.Count; i++)
             {
                 MixLong(Spec.Scores[i]);

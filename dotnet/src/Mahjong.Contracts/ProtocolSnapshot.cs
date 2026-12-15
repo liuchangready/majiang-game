@@ -980,7 +980,14 @@ namespace Mahjong.Contracts
             SleeveBloomReservationView? reservation,
             string? windowId,
             BeamSwapView? beamSwap,
-            ShufflePreparationView? preparation)
+            ShufflePreparationView? preparation,
+            uint armedCheatKind = 0U,
+            ulong armRevision = 0UL,
+            uint completedDrawOrdinal = 0U,
+            uint nextDrawOrdinal = 1U,
+            uint targetDrawOrdinal = 0U,
+            string? cheatSkipReason = null,
+            uint cheatLifecycleMode = 0U)
         {
             if (cheatPoints < 0)
             {
@@ -1039,6 +1046,13 @@ namespace Mahjong.Contracts
             WindowId = SnapshotValidation.OptionalString(windowId);
             OwnerBeamSwap = beamSwap;
             Preparation = preparation;
+            ArmedCheatKind = armedCheatKind;
+            ArmRevision = armRevision;
+            CompletedDrawOrdinal = completedDrawOrdinal;
+            NextDrawOrdinal = nextDrawOrdinal;
+            TargetDrawOrdinal = targetDrawOrdinal;
+            CheatSkipReason = SnapshotValidation.OptionalString(cheatSkipReason);
+            CheatLifecycleMode = cheatLifecycleMode;
         }
 
         public long CheatPoints { get; }
@@ -1071,6 +1085,20 @@ namespace Mahjong.Contracts
 
         /// <summary>Null when the source projection does not carry preparation detail.</summary>
         public ShufflePreparationView? Preparation { get; }
+
+        public uint ArmedCheatKind { get; }
+
+        public ulong ArmRevision { get; }
+
+        public uint CompletedDrawOrdinal { get; }
+
+        public uint NextDrawOrdinal { get; }
+
+        public uint TargetDrawOrdinal { get; }
+
+        public string CheatSkipReason { get; }
+
+        public uint CheatLifecycleMode { get; }
     }
 
     /// <summary>

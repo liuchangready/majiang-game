@@ -562,6 +562,22 @@ namespace Mahjong.TableRuntime
     /// opponent closed hand or complete Domain state. Reasoning over it must happen outside
     /// the actor; <see cref="TableActor.CompleteAiAsync"/> revalidates the result.
     /// </summary>
+    /// <summary>Trusted host adapter; it must return only the observing seat's authorized facts.</summary>
+    public interface ITableAiRequestSource
+    {
+        string Capture(RoundStateMachine round, AiObservation observation);
+    }
+
+    public sealed class TableAiRequestCaptureException : Exception
+    {
+        public TableAiRequestCaptureException(string reason) : base("Seat request capture unavailable.")
+        {
+            Reason = reason == "OPENING_UNAVAILABLE" || reason == "CHEAT_HISTORY" || reason == "UNSUPPORTED_HISTORY" ||
+                     reason == "UNSUPPORTED_CANDIDATE" || reason == "IDENTITY_MISMATCH" ? reason : "CAPTURE_FAILED";
+        }
+        public string Reason { get; }
+    }
+
     public sealed class TableAiObservationResult
     {
         public TableAiObservationResult(
@@ -569,13 +585,17 @@ namespace Mahjong.TableRuntime
             string reasonCode,
             string detail,
             bool admitted,
-            AiObservation? observation)
+            AiObservation? observation,
+            string? seatRequest = null,
+            string? seatRequestError = null)
         {
             Status = status;
             ReasonCode = reasonCode ?? string.Empty;
             Detail = detail ?? string.Empty;
             Admitted = admitted;
             Observation = observation;
+            SeatRequest = seatRequest;
+            SeatRequestError = seatRequestError;
         }
 
         public TableAiObservationStatus Status { get; }
@@ -587,6 +607,11 @@ namespace Mahjong.TableRuntime
         public bool Admitted { get; }
 
         public AiObservation? Observation { get; }
+
+        /// <summary>Only the captured seat's request, when the trusted source is configured.</summary>
+        public string? SeatRequest { get; }
+
+        public string? SeatRequestError { get; }
 
         public bool IsCaptured => Status == TableAiObservationStatus.Captured;
     }
@@ -804,6 +829,10 @@ namespace Mahjong.TableRuntime
     {
         private readonly ReadOnlyCollection<TableRecoveredDecision> _decisions;
         private readonly ReadOnlyCollection<long>? _seatReserves;
+        private readonly ReadOnlyCollection<long?>? _turnContinuationBase;
+        private readonly ReadOnlyCollection<long>? _turnContinuationGrace;
+        private readonly ReadOnlyCollection<bool>? _turnContinuationGraceApplied;
+        private readonly ReadOnlyCollection<string?>? _turnContinuationRoundIds;
 
         public TableRecoveryTiming(IReadOnlyList<TableRecoveredDecision>? decisions)
             : this(decisions, null)
@@ -812,7 +841,11 @@ namespace Mahjong.TableRuntime
 
         public TableRecoveryTiming(
             IReadOnlyList<TableRecoveredDecision>? decisions,
-            IReadOnlyList<long>? seatReservesMillis)
+            IReadOnlyList<long>? seatReservesMillis,
+            IReadOnlyList<long?>? turnContinuationBaseMillis = null,
+            IReadOnlyList<long>? turnContinuationGraceMillis = null,
+            IReadOnlyList<bool>? turnContinuationGraceApplied = null,
+            IReadOnlyList<string?>? turnContinuationRoundIds = null)
         {
             if (decisions == null)
             {
@@ -860,6 +893,14 @@ namespace Mahjong.TableRuntime
 
                 _seatReserves = new ReadOnlyCollection<long>(reserves);
             }
+
+            if (turnContinuationBaseMillis != null && turnContinuationBaseMillis.Count == 4)
+            {
+                _turnContinuationBase = new ReadOnlyCollection<long?>(new List<long?>(turnContinuationBaseMillis));
+                _turnContinuationGrace = new ReadOnlyCollection<long>(new List<long>(turnContinuationGraceMillis ?? new long[4]));
+                _turnContinuationGraceApplied = new ReadOnlyCollection<bool>(new List<bool>(turnContinuationGraceApplied ?? new bool[4]));
+                _turnContinuationRoundIds = new ReadOnlyCollection<string?>(new List<string?>(turnContinuationRoundIds ?? new string?[4]));
+            }
         }
 
         public IReadOnlyList<TableRecoveredDecision> Decisions => _decisions;
@@ -867,6 +908,14 @@ namespace Mahjong.TableRuntime
         public IReadOnlyList<long>? SeatReservesMillis => _seatReserves;
 
         public bool HasExplicitReserves => _seatReserves != null;
+
+        public IReadOnlyList<long?>? TurnContinuationBaseMillis => _turnContinuationBase;
+
+        public IReadOnlyList<long>? TurnContinuationGraceMillis => _turnContinuationGrace;
+
+        public IReadOnlyList<bool>? TurnContinuationGraceApplied => _turnContinuationGraceApplied;
+
+        public IReadOnlyList<string?>? TurnContinuationRoundIds => _turnContinuationRoundIds;
 
         public static TableRecoveryTiming None { get; } = new TableRecoveryTiming(null, null);
     }

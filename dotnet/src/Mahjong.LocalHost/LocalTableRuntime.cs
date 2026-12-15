@@ -150,7 +150,7 @@ namespace Mahjong.LocalHost
             bool[] riichiFuriten = store.LoadRiichiFuriten();
             try
             {
-                var facts = new LocalSnapshotFacts(environment, clock);
+                var facts = new LocalSnapshotFacts(environment, clock, options);
                 TableActor actor;
                 if (store.Exists)
                 {
@@ -391,10 +391,15 @@ namespace Mahjong.LocalHost
                 InitialStateVersion = checkpoint.StateVersion,
                 InitialTimingVersion = checkpoint.TimingVersion,
                 InitialControllers = controllers,
-                DecisionClockConfig = new DecisionClockConfig(20_000L, 3_000L, ReserveScope.Round),
+                DecisionClockConfig = LocalSnapshotFacts.ConfigureDecisionClock(store.UsesFourSecondTurns),
                 CheatEconomy = LocalSnapshotFacts.CheatEconomy,
                 SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
-                InitialCheatState = LocalSnapshotFacts.InitialCheatState,
+                InitialCheatState = LocalSnapshotFacts.CreateInitialCheatState(options),
+                AiRequestSource = options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy
+                    ? new LocalMortalRequestSource(round, store.MortalOpeningDealerDraw(checkpoint, round)) : null,
+                DiscardEligibilityProvider = (discardRound, actingSeat, discardedTile) =>
+                    LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
+                        discardRound, actingSeat, discardedTile, temporaryFuriten, riichiFuriten),
                 FuritenCommitted = snapshot =>
                 {
                     for (int seat = 0; seat < 4; seat++)
@@ -416,8 +421,8 @@ namespace Mahjong.LocalHost
                 environment.ResolveId(),
                 options.RulesetVersion,
                 options.RoomId);
-            durable.CheatStateProvider = () => LocalSnapshotFacts.InitialCheatState;
-            durable.CheatLedgerProvider = () => LocalSnapshotFacts.InitialCheatState.Ledger;
+            durable.CheatStateProvider = () => LocalSnapshotFacts.CreateInitialCheatState(options);
+            durable.CheatLedgerProvider = () => LocalSnapshotFacts.CreateInitialCheatState(options).Ledger;
             durable.ProjectionFactsProvider = facts.Capture;
             durable.RecoveryStateSink = new LocalRecoverySink(options.RoomId);
             durable.RequireCommittedFacts = true;
@@ -1187,7 +1192,8 @@ namespace Mahjong.LocalHost
             }
 
             string? pendingDecision = _actor.GetPendingDecisionId(_seat);
-            if (await RejectStaleDecisionAsync(
+            if (kind != CommandKind.ArmDrawCheat &&
+                await RejectStaleDecisionAsync(
                     envelope,
                     kind,
                     requestId,
@@ -1337,7 +1343,8 @@ namespace Mahjong.LocalHost
                    kind == CommandKind.SubmitSleeveBloomOffTurn ||
                    kind == CommandKind.SubmitSleeveBloomOffTurnChoice ||
                    kind == CommandKind.SubmitBeamSwap ||
-                   kind == CommandKind.SubmitBeamSwapChoice;
+                   kind == CommandKind.SubmitBeamSwapChoice ||
+                   kind == CommandKind.ArmDrawCheat;
         }
 
         private async Task<TableOperationResult> SubmitCheatAsync(
@@ -1416,18 +1423,59 @@ namespace Mahjong.LocalHost
                     TileId? handTile = document.HasField(CommandPayloadFields.HandTileId)
                         ? new TileId(unchecked((int)document.RequireUInt32(CommandPayloadFields.HandTileId, "handTileId")))
                         : (TileId?)null;
+                    int? candidateIndex = document.HasField(CommandPayloadFields.CandidateIndex)
+                        ? unchecked((int)document.RequireUInt32(CommandPayloadFields.CandidateIndex, "candidateIndex"))
+                        : (int?)null;
+                    string? candidateId = document.HasField(CommandPayloadFields.CandidateId)
+                        ? document.RequireString(CommandPayloadFields.CandidateId, "candidateId")
+                        : null;
                     BeamSwapSlot? slot = null;
                     if (document.HasField(CommandPayloadFields.TargetSlot))
                     {
-                        slot = BeamSwapSlot.Wall(unchecked((int)document.RequireUInt32(CommandPayloadFields.TargetSlot, "targetSlot")));
+                        int rawSlot = unchecked((int)document.RequireUInt32(CommandPayloadFields.TargetSlot, "targetSlot"));
+                        uint slotKind = document.HasField(CommandPayloadFields.TargetSlotKind)
+                            ? document.RequireUInt32(CommandPayloadFields.TargetSlotKind, "targetSlotKind")
+                            : 1U;
+                        slot = slotKind switch
+                        {
+                            2U => BeamSwapSlot.DeadWall(rawSlot),
+                            3U => BeamSwapSlot.Replacement(rawSlot),
+                            _ => BeamSwapSlot.Wall(rawSlot)
+                        };
                     }
 
                     cheatPayload = RoundCheatPayload.BeamSwapChoice(
                         document.RequireString(CommandPayloadFields.OfferId, "offerId"),
                         beamAction,
                         handTile,
-                        slot);
+                        slot,
+                        candidateIndex,
+                        candidateId);
                     break;
+                case CommandKind.ArmDrawCheat:
+                {
+                    action = RoundCheatAction.ArmDrawCheat;
+                    uint armChoice = document.RequireUInt32(CommandPayloadFields.Choice, "choice");
+                    ArmedDrawCheatKind armedKind = armChoice switch
+                    {
+                        (uint)ArmedDrawCheatKind.None => ArmedDrawCheatKind.None,
+                        (uint)ArmedDrawCheatKind.SleeveBloom => ArmedDrawCheatKind.SleeveBloom,
+                        (uint)ArmedDrawCheatKind.BeamSwap => ArmedDrawCheatKind.BeamSwap,
+                        _ => throw new LocalCommandException(ProtocolErrorCode.MalformedMessage, "Invalid armed cheat kind.")
+                    };
+                    if (!document.HasField(CommandPayloadFields.ExpectedArmRevision) ||
+                        !document.HasField(CommandPayloadFields.ExpectedTargetDrawOrdinal))
+                    {
+                        throw new LocalCommandException(
+                            ProtocolErrorCode.MalformedMessage,
+                            "ArmDrawCheat requires expectedArmRevision and expectedTargetDrawOrdinal.");
+                    }
+
+                    long? expectedArmRev = unchecked((long)document.RequireUInt64(CommandPayloadFields.ExpectedArmRevision, "expectedArmRevision"));
+                    int? expectedTargetOrdinal = unchecked((int)document.RequireUInt32(CommandPayloadFields.ExpectedTargetDrawOrdinal, "expectedTargetDrawOrdinal"));
+                    cheatPayload = RoundCheatPayload.ArmDrawCheat(armedKind, expectedArmRev, expectedTargetOrdinal);
+                    break;
+                }
                 default:
                     throw new LocalCommandException(ProtocolErrorCode.MalformedMessage, "Unsupported cheat command.");
             }
@@ -1449,7 +1497,13 @@ namespace Mahjong.LocalHost
 
         private static SleeveBloomKeep MapKeep(uint choice)
         {
-            return choice == (uint)SleeveBloomChoice.First ? SleeveBloomKeep.First : SleeveBloomKeep.Second;
+            return choice switch
+            {
+                (uint)SleeveBloomChoice.First => SleeveBloomKeep.First,
+                (uint)SleeveBloomChoice.Second => SleeveBloomKeep.Second,
+                (uint)SleeveBloomChoice.Third => SleeveBloomKeep.Third,
+                _ => throw new InvalidDataException("Sleeve-bloom choice is invalid.")
+            };
         }
 
         private async Task<TableOperationResult> SubmitSettlementAsync(
@@ -2664,6 +2718,7 @@ namespace Mahjong.LocalHost
                 case CommandKind.SubmitSleeveBloomOffTurnChoice: return "SUBMIT_SLEEVE_BLOOM_OFFTURN_CHOICE";
                 case CommandKind.SubmitBeamSwap: return "SUBMIT_BEAM_SWAP";
                 case CommandKind.SubmitBeamSwapChoice: return "SUBMIT_BEAM_SWAP_CHOICE";
+                case CommandKind.ArmDrawCheat: return "ARM_DRAW_CHEAT";
                 default: return "SUBMIT_ACTION";
             }
         }

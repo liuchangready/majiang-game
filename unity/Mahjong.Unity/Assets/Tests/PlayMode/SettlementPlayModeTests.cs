@@ -3,6 +3,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -175,6 +176,138 @@ namespace Mahjong.Unity.Tests.PlayMode
                 matchRankingsText: matchRankingsText,
                 privateLedger: ledgerPresenter
             );
+        }
+
+        [UnityTest]
+        public IEnumerator LiteMatch_SettlementAutomaticallyContinuesAfterFiveSeconds() =>
+            RunLiteMatchSettlement(confirm: false, finished: false);
+
+        [UnityTest]
+        public IEnumerator LiteMatch_SettlementConfirmationContinuesOnlyOnce() =>
+            RunLiteMatchSettlement(confirm: true, finished: false);
+
+        [UnityTest]
+        public IEnumerator LiteMatch_FinalSettlementDoesNotContinue() =>
+            RunLiteMatchSettlement(confirm: false, finished: true);
+
+        [UnityTest]
+        public IEnumerator LiteMatch_FourWindsShowsNoticeAndContinuesEarly() =>
+            RunLiteMatchSettlement(confirm: false, finished: false, fourWinds: true);
+
+        private IEnumerator RunLiteMatchSettlement(bool confirm, bool finished, bool fourWinds = false)
+        {
+            var canvas = new GameObject("LiteSettlementCanvas", typeof(Canvas));
+            var buttonObject = new GameObject("LiteSettlementBack", typeof(RectTransform),
+                typeof(UnityEngine.UI.Image), typeof(UnityEngine.UI.Button));
+            buttonObject.transform.SetParent(canvas.transform, false);
+            var presenter = canvas.AddComponent<SettlementPresenter>();
+            var titleObject = new GameObject("LiteSettlementTitle");
+            titleObject.transform.SetParent(canvas.transform, false);
+            var title = titleObject.AddComponent<TMPro.TextMeshProUGUI>();
+            var navigation = new RecordingLiteMatchNavigation(finished);
+            LocalLiteRunContext.Initialize(Path.Combine(Application.temporaryCachePath,
+                "lite-settlement-" + Guid.NewGuid().ToString("N")), "test", "test", "test");
+            try
+            {
+                presenter.Configure(titleText: title, backButton: buttonObject.GetComponent<UnityEngine.UI.Button>());
+                presenter.Initialize(navigation);
+                yield return null;
+
+                const string roundId = "round_lite_settlement";
+                var snapshot = new PublicSnapshot
+                {
+                    RoundId = roundId,
+                    View = new PublicMatchView { SettlementRoundId = roundId }
+                };
+                snapshot.View.SettlementEvents.Add(fourWinds
+                    ? new PublicEventEnvelope { DrawGame = new DrawGame { Reason = "FOUR_WINDS" } }
+                    : new PublicEventEnvelope { TsumoWin = new TsumoWin { Player = 3, Han = 2, Fu = 30, Score = 2000 } });
+                var state = new SessionViewState(1, TableConnectionState.Ready,
+                    CreateBinding("lite_settlement_session"), null, snapshot, null, null, null);
+                double displayedAt = Time.realtimeSinceStartupAsDouble;
+                presenter.UpdateSessionState(state);
+                if (fourWinds) StringAssert.Contains("四风连打", title.text);
+
+                Transform confirmButton = canvas.transform.Find("LocalLiteRestartButton");
+                Assert.IsNotNull(confirmButton);
+                Assert.AreEqual(!finished, confirmButton.gameObject.activeSelf);
+                if (confirm)
+                {
+                    UiInputLifecycle.Instance.OnResume();
+                    UiInputLifecycle.Instance.OnFocusGained();
+                    ExecuteEvents.Execute(confirmButton.gameObject, new BaseEventData(EventSystem.current), ExecuteEvents.submitHandler);
+                    Assert.AreEqual(1, navigation.Preparations, "Confirmation should immediately enter the next opening.");
+                }
+                else if (!finished)
+                {
+                    yield return new WaitForSecondsRealtime(1f);
+                    Assert.AreEqual(0, navigation.Preparations);
+                    // A repeated projection of the same round mustn't restart the countdown.
+                    presenter.UpdateSessionState(state);
+                }
+
+                double duration = fourWinds ? 1.5 : 5;
+                while (Time.realtimeSinceStartupAsDouble < displayedAt + duration + 0.5) yield return null;
+                Assert.AreEqual(finished ? 0 : 1, navigation.Preparations);
+                Assert.AreEqual(finished ? 0 : 1, navigation.Continuations);
+                if (!confirm && !finished)
+                    Assert.That(navigation.PreparedAt - displayedAt, Is.InRange(duration - 0.01, duration + 0.45));
+            }
+            finally
+            {
+                UnityEngine.Object.Destroy(canvas);
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        private sealed class RecordingLiteMatchNavigation : IAppNavigation, ILocalLiteNavigation,
+            ILocalLitePreparationNavigation, ILocalLiteMatchNavigation
+        {
+            public RecordingLiteMatchNavigation(bool finished) => CurrentMatchProgress =
+                new LocalLiteMatchProgress(1, 1, 0, new long[] { 25000, 24000, 24000, 27000 },
+                    finished, finished ? new[] { 3, 0, 1, 2 } : Array.Empty<int>());
+
+            public LocalLiteMatchProgress CurrentMatchProgress { get; }
+            public int Preparations { get; private set; }
+            public int Continuations { get; private set; }
+            public double PreparedAt { get; private set; }
+            public bool IsLocalGameStartAvailable => true;
+            public void OpenLobby() { }
+            public void BackToMenu() { }
+            public void RequestQuit() { }
+            public bool TryOpenLocalMatchSettlement(string roundId) => throw new NotSupportedException();
+            public Task<bool> ReturnToMenuLiteAsync() => Task.FromResult(true);
+            public Task<LocalGameStartResult> StartLocalGameAsync() => throw new NotSupportedException();
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId) => throw new NotSupportedException();
+            public Task<LocalGameStartResult> StartLocalGameAsync(string? scenarioId, string characterId) => throw new NotSupportedException();
+            public Task<LocalGameStartResult> RestartLocalGameAsync() => throw new NotSupportedException();
+            public Task<LocalGameStartResult> StartPreparedLocalGameAsync(string? scenarioId, string characterId,
+                ILocalLiteOpeningPreparation preparation) => throw new NotSupportedException();
+            public Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation) =>
+                throw new NotSupportedException();
+            public Task<LocalGameStartResult> StartPreparedLocalMatchAsync(Mahjong.Domain.MatchLength length,
+                string characterId, ILocalLiteOpeningPreparation preparation) => throw new NotSupportedException();
+
+            public ILocalLiteOpeningPreparation BeginOpeningPreparation()
+            {
+                Preparations++;
+                PreparedAt = Time.realtimeSinceStartupAsDouble;
+                return new ConfirmedOpening();
+            }
+
+            public Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(ILocalLiteOpeningPreparation preparation)
+            {
+                Continuations++;
+                return Task.FromResult(LocalGameStartResult.Started());
+            }
+
+            private sealed class ConfirmedOpening : ILocalLiteOpeningPreparation
+            {
+                public long RemainingMilliseconds => 0;
+                public int ReadyCount => 4;
+                public bool CanFinalize => true;
+                public bool SubmitOwn(Mahjong.Domain.Stacking.ShuffleTarget? target, bool seeThrough) => true;
+            }
         }
 
         [UnityTest]

@@ -965,6 +965,22 @@ namespace Mahjong.TableRuntime
                 }
 
                 TableTimingCheckpoint timing = TableTimingCheckpointCodec.Decode(checkpoint.TimingPayload);
+                if (checkpoint.CheatPayload != null)
+                {
+                    TableCheatLedgerCheckpoint cheatCheckpoint =
+                        TableCheatLedgerCheckpointCodec.Decode(checkpoint.CheatPayload);
+                    Mahjong.Domain.Cheat.CheatState? decodedCheat = cheatCheckpoint.RestoreCheatState();
+                    if (decodedCheat != null && (state.CheatBound || decodedCheat.Version != 0L))
+                    {
+                        state.CheatVersion = decodedCheat.Version;
+                        state.CheatFingerprint = decodedCheat.Fingerprint;
+                        if (decodedCheat.Version != 0L)
+                        {
+                            state.CheatBound = true;
+                        }
+                    }
+                }
+
                 state.ControlVersion = request.ControlVersion;
                 state.TimingVersion = checkpoint.TimingVersion;
                 state.UpdatedAtUtcMs = now;
@@ -986,6 +1002,14 @@ namespace Mahjong.TableRuntime
                 }
                 lease.UpdatedAtUtcMs = now;
                 CommitCount++;
+                if (ArmedFaultPoint == TableStoreFaultPoint.AfterApplyBeforeReturn)
+                {
+                    ArmedFaultPoint = null;
+                    return new ValueTask<TableDurableCommitResult>(
+                        TableDurableCommitResult.OutcomeUnknown(
+                            "The control commit was applied, but the response was lost."));
+                }
+
                 return new ValueTask<TableDurableCommitResult>(TableDurableCommitResult.Committed(null));
             }
         }

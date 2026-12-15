@@ -235,7 +235,10 @@ namespace Mahjong.Domain
             int roundNumber,
             int honbaSticks,
             IReadOnlyList<long> scores,
-            int riichiSticks)
+            int riichiSticks,
+            bool confirmSeatZeroDraw = false,
+            bool automaticFourWinds = false,
+            bool automaticFourKans = false)
         {
             RoundId = string.IsNullOrWhiteSpace(roundId)
                 ? throw new ArgumentException("roundId cannot be blank.", nameof(roundId))
@@ -271,9 +274,20 @@ namespace Mahjong.Domain
             RoundNumber = roundNumber;
             HonbaSticks = honbaSticks;
             RiichiSticks = riichiSticks;
+            ConfirmSeatZeroDraw = confirmSeatZeroDraw;
+            AutomaticFourWinds = automaticFourWinds;
+            AutomaticFourKans = automaticFourKans;
         }
 
         public string RoundId { get; }
+
+        public bool ConfirmSeatZeroDraw { get; }
+
+        public bool AutomaticFourWinds { get; }
+
+        public bool AutomaticFourKans { get; }
+
+        public bool ConfirmsDraw(int seat) => ConfirmSeatZeroDraw && seat == 0;
 
         public int DealerSeat { get; }
 

@@ -189,6 +189,39 @@ namespace Mahjong.Domain.Stacking
     public static class ShuffleWallSynthesizer
     {
         /// <summary>
+        /// Shape a newly created wall from a host-owned random source and return the exact
+        /// typed decisions in <see cref="ShuffleSynthesisResult.RandomRequests"/>. Replays
+        /// must use that frozen trace, never call the random source again.
+        /// </summary>
+        public static ShuffleSynthesisResult ShapeAndRecord(
+            string recordId,
+            IReadOnlyList<TileId> baseWallOrder,
+            Func<double> nextDouble,
+            int dealerSeat,
+            IReadOnlyList<SeatShufflePlan> plans,
+            ShuffleConfig config)
+        {
+            if (nextDouble == null)
+            {
+                throw new ArgumentNullException(nameof(nextDouble));
+            }
+
+            // The replay entry point owns all structural checks. An empty trace either
+            // completes a no-op shape or stops at the first random request; only then
+            // do we run with the live host source. The first probe is pure.
+            ShuffleSynthesisResult probe = Shape(
+                recordId, baseWallOrder, Array.Empty<double>(), dealerSeat, plans, config);
+            if (probe.IsSuccess || probe.Error?.Code != ShuffleSynthesisErrorCode.TraceExhausted)
+            {
+                return probe;
+            }
+
+            return ShapeValidated(
+                recordId, baseWallOrder, new RecordingRandomReader(nextDouble),
+                dealerSeat, plans, config);
+        }
+
+        /// <summary>
         /// 从显式记录的随机输入确定性合成牌山（原始输入入口；校验全部失败原因码）。
         /// </summary>
         public static ShuffleSynthesisResult Shape(
@@ -1299,6 +1332,56 @@ namespace Mahjong.Domain.Stacking
 
                 double value = _values[_index];
                 _index++;
+                return value;
+            }
+        }
+
+        private sealed class RecordingRandomReader : IRandomDecisionSource
+        {
+            private readonly Func<double> _nextDouble;
+            private readonly List<ShuffleTypedRandomDraw> _requests = new List<ShuffleTypedRandomDraw>();
+
+            internal RecordingRandomReader(Func<double> nextDouble)
+            {
+                _nextDouble = nextDouble;
+            }
+
+            public int Count => _requests.Count;
+
+            public int Position => _requests.Count;
+
+            public string TraceLabel => "recorded host random draws";
+
+            public IReadOnlyList<ShuffleTypedRandomDraw> Requests => _requests;
+
+            public int NextInt(int bound)
+            {
+                if (bound <= 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(bound));
+                }
+
+                int result = (int)(ReadRaw() * bound);
+                if (result >= bound) result = bound - 1;
+                _requests.Add(ShuffleTypedRandomDraw.NextInt(bound, result));
+                return result;
+            }
+
+            public double NextDouble()
+            {
+                double value = ReadRaw();
+                _requests.Add(ShuffleTypedRandomDraw.NextDouble(value));
+                return value;
+            }
+
+            private double ReadRaw()
+            {
+                double value = _nextDouble();
+                if (double.IsNaN(value) || double.IsInfinity(value) || value < 0.0 || value >= 1.0)
+                {
+                    throw new InvalidOperationException("The host random source returned a value outside [0,1).");
+                }
+
                 return value;
             }
         }

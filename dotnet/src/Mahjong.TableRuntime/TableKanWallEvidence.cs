@@ -95,9 +95,15 @@ namespace Mahjong.TableRuntime
                 }
             }
 
+            bool allowUnreplacedFourKansFourthKan =
+                (finalRound.IsFourKansPending ||
+                 (finalRound.Result?.Outcome.Kind == RoundOutcomeKind.AbortiveDraw &&
+                  string.Equals(finalRound.Result.Outcome.Reason, "FOUR_KANS", StringComparison.Ordinal))) &&
+                finalRound.Tiles.KanCount == 4 &&
+                finalRound.Tiles.RinshanPointer == 3;
             List<TableEventRecord> kanRecords = Filter(history, RoundEventType.KanDeclared);
             List<TableEventRecord> rinshanRecords = Filter(history, RoundEventType.RinshanDrawn);
-            ValidateKanRinshanPairing(kanRecords, rinshanRecords);
+            ValidateKanRinshanPairing(kanRecords, rinshanRecords, allowUnreplacedFourKansFourthKan);
 
             IReadOnlyList<RoundEvent> domainEvents = finalRound.Events;
             int domainKans = Count(domainEvents, RoundEventType.KanDeclared);
@@ -229,7 +235,8 @@ namespace Mahjong.TableRuntime
 
         private static void ValidateKanRinshanPairing(
             IReadOnlyList<TableEventRecord> kanRecords,
-            IReadOnlyList<TableEventRecord> rinshanRecords)
+            IReadOnlyList<TableEventRecord> rinshanRecords,
+            bool allowUnreplacedFourKansFourthKan)
         {
             var paired = new HashSet<ulong>();
             for (int i = 0; i < rinshanRecords.Count; i++)
@@ -261,12 +268,22 @@ namespace Mahjong.TableRuntime
                 paired.Add(match.Seq.Value);
             }
 
+            int unpairedCount = 0;
             for (int i = 0; i < kanRecords.Count; i++)
             {
                 if (!paired.Contains(kanRecords[i].Seq.Value))
                 {
-                    throw Invalid(
-                        "KanDeclared at " + kanRecords[i].Seq + " has no replacement draw in its command.");
+                    bool isValidFourKansFinalKan =
+                        allowUnreplacedFourKansFourthKan &&
+                        unpairedCount == 0 &&
+                        i == kanRecords.Count - 1;
+                    if (!isValidFourKansFinalKan)
+                    {
+                        throw Invalid(
+                            "KanDeclared at " + kanRecords[i].Seq + " has no replacement draw in its command.");
+                    }
+
+                    unpairedCount++;
                 }
             }
         }
