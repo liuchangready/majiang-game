@@ -38,5 +38,7 @@ namespace Mahjong.Unity.UI.Prototype
         public static Rect BackUv => UvRect(344f, 0f, 340f, 540f);
         public static Rect SideUv => UvRect(688f, 0f, 240f, 540f);
         public static Rect BottomUv => UvRect(0f, 548f, 340f, 240f);
+        // Unprinted ivory inside the front panel, clear of the glyph and trim.
+        public static Rect IvoryUv => UvRect(40f, 48f, 260f, 48f);
     }
 }

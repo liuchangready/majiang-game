@@ -146,14 +146,20 @@ namespace Mahjong.Unity.UI.Prototype
                         : new[] { new Vector2(uvMin.x, uvMin.y), new Vector2(uvMax.x, uvMin.y),
                             new Vector2(uvMax.x, uvMax.y), new Vector2(uvMin.x, uvMax.y) };
 
+            // Leave a rim on the physical face. Inset in the projected plane so
+            // the border follows the tile through seat rotations and Y scaling.
+            MahjongWallPoint2 center = (revealFace[0] + revealFace[2]) * .5f;
             int start = vh.currentVertCount;
             for (int i = 0; i < revealFace.Length; i++)
             {
                 UIVertex vertex = UIVertex.simpleVert;
-                vertex.position = new Vector2(revealFace[i].X, -revealFace[i].Y);
+                MahjongWallPoint2 point = _useExplicitFrontGeometry
+                    ? center + (revealFace[i] - center) * .91f : revealFace[i];
+                vertex.position = new Vector2(point.X, -point.Y);
                 vertex.uv0 = uv[i];
-                vertex.color = new Color(1f, 1f, 1f,
-                    _textureMode == MahjongWallTextureMode.BackFacingTable ? .85f : 1f);
+                vertex.color = _useExplicitFrontGeometry
+                    ? new Color(.97f, .94f, .94f)
+                    : new Color(1f, 1f, 1f, _textureMode == MahjongWallTextureMode.BackFacingTable ? .85f : 1f);
                 vh.AddVert(vertex);
             }
             vh.AddTriangle(start, start + 1, start + 2);

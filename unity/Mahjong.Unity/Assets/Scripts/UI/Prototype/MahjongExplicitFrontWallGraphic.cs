@@ -64,6 +64,7 @@ namespace Mahjong.Unity.UI.Prototype
         private MahjongWallTileFrontSpec[] _tileSpecs = Array.Empty<MahjongWallTileFrontSpec>();
         private MahjongWallOuterPoint _outerPoint = MahjongWallOuterPoint.B1;
         private float _faceWidthOverride;
+        private bool _hasFaceArt;
         private float _widthShrinkPercent;
         private bool _widthByYAxis;
         private float _widthFalloffPerScreenY = DefaultWidthFalloffPerScreenY;
@@ -94,9 +95,10 @@ namespace Mahjong.Unity.UI.Prototype
             int gapAfterTileIndex = -1, float extraGap = 0f,
             MahjongWallOuterPoint outerPoint = MahjongWallOuterPoint.B1,
             float widthShrinkPercent = 0f, bool widthByYAxis = false,
-            float widthFalloffPerScreenY = DefaultWidthFalloffPerScreenY)
+            float widthFalloffPerScreenY = DefaultWidthFalloffPerScreenY, bool hasFaceArt = false)
         {
             _axisFrame = axisFrame;
+            _hasFaceArt = hasFaceArt;
             _tileSpecs = tileSpecs ?? Array.Empty<MahjongWallTileFrontSpec>();
             _faceWidthOverride = faceWidthOverride;
             _widthShrinkPercent = Mathf.Clamp(widthShrinkPercent, 0f, 100f);
@@ -151,6 +153,18 @@ namespace Mahjong.Unity.UI.Prototype
             Array.Sort(drawOrder, (left, right) => DistanceToBottom(tiles[right].FrontFace, _view)
                 .CompareTo(DistanceToBottom(tiles[left].FrontFace, _view)));
 
+            // The exposed end of each separate tile can be seen through a gap or
+            // when inspecting just part of a row. Paint these first so they never
+            // cover the neighbouring tile's back or bevel in projection.
+            MahjongWallSurface cap = EndSurface(_outerPoint);
+            foreach (int index in drawOrder)
+            {
+                if (_visibleStart >= 0 && (index < _visibleStart || index > _visibleEnd)) continue;
+                MahjongWallPoint2[] face = Surface(tiles[index], cap);
+                AddQuad(vh, face, BuildEndFaceUv(face, MahjongTileFaceAtlas.SideUv, _view.TableCenter),
+                    new Color(.82f, .82f, .82f));
+            }
+
             for (int drawIndex = 0; drawIndex < tiles.Length; drawIndex++)
             {
                 int tileIndex = drawOrder[drawIndex];
@@ -162,11 +176,16 @@ namespace Mahjong.Unity.UI.Prototype
                 for (int faceIndex = 0; faceIndex < outerFaces.Length; faceIndex++)
                 {
                     MahjongWallSurface surface = outerFaces[faceIndex];
+                    if (surface == cap) continue;
                     MahjongWallPoint2[] face = Surface(tile, surface);
-                    Rect uv = TextureForSurface(surface);
+                    // The sprite has transparent corners. Back it with plain ivory,
+                    // not a second (orange) tile back. Shade the exposed thickness.
+                    bool bevel = surface == MahjongWallSurface.Top || surface == MahjongWallSurface.Bottom;
+                    Rect uv = _hasFaceArt ? MahjongTileFaceAtlas.IvoryUv : TextureForSurface(surface);
                     Vector2[] faceUv = UvForSurface(face, surface, uv, _view.TableCenter,
                         spec.UvRotationDegrees);
-                    AddQuad(vh, face, faceUv, Color.white);
+                    AddQuad(vh, face, faceUv, _hasFaceArt && bevel
+                        ? new Color(.68f, .65f, .62f) : Color.white);
                 }
             }
         }
@@ -299,10 +318,8 @@ namespace Mahjong.Unity.UI.Prototype
                     faces.Add(surface);
             }
 
-            if (IsStartPoint(outerPoint) && tileIndex == 0)
-                faces.Add(MahjongWallSurface.LeftSide);
-            else if (IsEndPoint(outerPoint) && tileIndex == tileCount - 1)
-                faces.Add(MahjongWallSurface.RightSide);
+            if (tileIndex >= 0 && tileIndex < tileCount)
+                faces.Add(EndSurface(outerPoint));
             return faces.ToArray();
         }
 
@@ -351,7 +368,8 @@ namespace Mahjong.Unity.UI.Prototype
             point == MahjongWallOuterPoint.A1 || point == MahjongWallOuterPoint.B1
             || point == MahjongWallOuterPoint.C1 || point == MahjongWallOuterPoint.D1;
 
-        private static bool IsEndPoint(MahjongWallOuterPoint point) => !IsStartPoint(point);
+        private static MahjongWallSurface EndSurface(MahjongWallOuterPoint point) =>
+            IsStartPoint(point) ? MahjongWallSurface.LeftSide : MahjongWallSurface.RightSide;
 
         private static Rect TextureForSurface(MahjongWallSurface surface)
         {

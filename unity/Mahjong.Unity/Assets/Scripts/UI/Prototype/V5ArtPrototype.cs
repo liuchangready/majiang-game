@@ -716,6 +716,7 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (_stageRoot == null || _seatPrototypeV3Page != null) return;
             _seatPrototypeV3Page = CreatePage("Prototype Mahjong V3 Reference Layout", _stageRoot);
+            // Preserve the existing axis editor for explicit V2 layout files.
             string[] args = Environment.GetCommandLineArgs();
             if (Array.IndexOf(args, "--prototype-layout") >= 0 || Array.IndexOf(args, "--prototype-axis-editor") >= 0)
                 BuildSeatPrototypeContent(_seatPrototypeV3Page.transform, false, true);
@@ -1194,7 +1195,7 @@ namespace Mahjong.Unity.UI.Prototype
                         axisFrame.FaceUvRotationDegrees);
                 frontGraphic.Configure(axisFrame, tileSpecs, faceWidthOverride,
                     gapAfterTileIndex, extraGap, outerPoint, widthShrinkPercent, widthByYAxis,
-                    widthFalloffPerScreenY);
+                    widthFalloffPerScreenY, hasFaceArt: faceTileIds != null && faceTileIds.Length > 0);
                 frontGraphic.SetRenderView(new MahjongWallRenderView(720f));
                 graphic = frontGraphic;
                 setAxisFrame = frontGraphic.SetAxisFrame;

@@ -8,6 +8,39 @@ namespace Mahjong.Unity.Tests.EditMode
 {
     public sealed class PrototypeFaceOrientationTests
     {
+        [TestCase(MahjongWallOuterPoint.C1, 80f)]
+        [TestCase(MahjongWallOuterPoint.C2, 130f)]
+        public void IsolatedMiddleTileIncludesItsExposedEnd(MahjongWallOuterPoint corner, float endX)
+        {
+            var root = new GameObject("isolated tile", typeof(RectTransform));
+            try
+            {
+                var axes = new MahjongWallAxisFrame(new MahjongWallPoint2(20, 100),
+                    new MahjongWallPoint2(20, 20), new MahjongWallPoint2(28, 94), 120, 0);
+                var graphic = root.AddComponent<MahjongExplicitFrontWallGraphic>();
+                graphic.Configure(axes, new MahjongWallTileFrontSpec[3], 50, outerPoint: corner);
+                graphic.SetVisibleRange(1, 1);
+                using (var mesh = new VertexHelper())
+                {
+                    typeof(MahjongExplicitFrontWallGraphic).GetMethod("OnPopulateMesh",
+                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
+                        .Invoke(graphic, new object[] { mesh });
+                    // Only the exposed end contains this upper rear corner.
+                    bool found = false;
+                    var vertex = new UIVertex();
+                    for (int i = 0; i < mesh.currentVertCount; i++)
+                    {
+                        mesh.PopulateUIVertex(ref vertex, i);
+                        Assert.That(vertex.position.x, Is.InRange(79.99f, 138.01f));
+                        if (Vector2.Distance(vertex.position, new Vector2(endX, -20)) < .001f)
+                            found = true;
+                    }
+                    Assert.IsTrue(found, "The end must close the gap even when its neighbour is hidden.");
+                }
+            }
+            finally { Object.DestroyImmediate(root); }
+        }
+
         [TestCase(MahjongWallSeat.South, MahjongWallTextureMode.FaceUp, 0f, false)]
         [TestCase(MahjongWallSeat.South, MahjongWallTextureMode.FaceUp, 0f, true)]
         [TestCase(MahjongWallSeat.South, MahjongWallTextureMode.FaceUp, 90f, false)]
