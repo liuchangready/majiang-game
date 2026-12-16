@@ -1643,10 +1643,13 @@ namespace Mahjong.Unity.Tests.PlayMode
                 // Let newly created graphics and layout register with the raycaster.
                 yield return null;
                 Canvas.ForceUpdateCanvases();
-                Button firstTile = FormalField<Button[]>("_handTileButtons")[0];
-                var face = firstTile.transform.Find("TileFaceImage")?.GetComponent<Image>();
-                Assert.IsTrue(face != null && face.isActiveAndEnabled && face.raycastTarget,
-                    "A rendered hand face must provide a pointer target after hiding its label.");
+                Assert.IsTrue(_presenter.IsV3TableActive, "LocalLite must activate V3 table by default.");
+                Button firstLegacyTile = FormalField<Button[]>("_handTileButtons")[0];
+                Assert.IsFalse(firstLegacyTile.gameObject.activeInHierarchy,
+                    "Legacy hand tile buttons must remain hidden when V3 own hand is active.");
+                Button firstTile = _presenter.V3TableView!.GetOwnSlotButton(0)!;
+                Assert.IsNotNull(firstTile, "V3 own hand slot 0 must exist.");
+                Assert.IsTrue(firstTile.gameObject.activeInHierarchy, "V3 own hand slot 0 must be active.");
                 RaycastAndClickButton(_canvas!, firstTile);
                 Assert.AreEqual(0u, _presenter.InteractionState.Selection.Action!.TileIds[0],
                     "sorted visual index must select the matching entity");
@@ -1660,6 +1663,578 @@ namespace Mahjong.Unity.Tests.PlayMode
                 RaycastAndClickButton(_canvas!, firstTile);
                 Assert.AreEqual(0u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
                 Assert.AreEqual(0, GetUnresolvedOutboxCount(), "sorting is presentation-only");
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator V3OwnHand_DuplicatesRedFivePostMeldDisabledCheatsAndPrivacy()
+        {
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-v3-matrix-" + Guid.NewGuid().ToString("N")),
+                "test", "test", "v3-matrix-playmode");
+            try
+            {
+                yield return LoadAndBindTableSceneAsync(configureBaseline: snap1 =>
+                {
+                    snap1.PrivateView.ClosedTiles.Clear();
+                    snap1.PrivateView.ClosedTiles.AddRange(new uint[] { 19, 1, 16, 0, 8, 12, 36, 40, 44, 72, 76, 80, 108 });
+                    snap1.PrivateView.DrawnTileId = 55;
+                    snap1.PrivateView.Decision.Actions.Clear();
+                    foreach (uint id in new uint[] { 0, 1, 16, 19, 55 })
+                    {
+                        snap1.PrivateView.Decision.Actions.Add(new LegalActionView
+                        {
+                            ActionType = 4, OptionId = "discard_" + id, TileIds = { id }
+                        });
+                    }
+                });
+                var v3 = _presenter!.V3TableView!;
+                Assert.IsNotNull(v3);
+                Assert.IsTrue(_presenter.IsV3TableActive);
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                // Sorted order: [0, 1, 8, 12, 16, 19, 36, 40, 44, 72, 76, 80, 108], Drawn=55 (slot 13)
+                Assert.AreEqual(14, v3.ActiveOwnSlotCount);
+                // Slot 1 is duplicate entity 1u (not 0u)
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(1)!);
+                Assert.AreEqual(1u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(1, v3.CurrentState!.Selected);
+
+                // Slot 4 is normal 5m (16u), Slot 5 is red 5m (19u)
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(5)!);
+                Assert.AreEqual(19u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(5, v3.CurrentState!.Selected);
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(4)!);
+                Assert.AreEqual(16u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(4, v3.CurrentState!.Selected);
+
+                // Double-click Drawn slot 13 (55u, tsumogiri) -> commits once; repeated click while pending must NOT resubmit
+                Button drawnSlot = v3.GetOwnSlotButton(13)!;
+                RaycastAndClickButton(_canvas!, drawnSlot);
+                Assert.AreEqual(55u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(13, v3.CurrentState!.Selected);
+                RaycastAndClickButton(_canvas!, drawnSlot);
+                for (int f = 0; f < 30 && GetUnresolvedOutboxCount() == 0; f++) yield return null;
+                Assert.AreEqual(1, GetUnresolvedOutboxCount(), "Double-click on V3 drawn slot must submit once.");
+                Assert.AreEqual(CommandKind.SubmitAction, _presenter.InteractionState.Pending!.Intent.Kind);
+                Assert.AreEqual(-1, v3.CurrentState!.Selected, "Pending submit must clear lifted selection immediately.");
+                Assert.IsTrue(v3.CurrentState.DrawnDisabled, "Pending submit must disable V3 drawn slot immediately.");
+                Assert.IsFalse(drawnSlot.interactable, "Pending submit must disable Button.interactable immediately.");
+                for (int d = 0; d < 13; d++)
+                {
+                    Assert.IsTrue(v3.CurrentState.HandDisabled[d], $"Slot {d} must be disabled while command is pending.");
+                    Assert.IsFalse(v3.GetOwnSlotButton(d)!.interactable, $"Slot {d} button must be non-interactable while pending.");
+                }
+                Envelope? sent1 = null;
+                foreach (var env in _channel!.SentEnvelopes) if (env.MessageType == MessageType.Command) sent1 = env;
+                Assert.IsNotNull(sent1);
+                var payload1 = Mahjong.Contracts.CanonicalPayloadParser.Parse(sent1!.Command.CanonicalPayload.Span);
+                CollectionAssert.AreEqual(new uint[] { 55u }, payload1.RequireRepeatedUInt32(Mahjong.Contracts.CommandPayloadFields.TileIds, "tileIds"));
+
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(0)!);
+                Assert.AreEqual(1, GetUnresolvedOutboxCount(), "Click while pending must not submit a second command.");
+
+                // Rejected receipt must restore playable state & re-enable legal discard buttons without awaiting next push.
+                var reject1 = sent1.Clone();
+                reject1.Command = null;
+                reject1.MessageType = MessageType.Receipt;
+                reject1.Receipt = new Mahjong.Contracts.Wire.Receipt
+                {
+                    Status = Mahjong.Contracts.Wire.ReceiptStatus.Rejected,
+                    ReasonCode = "TEST_REJECTED",
+                    CommandVersion = 2,
+                    EventSeq = 102,
+                    EvaluatedStateVersion = 1
+                };
+                Assert.IsTrue(WireCodec.Decode(WireCodec.Encode(reject1)).IsOk);
+                _channel.EnqueueEnvelope(reject1);
+                var pumpRej = _session!.PumpOnceAsync(CancellationToken.None);
+                while (!pumpRej.IsCompleted) yield return null;
+                for (int i = 0; i < 25; i++) { _dispatcher!.Update(); yield return null; }
+                Assert.AreEqual(0, GetUnresolvedOutboxCount(), "Rejected receipt must release outbox.");
+                Assert.IsNull(_presenter.InteractionState.Pending, "Rejected receipt must clear Pending.");
+                Assert.IsFalse(v3.CurrentState.HandDisabled[0], "Legal slot 0 must re-enable after Rejected receipt.");
+                Assert.IsTrue(v3.GetOwnSlotButton(0)!.interactable, "Legal slot 0 Button.interactable must recover after rejection.");
+
+                // Resubmit and resolve with Applied receipt before continuing to post-meld hand.
+                RaycastAndClickButton(_canvas!, drawnSlot);
+                RaycastAndClickButton(_canvas!, drawnSlot);
+                for (int f = 0; f < 30 && GetUnresolvedOutboxCount() == 0; f++) yield return null;
+                Assert.AreEqual(1, GetUnresolvedOutboxCount());
+                Envelope? sentApplied = null;
+                foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) sentApplied = env;
+                Assert.IsNotNull(sentApplied);
+
+                var receipt1 = sentApplied!.Clone();
+                receipt1.Command = null;
+                receipt1.MessageType = MessageType.Receipt;
+                receipt1.Receipt = new Mahjong.Contracts.Wire.Receipt
+                {
+                    Status = Mahjong.Contracts.Wire.ReceiptStatus.Applied,
+                    CommandVersion = 2,
+                    EventSeq = 102,
+                    EvaluatedStateVersion = 1
+                };
+                Assert.IsTrue(WireCodec.Decode(WireCodec.Encode(receipt1)).IsOk);
+                _channel.EnqueueEnvelope(receipt1);
+                var pump1 = _session.PumpOnceAsync(CancellationToken.None);
+                while (!pump1.IsCompleted) yield return null;
+                for (int i = 0; i < 25; i++) { _dispatcher!.Update(); yield return null; }
+                Assert.AreEqual(0, GetUnresolvedOutboxCount(), "Receipt should release outbox pending entry.");
+                Assert.IsNull(_presenter.InteractionState.Pending, "Receipt should release Presenter Pending state.");
+
+                // 2. Post-meld hand: 10 closed tiles, NO drawn tile, 1 Pon meld, slot 0 (0u) disabled (Kuikae)
+                var snap2 = CreatePlayerPushEnvelope(stateVersion: 3, eventSeq: 103, projectionSeq: 3).PlayerUpdate.Snapshot;
+                snap2.PublicView.Board.Players[0].HandCount = 10;
+                var ponMeld = new MeldView { Type = MeldType.Pon, FromSeat = 1, CalledTileId = 108 };
+                ponMeld.TileIds.AddRange(new uint[] { 109, 110, 108 });
+                snap2.PublicView.Board.Players[0].Melds.Add(ponMeld);
+                snap2.PrivateView.OwnerMelds.Add(ponMeld);
+                snap2.PrivateView.ClosedTiles.Clear();
+                snap2.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 1, 8, 12, 16, 36, 40, 44, 72, 76 });
+                snap2.PrivateView.ClearDrawnTileId();
+                snap2.PrivateView.Decision.DecisionId = "dec_meld_3";
+                snap2.PrivateView.Decision.DeadlineRemainingMs = 200; // Short deadline to verify clock expiration transition without next snapshot
+                snap2.PrivateView.Decision.Actions.Clear();
+                snap2.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_1", TileIds = { 1 } });
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snap2));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                Assert.AreEqual(10, v3.ActiveOwnSlotCount, "Post-meld without drawn tile must expose exactly 10 V3 slots.");
+                Assert.IsTrue(v3.CurrentState!.HandDisabled[0], "Kuikae non-discardable slot 0 must be marked disabled.");
+                Assert.IsFalse(v3.GetOwnSlotButton(0)!.interactable, "Disabled Kuikae button must be non-interactable.");
+                Assert.IsFalse(v3.CurrentState.HandDisabled[1], "Discardable slot 1 must be enabled.");
+                Assert.IsTrue(v3.GetOwnSlotButton(1)!.interactable, "Discardable slot 1 button must be interactable.");
+
+                int outboxBefore = GetUnresolvedOutboxCount();
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(0)!);
+                Assert.IsFalse(_presenter.InteractionState.Selection.HasSelection, "Disabled slot click must not select.");
+                Assert.AreEqual(outboxBefore, GetUnresolvedOutboxCount());
+
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(1)!);
+                Assert.AreEqual(1u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
+                Assert.AreEqual(1, v3.CurrentState.Selected);
+
+                // Let the 200ms decision clock expire without pushing a new snapshot -> must drop selection & disable all slots.
+                yield return new WaitForSecondsRealtime(0.28f);
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                Assert.IsFalse(_presenter.InteractionState.Selection.HasSelection, "Expired decision must drop selection.");
+                Assert.AreEqual(-1, v3.CurrentState.Selected, "Expired decision must lower lifted tile visually.");
+                Assert.IsTrue(v3.CurrentState.HandDisabled[1], "Expired decision must disable previously playable tile.");
+                Assert.IsFalse(v3.GetOwnSlotButton(1)!.interactable, "Expired decision must set Button.interactable=false.");
+                int sentAfterExpiryBefore = _channel.SentEnvelopes.Count;
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(1)!);
+                Assert.AreEqual(sentAfterExpiryBefore, _channel.SentEnvelopes.Count, "Clicking after expiry must send 0 commands.");
+
+                // 3. Round switch: Empty TileMark candidates -> all disabled; Subset candidates -> disabled tile blocked from 4-pick quota
+                var snapEmptyMark = CreatePlayerPushEnvelope(stateVersion: 4, eventSeq: 104, projectionSeq: 4).PlayerUpdate.Snapshot;
+                snapEmptyMark.RoundId = "round_2";
+                snapEmptyMark.PrivateView.Decision.DecisionId = "dec_cheat_empty";
+                snapEmptyMark.PrivateView.Cheat.TileMark.SelectableTileIds.Clear();
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snapEmptyMark));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                Assert.IsFalse(FormalButton("TileMarkButton").interactable,
+                    "Empty TileMark selectable list must disable TileMarkButton.");
+                RaycastAndClickButton(_canvas!, FormalButton("TileMarkButton"));
+                Assert.IsFalse(FormalField<GameObject>("_tileMarkDialog").activeInHierarchy,
+                    "Disabled TileMarkButton must not open dialog via UI raycast.");
+
+                // Open TileMark with partial subset candidates {0,4,8,12,16} (tile 1u at slot 1 is excluded).
+                var snapSubset = CreatePlayerPushEnvelope(stateVersion: 5, eventSeq: 105, projectionSeq: 5).PlayerUpdate.Snapshot;
+                snapSubset.RoundId = "round_2";
+                snapSubset.PrivateView.Decision.DecisionId = "dec_cheat_4a";
+                snapSubset.PrivateView.ClosedTiles.Clear();
+                snapSubset.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44 });
+                snapSubset.PrivateView.Cheat.TileMark.SelectableTileIds.Clear();
+                snapSubset.PrivateView.Cheat.TileMark.SelectableTileIds.AddRange(new uint[] { 0, 4, 8, 12, 16 });
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snapSubset));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                RaycastAndClickButton(_canvas!, FormalButton("TileMarkButton"));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                Assert.IsTrue(FormalField<GameObject>("_tileMarkDialog").activeInHierarchy);
+                Assert.IsTrue(v3.CurrentState.HandDisabled[1], "Tile 1u not in TileMark candidates must be disabled.");
+                Assert.IsFalse(v3.GetOwnSlotButton(1)!.interactable);
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(1)!);
+                Assert.AreEqual(0, FormalField<List<uint>>("_tileMarkSelectedTiles").Count, "Disabled TileMark slot must not consume pick quota.");
+
+                // Mid-dialog snapshot update with empty candidates closes LocalLite TileMark dialog and disables TileMarkButton.
+                var snapMidEmpty = CreatePlayerPushEnvelope(stateVersion: 6, eventSeq: 106, projectionSeq: 6).PlayerUpdate.Snapshot;
+                snapMidEmpty.RoundId = "round_2";
+                snapMidEmpty.PrivateView.Decision.DecisionId = "dec_cheat_4b";
+                snapMidEmpty.PrivateView.ClosedTiles.Clear();
+                snapMidEmpty.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44 });
+                snapMidEmpty.PrivateView.Cheat.TileMark.SelectableTileIds.Clear();
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snapMidEmpty));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                Assert.IsFalse(FormalField<GameObject>("_tileMarkDialog").activeInHierarchy,
+                    "Mid-dialog empty candidates in LocalLite must auto-close TileMark dialog.");
+                Assert.IsFalse(FormalButton("TileMarkButton").interactable,
+                    "Mid-dialog empty candidates must disable TileMarkButton.");
+                Assert.AreEqual(0, FormalField<List<uint>>("_tileMarkSelectedTiles").Count);
+
+                // Even if the dialog panel is open under empty candidates (e.g. non-LocalLite path), SyncV3TableState must lock all slots.
+                FormalField<GameObject>("_tileMarkDialog").SetActive(true);
+                typeof(TablePresenter).GetMethod("RenderOwnHand", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(_presenter, new object[] { _presenter.LatestView! });
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                for (int k = 0; k < 13; k++)
+                {
+                    Assert.IsTrue(v3.CurrentState.HandDisabled[k], "Empty TileMark selectable list must disable every slot.");
+                    Assert.IsFalse(v3.GetOwnSlotButton(k)!.interactable);
+                    RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(k)!);
+                }
+                Assert.AreEqual(0, FormalField<List<uint>>("_tileMarkSelectedTiles").Count, "Clicking disabled slots under empty TileMark list must consume 0 quota.");
+                RaycastAndClickButton(_canvas!, FormalButton("CancelTileMarkButton"));
+
+                // Restore subset candidates and complete valid 4-tile TileMark submission
+                var snap3 = CreatePlayerPushEnvelope(stateVersion: 7, eventSeq: 107, projectionSeq: 7).PlayerUpdate.Snapshot;
+                snap3.RoundId = "round_2";
+                snap3.PrivateView.Decision.DecisionId = "dec_cheat_4";
+                snap3.PrivateView.ClosedTiles.Clear();
+                snap3.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 1, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44 });
+                snap3.PrivateView.Cheat.TileMark.SelectableTileIds.Clear();
+                snap3.PrivateView.Cheat.TileMark.SelectableTileIds.AddRange(new uint[] { 0, 4, 8, 12, 16 });
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snap3));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                RaycastAndClickButton(_canvas!, FormalButton("TileMarkButton"));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                Assert.IsTrue(FormalField<GameObject>("_tileMarkDialog").activeInHierarchy);
+                Assert.IsTrue(v3.CurrentState.HandDisabled[1], "Tile 1u not in TileMark candidates must be disabled.");
+                Assert.IsFalse(v3.GetOwnSlotButton(1)!.interactable);
+                RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(1)!);
+                Assert.AreEqual(0, FormalField<List<uint>>("_tileMarkSelectedTiles").Count, "Disabled TileMark slot must not consume pick quota.");
+
+                foreach (int slotIdx in new[] { 0, 2, 3, 4 })
+                {
+                    RaycastAndClickButton(_canvas!, v3.GetOwnSlotButton(slotIdx)!);
+                    Assert.IsTrue(v3.GetOwnSlotButton(slotIdx)!.transform.Find("V3OwnTileMarkBadge")!.gameObject.activeSelf);
+                }
+                int sentBeforeMark = _channel.SentEnvelopes.Count;
+                RaycastAndClickButton(_canvas!, FormalButton("ConfirmTileMarkButton"));
+                for (int f = 0; f < 30 && (_channel.SentEnvelopes.Count == sentBeforeMark || GetUnresolvedOutboxCount() == 0); f++) yield return null;
+                if (_channel.SentEnvelopes.Count <= sentBeforeMark)
+                {
+                    string statusBanner = FormalField<TextMeshProUGUI>("_statusBannerText")?.text ?? "<null>";
+                    Assert.Fail($"Expected SubmitTileMark envelope. Sent={_channel.SentEnvelopes.Count}, Before={sentBeforeMark}, Outbox={GetUnresolvedOutboxCount()}, Pending={_presenter.InteractionState.Pending?.Intent.Kind}, DialogActive={FormalField<GameObject>("_tileMarkDialog").activeSelf}, SelectedCount={FormalField<List<uint>>("_tileMarkSelectedTiles").Count}, Status={statusBanner}");
+                }
+                Assert.AreEqual(CommandKind.SubmitTileMark, _presenter.InteractionState.Pending!.Intent.Kind);
+
+                // Release TileMark pending before press-then-snapshot-change test
+                Envelope? sentMark = null;
+                foreach (var env in _channel.SentEnvelopes)
+                    if (env.MessageType == MessageType.Command && env.Command.Type == Mahjong.Contracts.Wire.CommandType.SubmitTileMark) sentMark = env;
+                Assert.IsNotNull(sentMark);
+                var markReceipt = sentMark!.Clone();
+                markReceipt.Command = null;
+                markReceipt.MessageType = MessageType.Receipt;
+                markReceipt.Receipt = new Mahjong.Contracts.Wire.Receipt
+                {
+                    Status = Mahjong.Contracts.Wire.ReceiptStatus.Applied,
+                    CommandVersion = 2,
+                    EventSeq = 105,
+                    EvaluatedStateVersion = 1
+                };
+                Assert.IsTrue(WireCodec.Decode(WireCodec.Encode(markReceipt)).IsOk);
+                _channel.EnqueueEnvelope(markReceipt);
+                var pumpMark = _session.PumpOnceAsync(CancellationToken.None);
+                while (!pumpMark.IsCompleted) yield return null;
+                for (int i = 0; i < 25; i++) { _dispatcher!.Update(); yield return null; }
+                Assert.IsNull(_presenter.InteractionState.Pending);
+
+                // 3b. PointerDown on slot 0 -> snapshot swaps slot 0 entity + decision + controlEpoch -> PointerUp/Click must NOT migrate gesture to new entity
+                var snapBeforePress = CreatePlayerPushEnvelope(stateVersion: 8, eventSeq: 108, projectionSeq: 8).PlayerUpdate.Snapshot;
+                snapBeforePress.RoundId = "round_2";
+                snapBeforePress.PrivateView.Decision.DecisionId = "dec_press_8";
+                snapBeforePress.PrivateView.Decision.ControlEpoch = 1;
+                snapBeforePress.PrivateView.Control.ControlEpoch = 1;
+                snapBeforePress.PrivateView.ClosedTiles.Clear();
+                snapBeforePress.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48 });
+                snapBeforePress.PrivateView.Decision.Actions.Clear();
+                snapBeforePress.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_0", TileIds = { 0 } });
+                snapBeforePress.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_4", TileIds = { 4 } });
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snapBeforePress));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                Button slot0 = v3.GetOwnSlotButton(0)!;
+                Vector2 slot0Pt = ButtonScreenCenter(_canvas!, slot0);
+                var pedDown = new PointerEventData(EventSystem.current)
+                {
+                    button = PointerEventData.InputButton.Left,
+                    pointerId = -1,
+                    position = slot0Pt
+                };
+                ExecuteEvents.Execute(slot0.gameObject, pedDown, ExecuteEvents.pointerDownHandler);
+
+                var snapAfterSwap = CreatePlayerPushEnvelope(stateVersion: 9, eventSeq: 109, projectionSeq: 9).PlayerUpdate.Snapshot;
+                snapAfterSwap.RoundId = "round_2";
+                snapAfterSwap.PrivateView.Decision.DecisionId = "dec_press_9";
+                snapAfterSwap.PrivateView.Decision.ControlEpoch = 2;
+                snapAfterSwap.PrivateView.Control.ControlEpoch = 2;
+                snapAfterSwap.PrivateView.ClosedTiles.Clear();
+                snapAfterSwap.PrivateView.ClosedTiles.AddRange(new uint[] { 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52 });
+                snapAfterSwap.PrivateView.Decision.Actions.Clear();
+                snapAfterSwap.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_4", TileIds = { 4 } });
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snapAfterSwap));
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                int sentBeforeStaleRelease = _channel.SentEnvelopes.Count;
+                ExecuteEvents.Execute(slot0.gameObject, pedDown, ExecuteEvents.pointerUpHandler);
+                ExecuteEvents.Execute(slot0.gameObject, pedDown, ExecuteEvents.pointerClickHandler);
+                Assert.IsFalse(_presenter.InteractionState.Selection.HasSelection, "Released pointer across swapped entity/epoch must NOT select new entity.");
+                Assert.AreEqual(sentBeforeStaleRelease, _channel.SentEnvelopes.Count, "Released pointer across swapped snapshot must NOT submit.");
+
+                // 4. Privacy loss / Spectator immediately scrubs V3 own hand slots
+                _presenter.OnSessionViewChanged(this, FormalProbeView(snapAfterSwap, false, TableConnectionState.Connecting));
+                yield return null;
+                Assert.AreEqual(0, v3.ActiveOwnSlotCount, "Losing private authorization must scrub all V3 own hand slots.");
+            }
+            finally
+            {
+                LocalLiteRunContext.ResetForTest();
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator V3OwnHand_ReconcilerRejectsMismatchedScopeRequestRejectWrongEntityAndAcceptsClaimedDiscard()
+        {
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(
+                Path.Combine(Path.GetTempPath(), "mahjong-v3-rec-" + Guid.NewGuid().ToString("N")),
+                "test", "test", "v3-reconciler-matrix");
+            try
+            {
+                yield return LoadAndBindTableSceneAsync(configureBaseline: snap1 =>
+                {
+                    snap1.PrivateView.ClosedTiles.Clear();
+                    snap1.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 4, 8, 12, 16, 19, 20, 24, 28, 32, 36, 40, 44 });
+                    snap1.PrivateView.DrawnTileId = 55;
+                    snap1.PrivateView.Decision.Actions.Clear();
+                    snap1.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_55", TileIds = { 55 } });
+                    snap1.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_19", TileIds = { 19 } });
+                });
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                var reconciler = new V3RoundActionReconciler();
+                var mapper = new PlayerTableProjectionMapper(new SystemTableClientClock());
+                void OnCoordReceipt(object? sender, TableReceiptResolvedEventArgs e) => reconciler.RecordReceipt(e);
+                void OnCoordChanged(object? sender, SessionViewState s)
+                {
+                    reconciler.RecordPublication(s, s.PlayerSnapshot != null ? mapper.Project(s) : null);
+                }
+
+                _coordinator!.ReceiptResolved += OnCoordReceipt;
+                _coordinator.Changed += OnCoordChanged;
+                try
+                {
+                    // 1. No command submitted -> advancing to RoundEnd/new DecisionId MUST fail TryBeginAttempt (0 credit).
+                    Assert.IsFalse(
+                        reconciler.TryBeginAttempt(_presenter!, _presenter!.LatestView, PlayerActionKind.DiscardTile, 55u, true, out _, out string noCmdFail),
+                        "No pending command must fail attempt binding.");
+                    StringAssert.StartsWith("PENDING_INTENT_MISSING", noCmdFail);
+
+                    // 2. Real double-click submits discard A (drawn 55u, tsumogiri=true).
+                    int cmdCountBeforeA = 0;
+                    foreach (var env in _channel!.SentEnvelopes) if (env.MessageType == MessageType.Command) cmdCountBeforeA++;
+                    Mahjong.Unity.UI.Prototype.V3TableView v3 = _presenter.V3TableView!;
+                    Button drawnSlot = v3.GetOwnSlotButton(13)!;
+                    PlayerTableViewState preView = _presenter.LatestView!;
+                    RaycastAndClickButton(_canvas!, drawnSlot);
+                    RaycastAndClickButton(_canvas!, drawnSlot);
+                    for (int f = 0; f < 60; f++)
+                    {
+                        int c = 0;
+                        foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) c++;
+                        if (GetUnresolvedOutboxCount() > 0 && c > cmdCountBeforeA) break;
+                        yield return null;
+                    }
+
+                    Assert.IsTrue(
+                        reconciler.TryBeginAttempt(_presenter, preView, PlayerActionKind.DiscardTile, 55u, true, out V3PendingActionAttempt? attemptA, out string beginFailA),
+                        beginFailA);
+                    Envelope sentA = null!;
+                    foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) sentA = env;
+                    Assert.IsNotNull(sentA);
+
+                    // 2a. Wrong RequestId (B != A) Applied receipt must NOT credit A.
+                    var wrongReqArgs = new TableReceiptResolvedEventArgs(
+                        new PendingCommandSnapshot(
+                            new Mahjong.Contracts.IdempotencyKey("test", new RequestScopeId(attemptA!.ExpectedScopeId), new Mahjong.Contracts.RequestId("req_other_B")),
+                            CommandKind.SubmitAction, "abc", 16, true, false, false, null, null, false),
+                        new OutboxResolution(
+                            OutboxDisposition.Applied, Mahjong.Contracts.ReceiptStatus.Applied, string.Empty,
+                            new Mahjong.Contracts.StateVersion(2), new Mahjong.Contracts.StateVersion(2), new Mahjong.Contracts.EventSeq(102), null, "abc", false));
+                    reconciler.RecordReceipt(wrongReqArgs);
+                    Assert.IsFalse(reconciler.TryReconcile(attemptA, _presenter.LatestView, out _, out string? wrongReqTermFail));
+                    Assert.IsNull(wrongReqTermFail, "Unmatched receipt B must leave A pending, not resolve it.");
+
+                    // 2b. Wrong ScopeId Applied receipt with A's RequestId must NOT credit A.
+                    var wrongScopeArgs = new TableReceiptResolvedEventArgs(
+                        new PendingCommandSnapshot(
+                            new Mahjong.Contracts.IdempotencyKey("test", new RequestScopeId("scope_wrong"), new Mahjong.Contracts.RequestId(attemptA.ExpectedRequestId)),
+                            CommandKind.SubmitAction, "abc", 16, true, false, false, null, null, false),
+                        new OutboxResolution(
+                            OutboxDisposition.Applied, Mahjong.Contracts.ReceiptStatus.Applied, string.Empty,
+                            new Mahjong.Contracts.StateVersion(2), new Mahjong.Contracts.StateVersion(2), new Mahjong.Contracts.EventSeq(102), null, "abc", false));
+                    reconciler.RecordReceipt(wrongScopeArgs);
+                    Assert.IsFalse(reconciler.TryReconcile(attemptA, _presenter.LatestView, out _, out string? wrongScopeTermFail));
+                    Assert.IsNull(wrongScopeTermFail);
+
+                    // 2c. A returns Rejected while late B Applied arrives -> must terminally fail A (0 credit).
+                    var rejectA = sentA.Clone();
+                    rejectA.Command = null;
+                    rejectA.MessageType = MessageType.Receipt;
+                    rejectA.Receipt = new Mahjong.Contracts.Wire.Receipt
+                    {
+                        Status = Mahjong.Contracts.Wire.ReceiptStatus.Rejected,
+                        ReasonCode = "TEST_REJECT_A",
+                        CommandVersion = 2,
+                        EventSeq = 102,
+                        EvaluatedStateVersion = 1
+                    };
+                    _channel.EnqueueEnvelope(rejectA);
+                    yield return PumpAndDispatch();
+                    reconciler.RecordReceipt(wrongReqArgs); // late B Applied
+                    Assert.IsFalse(reconciler.TryReconcile(attemptA, _presenter.LatestView, out _, out string? rejFail));
+                    StringAssert.StartsWith("RECEIPT_REJECTED", rejFail);
+
+                    // 3. A2 Applied, but TileDiscarded event / river reports WRONG tile entity (44 != 55) -> fails DISCARD_EVENT_MISMATCH.
+                    reconciler.Clear();
+                    int cmdCountBeforeA2 = 0;
+                    foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) cmdCountBeforeA2++;
+                    RaycastAndClickButton(_canvas!, drawnSlot);
+                    RaycastAndClickButton(_canvas!, drawnSlot);
+                    for (int f = 0; f < 60; f++)
+                    {
+                        int c = 0;
+                        foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) c++;
+                        if (GetUnresolvedOutboxCount() > 0 && c > cmdCountBeforeA2) break;
+                        yield return null;
+                    }
+                    Assert.IsTrue(reconciler.TryBeginAttempt(_presenter, _presenter.LatestView, PlayerActionKind.DiscardTile, 55u, true, out V3PendingActionAttempt? attemptA2, out _));
+                    Envelope sentA2 = null!;
+                    foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) sentA2 = env;
+                    var appliedA2 = sentA2.Clone();
+                    appliedA2.Command = null;
+                    appliedA2.MessageType = MessageType.Receipt;
+                    appliedA2.Receipt = new Mahjong.Contracts.Wire.Receipt
+                    {
+                        Status = Mahjong.Contracts.Wire.ReceiptStatus.Applied,
+                        CommandVersion = 2,
+                        EventSeq = 102,
+                        EvaluatedStateVersion = 1
+                    };
+                    _channel.EnqueueEnvelope(appliedA2);
+                    yield return PumpAndDispatch();
+                    var wrongEntitySnap = CreatePlayerPushEnvelope(stateVersion: 2, eventSeq: 102, projectionSeq: 2).PlayerUpdate.Snapshot;
+                    wrongEntitySnap.PublicView.Board.Players[0].Discards.Add(new DiscardView { TileId = 44, TurnNumber = 1, Tsumogiri = true });
+                    wrongEntitySnap.PrivateView.Decision.DecisionId = "dec_next_after_wrong_tile";
+                    _channel.EnqueueEnvelope(B2bTypedPush(
+                        wrongEntitySnap, 1, 2, false,
+                        B2bEvent(102, 0, WireEventType.TileDiscarded, EventVisibility.Public, 2,
+                            e => e.TileDiscarded = new TileDiscarded { TurnNumber = 1, Player = 0, TileId = 44, Tsumogiri = false })));
+                    yield return PumpAndDispatch();
+                    Assert.IsFalse(reconciler.TryReconcile(attemptA2!, _presenter.LatestView, out _, out string? mismatchFail));
+                    StringAssert.StartsWith("DISCARD_EVENT_MISMATCH", mismatchFail);
+
+                    // 4. Positive Claimed Discard: A3 (tedashi tile 19u, tsumogiri=false) Applied + TileDiscarded + PonDeclared removes 19u from river -> PASSES.
+                    reconciler.Clear();
+                    var nextSnap = CreatePlayerPushEnvelope(stateVersion: 3, eventSeq: 103, projectionSeq: 3).PlayerUpdate.Snapshot;
+                    nextSnap.PublicView.Board.Players[0].Discards.Add(new DiscardView { TileId = 44, TurnNumber = 1, Tsumogiri = true });
+                    nextSnap.PrivateView.Decision.DecisionId = "dec_claimed_3";
+                    nextSnap.PrivateView.ClosedTiles.Clear();
+                    nextSnap.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 4, 8, 12, 16, 19, 20, 24, 28, 32, 36, 40, 44 });
+                    nextSnap.PrivateView.DrawnTileId = 55;
+                    nextSnap.PrivateView.Decision.Actions.Clear();
+                    nextSnap.PrivateView.Decision.Actions.Add(new LegalActionView { ActionType = 4, OptionId = "discard_19", TileIds = { 19 } });
+                    _channel.EnqueueEnvelope(B2bTypedPush(
+                        nextSnap, 2, 3, false,
+                        B2bEvent(103, 0, WireEventType.TileDrawn, EventVisibility.Private, 3,
+                            e => e.TileDrawn = new TileDrawn { TurnNumber = 2, Player = 0, TileId = 55, WallRemaining = 68 })));
+                    yield return PumpAndDispatch();
+                    Assert.AreEqual("dec_claimed_3", _presenter.LatestView?.Own?.Decision?.DecisionId,
+                        $"nextSnap not applied: state={_session!.State} err={_session.LastError}");
+
+                    Button slot5 = v3.GetOwnSlotButton(5)!; // 19u
+                    PlayerTableViewState preClaimView = _presenter.LatestView!;
+                    int cmdCountBeforeA3 = 0;
+                    foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) cmdCountBeforeA3++;
+                    RaycastAndClickButton(_canvas!, slot5);
+                    Canvas.ForceUpdateCanvases();
+                    RaycastAndClickButton(_canvas!, slot5);
+                    for (int f = 0; f < 60; f++)
+                    {
+                        int c = 0;
+                        foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) c++;
+                        if (GetUnresolvedOutboxCount() > 0 && c > cmdCountBeforeA3) break;
+                        yield return null;
+                    }
+                    Assert.IsTrue(reconciler.TryBeginAttempt(_presenter, preClaimView, PlayerActionKind.DiscardTile, 19u, false, out V3PendingActionAttempt? attemptA3, out string beginFailA3),
+                        $"step4 TryBeginAttempt failed: {beginFailA3}, outbox={GetUnresolvedOutboxCount()}, interactable={slot5.interactable}, pending={_presenter.InteractionState.Pending?.Intent.Kind}, sel={_presenter.InteractionState.Selection.HasSelection}, dec={_presenter.LatestView?.Own?.Decision?.DecisionId}, disabled5={v3.CurrentState?.HandDisabled[5]}");
+                    Envelope sentA3 = null!;
+                    foreach (var env in _channel.SentEnvelopes) if (env.MessageType == MessageType.Command) sentA3 = env;
+                    var appliedA3 = sentA3.Clone();
+                    appliedA3.Command = null;
+                    appliedA3.MessageType = MessageType.Receipt;
+                    appliedA3.Receipt = new Mahjong.Contracts.Wire.Receipt
+                    {
+                        Status = Mahjong.Contracts.Wire.ReceiptStatus.Applied,
+                        CommandVersion = 4,
+                        EventSeq = 104,
+                        EvaluatedStateVersion = 3
+                    };
+                    _channel.EnqueueEnvelope(appliedA3);
+                    yield return PumpAndDispatch();
+
+                    var claimedSnap = CreatePlayerPushEnvelope(stateVersion: 4, eventSeq: 105, projectionSeq: 4).PlayerUpdate.Snapshot;
+                    claimedSnap.PublicView.Board.Players[0].Discards.Add(new DiscardView { TileId = 44, TurnNumber = 1, Tsumogiri = true });
+                    claimedSnap.PrivateView.Decision.DecisionId = "dec_after_pon_4";
+                    // Note: Seat 0 river intentionally has NO 19u because Seat 1 claimed it via PonDeclared!
+                    claimedSnap.PublicView.Board.Players[1].Melds.Add(new MeldView { Type = MeldType.Pon, FromSeat = 0, CalledTileId = 19, TileIds = { 16, 17, 19 } });
+                    _channel.EnqueueEnvelope(B2bTypedPush(
+                        claimedSnap, 3, 4, false,
+                        B2bEvent(104, 0, WireEventType.TileDiscarded, EventVisibility.Public, 4,
+                            e => e.TileDiscarded = new TileDiscarded { TurnNumber = 2, Player = 0, TileId = 19, Tsumogiri = false }),
+                        B2bEvent(105, 0, WireEventType.PonDeclared, EventVisibility.Public, 4,
+                            e => e.PonDeclared = new PonDeclared
+                            {
+                                TurnNumber = 2,
+                                Player = 1,
+                                FromPlayer = 0,
+                                Meld = new MeldView { Type = MeldType.Pon, FromSeat = 0, CalledTileId = 19, TileIds = { 16, 17, 19 } }
+                            })));
+                    yield return PumpAndDispatch();
+
+                    Assert.IsTrue(
+                        reconciler.TryReconcile(attemptA3!, _presenter.LatestView, out V3ReconciledActionEvidence? claimedEv, out string? claimedFail),
+                        $"Claimed discard with matching TileDiscarded + PonDeclared must reconcile: {claimedFail}");
+                    Assert.IsNull(claimedFail);
+                    StringAssert.Contains("claimed:PonDeclared:bySeat=1:calledTile=19", claimedEv!.PublicProof);
+                }
+                finally
+                {
+                    _coordinator.ReceiptResolved -= OnCoordReceipt;
+                    _coordinator.Changed -= OnCoordChanged;
+                }
             }
             finally
             {

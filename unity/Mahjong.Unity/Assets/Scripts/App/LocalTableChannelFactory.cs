@@ -122,6 +122,7 @@ namespace Mahjong.Unity.App
         private readonly Func<ITableChannel, ITableChannel>? _channelDecoratorForTest;
         private readonly Func<Func<Task>, Task>? _roomDisposeForTest;
         public string? LiteFixtureRoundIdForTest { get; set; }
+        public int? LiteDeterministicSeedForTest { get; set; }
 
         public async Task<(string StateVersion, string Audit)> ReadPhysicalAuditForTestAsync(CancellationToken cancellationToken)
         {
@@ -346,6 +347,18 @@ namespace Mahjong.Unity.App
                         OwnerInstanceId = _ownerInstanceId,
                         LeaseDuration = _leaseDuration
                     };
+#if UNITY_EDITOR
+                    if (LiteDeterministicSeedForTest.HasValue)
+                    {
+                        var rng = new Random(LiteDeterministicSeedForTest.Value);
+                        var rngGate = new object();
+                        options.Environment = new LocalHostEnvironment
+                        {
+                            NextInt = bound => { lock (rngGate) { return rng.Next(bound); } },
+                            NextDouble = () => { lock (rngGate) { return rng.NextDouble(); } }
+                        };
+                    }
+#endif
 
                     if (_productMatchLength.HasValue)
                     {

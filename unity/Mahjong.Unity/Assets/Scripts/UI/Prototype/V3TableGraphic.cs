@@ -96,9 +96,271 @@ namespace Mahjong.Unity.UI.Prototype
             Anchors[0], Anchors[1], Anchors[2], Anchors[3]
         };
 
+        public const float TableDesignWidth = 1080f;
+        public const float TableDesignHeight = 600f;
+        public const float OwnHandStartX = 122f;
+        public const float OwnHandBaseY = 506f;
+        public const float OwnTileWidth = 54f;
+        public const float OwnTileHeight = 86f;
+        public const float OwnTileCap = 6f;
+        public const float OwnDrawnGap = 12f;
+        public const float OwnSelectedLift = 9f;
+
         private int group = -1;
-        private Vector2 Map(Vector2 p) =>
-            group < 0 ? p : Homes[group] + (p - Homes[group]) * Skin.scales[group] + Skin.offsets[group];
+        private Vector2 Map(Vector2 p) => MapPoint(group, p, Skin);
+
+        public static Vector2 MapPoint(int groupIndex, Vector2 p, V3Appearance? skin)
+        {
+            if (groupIndex < 0 || skin == null ||
+                skin.scales == null || skin.scales.Length <= groupIndex ||
+                skin.offsets == null || skin.offsets.Length <= groupIndex)
+            {
+                return p;
+            }
+
+            return Homes[groupIndex] + (p - Homes[groupIndex]) * skin.scales[groupIndex] + skin.offsets[groupIndex];
+        }
+
+        public static bool TryComputeOwnTileOutline(
+            int slotIndex,
+            int handCount,
+            bool hasDrawn,
+            int selectedSlot,
+            out Vector2 topLeft,
+            out Vector2 topRight,
+            out Vector2 faceRight,
+            out Vector2 faceLeft,
+            out Vector2 baseRight,
+            out Vector2 baseLeft)
+        {
+            topLeft = default;
+            topRight = default;
+            faceRight = default;
+            faceLeft = default;
+            baseRight = default;
+            baseLeft = default;
+            if (slotIndex < 0) return false;
+
+            float x;
+            if (slotIndex < handCount)
+            {
+                x = OwnHandStartX + slotIndex * OwnTileWidth;
+            }
+            else if (hasDrawn && slotIndex == handCount)
+            {
+                x = OwnHandStartX + handCount * OwnTileWidth + OwnDrawnGap;
+            }
+            else
+            {
+                return false;
+            }
+
+            bool lifted = selectedSlot == slotIndex;
+            float y = lifted ? OwnHandBaseY - OwnSelectedLift : OwnHandBaseY;
+            float xEnd = x + OwnTileWidth;
+            topLeft = new Vector2(x + (540f - x) * OwnTileCap / 1450f, y);
+            topRight = new Vector2(xEnd + (540f - xEnd) * OwnTileCap / 1450f, y);
+            faceLeft = new Vector2(x, y + OwnTileCap);
+            faceRight = new Vector2(xEnd, y + OwnTileCap);
+            baseLeft = new Vector2(x, y + OwnTileHeight);
+            baseRight = new Vector2(xEnd, y + OwnTileHeight);
+            return true;
+        }
+
+        public static bool TryComputeOwnTileTableRect(
+            int slotIndex,
+            int handCount,
+            bool hasDrawn,
+            int selectedSlot,
+            out Rect tableRect)
+        {
+            if (!TryComputeOwnTileOutline(
+                    slotIndex, handCount, hasDrawn, selectedSlot,
+                    out Vector2 topLeft, out Vector2 topRight, out Vector2 faceRight,
+                    out Vector2 faceLeft, out Vector2 baseRight, out Vector2 baseLeft))
+            {
+                tableRect = default;
+                return false;
+            }
+
+            float minX = Mathf.Min(Mathf.Min(topLeft.x, faceLeft.x), baseLeft.x);
+            float maxX = Mathf.Max(Mathf.Max(topRight.x, faceRight.x), baseRight.x);
+            float minY = Mathf.Min(topLeft.y, topRight.y);
+            float maxY = Mathf.Max(baseLeft.y, baseRight.y);
+            tableRect = Rect.MinMaxRect(minX, minY, maxX, maxY);
+            return true;
+        }
+
+        public bool TryGetOwnTileOutlinePoints(int slotIndex, Span<Vector2> tablePolygon, bool applySkinTransform = true)
+        {
+            if (tablePolygon.Length < 6 ||
+                !TryComputeOwnTileOutline(
+                    slotIndex, Model.Hand.Count, Model.Drawn >= 0, Model.Selected,
+                    out Vector2 topLeft, out Vector2 topRight, out Vector2 faceRight,
+                    out Vector2 faceLeft, out Vector2 baseRight, out Vector2 baseLeft))
+            {
+                return false;
+            }
+
+            // Hexagonal silhouette shared identically with Standing() mesh generation.
+            if (applySkinTransform)
+            {
+                topLeft = MapPoint(0, topLeft, Skin);
+                topRight = MapPoint(0, topRight, Skin);
+                faceRight = MapPoint(0, faceRight, Skin);
+                baseRight = MapPoint(0, baseRight, Skin);
+                baseLeft = MapPoint(0, baseLeft, Skin);
+                faceLeft = MapPoint(0, faceLeft, Skin);
+            }
+
+            tablePolygon[0] = topLeft;
+            tablePolygon[1] = topRight;
+            tablePolygon[2] = faceRight;
+            tablePolygon[3] = baseRight;
+            tablePolygon[4] = baseLeft;
+            tablePolygon[5] = faceLeft;
+            return true;
+        }
+
+        public bool TryGetOwnTileTableRect(int slotIndex, out Rect tableRect, bool applySkinTransform = true)
+        {
+            Span<Vector2> poly = stackalloc Vector2[6];
+            if (!TryGetOwnTileOutlinePoints(slotIndex, poly, applySkinTransform))
+            {
+                tableRect = default;
+                return false;
+            }
+
+            float minX = poly[0].x, maxX = poly[0].x, minY = poly[0].y, maxY = poly[0].y;
+            for (int i = 1; i < 6; i++)
+            {
+                if (poly[i].x < minX) minX = poly[i].x;
+                if (poly[i].x > maxX) maxX = poly[i].x;
+                if (poly[i].y < minY) minY = poly[i].y;
+                if (poly[i].y > maxY) maxY = poly[i].y;
+            }
+            tableRect = Rect.MinMaxRect(minX, minY, maxX, maxY);
+            return true;
+        }
+
+        public bool TryGetOwnTileNormalizedAnchors(int slotIndex, out Vector2 anchorMin, out Vector2 anchorMax)
+        {
+            if (!TryGetOwnTileTableRect(slotIndex, out Rect tableRect, applySkinTransform: true))
+            {
+                anchorMin = Vector2.zero;
+                anchorMax = Vector2.zero;
+                return false;
+            }
+
+            anchorMin = new Vector2(tableRect.xMin / TableDesignWidth, 1f - tableRect.yMax / TableDesignHeight);
+            anchorMax = new Vector2(tableRect.xMax / TableDesignWidth, 1f - tableRect.yMin / TableDesignHeight);
+            return true;
+        }
+
+        private static bool PointInOwnTilePolygon(Vector2 pt, ReadOnlySpan<Vector2> poly)
+        {
+            if (poly.Length < 6) return false;
+            // Own-hand silhouette can be slightly reflex at faceLeft/faceRight under perspective cap slant;
+            // splitting along faceLeft..faceRight into cap [0,1,2,5] and face [5,2,3,4] yields two convex quads.
+            Span<Vector2> cap = stackalloc Vector2[4] { poly[0], poly[1], poly[2], poly[5] };
+            if (PointInConvexPolygon(pt, cap)) return true;
+            Span<Vector2> face = stackalloc Vector2[4] { poly[5], poly[2], poly[3], poly[4] };
+            return PointInConvexPolygon(pt, face);
+        }
+
+        private static bool PointInConvexPolygon(Vector2 pt, ReadOnlySpan<Vector2> poly)
+        {
+            bool hasPos = false;
+            bool hasNeg = false;
+            for (int i = 0; i < poly.Length; i++)
+            {
+                Vector2 a = poly[i];
+                Vector2 b = poly[(i + 1) % poly.Length];
+                float cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
+                if (cross > 0.0001f) hasPos = true;
+                else if (cross < -0.0001f) hasNeg = true;
+                if (hasPos && hasNeg) return false;
+            }
+            return true;
+        }
+
+        private bool TryScreenToTablePoint(Vector2 screenPoint, Camera? eventCamera, out Vector2 tablePoint)
+        {
+            tablePoint = default;
+            if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(rectTransform, screenPoint, eventCamera, out Vector2 local))
+            {
+                return false;
+            }
+
+            Rect r = rectTransform.rect;
+            if (r.width <= 0.001f || r.height <= 0.001f) return false;
+
+            float tableX = (local.x - r.xMin) * TableDesignWidth / r.width;
+            float tableY = (r.yMax - local.y) * TableDesignHeight / r.height;
+            tablePoint = new Vector2(tableX, tableY);
+            return true;
+        }
+
+        public bool IsPointInsideOwnTileScreenPoint(int slotIndex, Vector2 screenPoint, Camera? eventCamera)
+        {
+            if (!RenderOwnHand) return false;
+            if (!TryScreenToTablePoint(screenPoint, eventCamera, out Vector2 pt)) return false;
+
+            int n = Model.Hand.Count;
+            int total = n + (Model.Drawn >= 0 ? 1 : 0);
+            if (slotIndex < 0 || slotIndex >= total) return false;
+
+            Span<Vector2> poly = stackalloc Vector2[6];
+            if (!TryGetOwnTileOutlinePoints(slotIndex, poly, applySkinTransform: true) ||
+                !PointInOwnTilePolygon(pt, poly))
+            {
+                return false;
+            }
+
+            // A lifted selected tile always takes visual/hit precedence if its cap/base skirts an adjacent tile's bounding region.
+            if (Model.Selected >= 0 && Model.Selected < total && Model.Selected != slotIndex)
+            {
+                Span<Vector2> selPoly = stackalloc Vector2[6];
+                if (TryGetOwnTileOutlinePoints(Model.Selected, selPoly, applySkinTransform: true) &&
+                    PointInOwnTilePolygon(pt, selPoly))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        public bool TryHitTestOwnTile(Vector2 screenPoint, Camera? eventCamera, out int slotIndex)
+        {
+            slotIndex = -1;
+            if (!RenderOwnHand) return false;
+            if (!TryScreenToTablePoint(screenPoint, eventCamera, out Vector2 pt)) return false;
+
+            int n = Model.Hand.Count;
+            int total = n + (Model.Drawn >= 0 ? 1 : 0);
+            Span<Vector2> poly = stackalloc Vector2[6];
+            if (Model.Selected >= 0 && Model.Selected < total &&
+                TryGetOwnTileOutlinePoints(Model.Selected, poly, applySkinTransform: true) &&
+                PointInOwnTilePolygon(pt, poly))
+            {
+                slotIndex = Model.Selected;
+                return true;
+            }
+
+            for (int i = 0; i < total; i++)
+            {
+                if (i == Model.Selected) continue;
+                if (TryGetOwnTileOutlinePoints(i, poly, applySkinTransform: true) &&
+                    PointInOwnTilePolygon(pt, poly))
+                {
+                    slotIndex = i;
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         private Rect screen;
 
@@ -154,7 +416,7 @@ namespace Mahjong.Unity.UI.Prototype
             Line(d, a, color, w);
         }
 
-        private void Glyph(Vector2 a, Vector2 b, Vector2 c, Vector2 d, int tile, bool side = false)
+        private void Glyph(Vector2 a, Vector2 b, Vector2 c, Vector2 d, int tile, bool side = false, Color? tint = null)
         {
             Vector2 center = (a + b + c + d) * .25f;
             if (tile < 0)
@@ -167,8 +429,9 @@ namespace Mahjong.Unity.UI.Prototype
             b = Vector2.Lerp(center, b, f);
             c = Vector2.Lerp(center, c, f);
             d = Vector2.Lerp(center, d, f);
-            if (side) Quad(d, a, b, c, Color.white, null, tile);
-            else Quad(a, b, c, d, Color.white, null, tile);
+            Color ink = tint ?? Color.white;
+            if (side) Quad(d, a, b, c, ink, null, tile);
+            else Quad(a, b, c, d, ink, null, tile);
         }
 
         private void Motif(Vector2 p, Vector2 x, Vector2 y)
@@ -183,11 +446,21 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
-        private void Standing(float x, float y, int count, bool hidden, int slot = 0, bool lifted = false, int? overrideTile = null)
+        private void Standing(float x, float y, int count, bool hidden, int slot = 0, bool lifted = false, int? overrideTile = null, bool disabled = false)
         {
             if (count <= 0) return;
-            float w = hidden ? 26.6f : 54, h = hidden ? 36 : 86, cap = hidden ? 6.5f : 6, end = x + w * count;
-            Color surface = hidden ? Back : Paper;
+            float w = hidden ? 26.6f : OwnTileWidth, h = hidden ? 36 : OwnTileHeight, cap = hidden ? 6.5f : OwnTileCap, end = x + w * count;
+            Color surface = hidden
+                ? Back
+                : (disabled ? Color.Lerp(Paper, new Color(0.50f, 0.54f, 0.60f, 1f), 0.45f) : Paper);
+            Color frontCap = Color.Lerp(Edge, Color.white, .86f);
+            Color backCap = Back;
+            if (!hidden && disabled)
+            {
+                frontCap = Color.Lerp(frontCap, new Color(0.55f, 0.58f, 0.62f, 1f), 0.35f);
+                backCap = Color.Lerp(backCap, new Color(0.45f, 0.45f, 0.45f, 1f), 0.30f);
+            }
+            Color glyphTint = (!hidden && disabled) ? new Color(0.62f, 0.65f, 0.70f, 1f) : Color.white;
             Vector2 Top(float u) => new Vector2(u + (540 - u) * cap / 1450, y);
             Vector2 Face(float u) => new Vector2(u, y + cap);
             Vector2 Base(float u) => new Vector2(u, y + h);
@@ -204,10 +477,10 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 // Own standing hand top edge: back side yellow (Back), player-facing side white (Paper/Edge+white).
                 Vector2 Mid(float u) => Vector2.Lerp(Top(u), Face(u), .4f);
-                Quad(Top(x), Top(end), Mid(end), Mid(x), Back, Color.Lerp(Back, Seam, .22f));
-                Quad(Mid(x), Mid(end), Face(end), Face(x), Color.Lerp(Edge, Color.white, .86f), Paper);
+                Quad(Top(x), Top(end), Mid(end), Mid(x), backCap, Color.Lerp(backCap, Seam, .22f));
+                Quad(Mid(x), Mid(end), Face(end), Face(x), frontCap, surface);
                 Quad(Face(x), Face(end), Base(end), Base(x), surface, Color.Lerp(surface, Color.black, .065f));
-                Line(Top(x), Top(end), Color.Lerp(Back, Seam, .35f), .8f);
+                Line(Top(x), Top(end), Color.Lerp(backCap, Seam, .35f), .8f);
                 Line(Face(x), Face(end), C(0xffffff, .6f), 1);
             }
             Line(Base(x), Base(end), Seam, 1);
@@ -226,7 +499,7 @@ namespace Mahjong.Unity.UI.Prototype
                 {
                     int key = slot + j;
                     int value = overrideTile ?? (key < Model.Hand.Count ? Model.Hand[key] : -1);
-                    Glyph(Face(u), Face(u + w), Base(u + w), Base(u), value);
+                    Glyph(Face(u), Face(u + w), Base(u + w), Base(u), value, side: false, tint: glyphTint);
                 }
             }
             if (lifted) Outline(Top(x), Top(end), Base(end), Base(x), Gold, 2.4f);
@@ -234,23 +507,44 @@ namespace Mahjong.Unity.UI.Prototype
 
         private void Own()
         {
-            const float x = 122, y = 506, w = 54;
-            int n = Model.Hand.Count, sel = Model.Selected;
-            float drawX = x + n * w + 12;
-            if (sel >= 0 && sel < n)
+            int n = Model.Hand.Count;
+            int sel = Model.Selected;
+            bool IsSlotDisabled(int idx) => idx >= 0 && idx < Model.HandDisabled.Count && Model.HandDisabled[idx];
+
+            int i = 0;
+            while (i < n)
             {
-                Standing(x, y, sel, false);
-                Standing(x + (sel + 1) * w, y, n - sel - 1, false, sel + 1);
-                Standing(x + sel * w, y - 25, 1, false, sel, true);
+                if (i == sel)
+                {
+                    i++;
+                    continue;
+                }
+
+                bool disabled = IsSlotDisabled(i);
+                int runStart = i;
+                while (i < n && i != sel && IsSlotDisabled(i) == disabled)
+                {
+                    i++;
+                }
+
+                int runCount = i - runStart;
+                if (TryComputeOwnTileOutline(runStart, n, Model.Drawn >= 0, -1, out Vector2 rTopLeft, out _, out _, out Vector2 rFaceLeft, out _, out _))
+                {
+                    Standing(rFaceLeft.x, rTopLeft.y, runCount, false, runStart, lifted: false, overrideTile: null, disabled: disabled);
+                }
             }
-            else
+
+            if (sel >= 0 && sel < n &&
+                TryComputeOwnTileOutline(sel, n, Model.Drawn >= 0, sel, out Vector2 sTopLeft, out _, out _, out Vector2 sFaceLeft, out _, out _))
             {
-                Standing(x, y, n, false);
+                Standing(sFaceLeft.x, sTopLeft.y, 1, false, sel, lifted: true, overrideTile: null, disabled: IsSlotDisabled(sel));
             }
-            if (Model.Drawn >= 0)
+
+            if (Model.Drawn >= 0 &&
+                TryComputeOwnTileOutline(n, n, true, sel, out Vector2 dTopLeft, out _, out _, out Vector2 dFaceLeft, out _, out _))
             {
-                bool up = sel == 13;
-                Standing(drawX, up ? y - 25 : y, 1, false, 13, up, Model.Drawn);
+                bool up = sel == n;
+                Standing(dFaceLeft.x, dTopLeft.y, 1, false, n, lifted: up, overrideTile: Model.Drawn, disabled: Model.DrawnDisabled);
             }
         }
 
@@ -387,34 +681,47 @@ namespace Mahjong.Unity.UI.Prototype
             new List<(float, float, float, float, int, bool)>(10);
 
         // One stepped contour for a complete row. Internal edges never get a side wall.
-        private void Pile(int seat, IList<int> tiles, int first, int count, int turn, bool add, float right, int row = -1, int addedTile = -1)
+        private void Pile(int seat, IList<int> tiles, int first, int count, int turn, bool add, float right, int row = -1, int addedTile = -1, float uOffset = 0f)
         {
             if (count <= 0) return;
             bool river = row >= 0;
             float w = river ? 18 : 34, h = river ? 26 : 44;
             float thickness = river ? 2.6f * Skin.riverDepth / 100f : 6.5f * Skin.meldDepth / 100f;
             bool sideRiver = river && (seat == 1 || seat == 3);
-            float y = river ? ((sideRiver ? SideRiverStart : seat == 2 ? 69 : 61) + (row + 1) * h) : 0;
-            float u = river ? -HalfRow : right - count * w - (turn < 0 ? 0 : h - w);
+            float y = river ? ((sideRiver ? SideRiverStart : seat == 2 ? 69 : 55) + (row + 1) * h) : 0;
+            float u = river ? (-HalfRow + uOffset) : right - count * w - (turn < 0 ? 0 : h - w);
             Vector2 P(Vector2 p, float z = 0) => Project(seat, p.x, p.y, z, river, Perspective);
             contour.Clear();
             baseline.Clear();
             panels.Clear();
+            bool hasStackedAdded = false;
+            float stackedX = 0f, stackedY = 0f, stackedW = 0f, stackedH = 0f;
+            int stackedTile = -1;
             for (int i = 0; i < count; i++)
             {
-                bool turned = i == turn, extra = turned && add;
+                bool turned = i == turn, extra = turned && add && !river;
                 float width = turned ? h : w, depth = turned ? w : h;
                 // Side riichi tiles keep their inner edge on the same line as upright tiles.
                 float end = sideRiver ? y - h + depth : y;
-                float far = end - depth * (extra ? 2 : 1);
+                float far = end - depth;
                 bool back = tiles[first + i] < 0;
-                // Each vertex stores the material of the segment ending there.
+                // Base contour covers the ground layer (z = 0..thickness).
                 if (i == 0 || contour[contour.Count - 1].point.y != far)
                     contour.Add((new Vector2(u, far), i == 0 || far < contour[contour.Count - 1].point.y ? back : tiles[first + i - 1] < 0));
                 contour.Add((new Vector2(u + width, far), back));
                 baseline.Add(new Vector2(u, end));
                 panels.Add((u, end - depth, width, depth, tiles[first + i], turned));
-                if (extra) panels.Add((u, far, width, depth, addedTile >= 0 ? addedTile : tiles[first + i], true));
+                if (extra)
+                {
+                    // AddedKan fourth tile sits as a distinct upper layer (z < 0 -> above the called tile),
+                    // shifted inward by ~85% depth so both tile faces and vertical separation remain clearly visible.
+                    hasStackedAdded = true;
+                    stackedX = u;
+                    stackedY = end - depth * 1.85f;
+                    stackedW = width;
+                    stackedH = depth;
+                    stackedTile = addedTile;
+                }
                 u += width;
             }
             contour.Add((new Vector2(u, baseline[count - 1].y), tiles[first + count - 1] < 0));
@@ -462,29 +769,115 @@ namespace Mahjong.Unity.UI.Prototype
                 Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .05f));
                 Glyph(a, b, c, d, t.tile, t.rotated);
                 Outline(a, b, c, d, Seam, .65f);
+                if (hasStackedAdded && t.rotated)
+                {
+                    DrawStackedAddedKanTile(seat, stackedX, stackedY, stackedW, stackedH, thickness, stackedTile);
+                    hasStackedAdded = false;
+                }
             }
+        }
+
+        private void DrawStackedAddedKanTile(int seat, float x, float y, float w, float h, float thickness, int tile)
+        {
+            // Upper layer sits cleanly above the ground layer (zTop < 0 == closer to camera / stacked tier),
+            // with its bottom edge resting on the z = 0 plane of the called tile below.
+            float zTop = -thickness * 0.55f;
+            float zBot = 0f;
+            Vector2 P(float px, float py, float z) => Project(seat, px, py, z, false, Perspective);
+
+            Vector2[] corners =
+            {
+                new Vector2(x, y),
+                new Vector2(x + w, y),
+                new Vector2(x + w, y + h),
+                new Vector2(x, y + h)
+            };
+
+            for (int i = 0; i < 4; i++)
+            {
+                Vector2 p = corners[i];
+                Vector2 q = corners[(i + 1) % 4];
+                Vector2 a = P(p.x, p.y, zTop);
+                Vector2 b = P(q.x, q.y, zTop);
+                Vector2 c = P(q.x, q.y, zBot);
+                Vector2 d = P(p.x, p.y, zBot);
+                if ((b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) >= 0) continue;
+
+                bool flank = Mathf.Abs(b.y - a.y) > Mathf.Abs(b.x - a.x);
+                Color high = Color.Lerp(Edge, Color.white, flank ? .35f : .74f);
+                Color low = flank ? Color.Lerp(Edge, Seam, .32f) : Color.Lerp(Edge, Color.white, .27f);
+                Color rim = Color.Lerp(Back, Color.black, flank ? .29f : .09f);
+                Vector2 l = Vector2.Lerp(a, d, .76f);
+                Vector2 r = Vector2.Lerp(b, c, .76f);
+                Vector2 shade = (d - a).normalized * 2f;
+                Quad(d, c, c + shade, d + shade, Shadow, Color.clear);
+                Quad(a, b, r, l, high, low);
+                Quad(l, r, c, d, rim, Color.Lerp(rim, Color.black, .27f));
+                Line(c, d, Seam, .55f);
+                Line(a, d, Seam, .48f);
+            }
+
+            Vector2 ta = P(x, y, zTop);
+            Vector2 tb = P(x + w, y, zTop);
+            Vector2 tc = P(x + w, y + h, zTop);
+            Vector2 td = P(x, y + h, zTop);
+            Color fill = tile < 0 ? Back : Paper;
+            Quad(ta, tb, tc, td, fill, Color.Lerp(fill, Color.black, .05f));
+            Glyph(ta, tb, tc, td, tile, true);
+            Outline(ta, tb, tc, td, Seam, .65f);
         }
 
         private void River(int s, V3PublicSeat seat)
         {
-            int count = Math.Min(seat.River.Count, 24);
+            int count = seat.River.Count;
+            if (count <= 0) return;
+            // Strictly wrap at 6 tiles per row with no tile shrinking or row merging on overflow.
+            // Bottom seat rows 0..4 (up to 30 discards) sit cleanly above lifted own hand (494.64 < 495.15);
+            // synthetic overflow rows (r >= 5, 31+ discards) continue at 6 tiles/row in an unshrunk right-side lane.
             int rows = (count + 5) / 6;
             for (int j = 0; j < rows; j++)
             {
                 // The nearer row covers the shared wall of the preceding one.
                 int r = s == 0 ? j : rows - 1 - j;
-                Pile(s, seat.River, r * 6, Math.Min(6, count - r * 6), seat.Marker - r * 6 - 1, false, 0, r);
+                int first = r * 6;
+                int rowCount = Math.Min(6, count - first);
+                int visualRow = (s == 0 && r >= 5) ? ((r - 5) % 4) : r;
+                float uOffset = (s == 0 && r >= 5) ? (124f + ((r - 5) / 4) * 116f) : 0f;
+                Pile(s, seat.River, first, rowCount, seat.Marker - first - 1, false, 0, visualRow, -1, uOffset);
             }
         }
 
         private void Melds(int s, V3PublicSeat seat)
         {
-            float right = 0;
+            if (seat.Groups.Count == 0) return;
+            if (s == 1)
+            {
+                // For Left seat, groups grow upward (farther from viewer). Draw back-to-front.
+                var rights = new float[seat.Groups.Count];
+                float right = 0;
+                for (int i = 0; i < seat.Groups.Count; i++)
+                {
+                    rights[i] = right;
+                    if (seat.Groups[i].Values.Length > 0)
+                    {
+                        right -= seat.Groups[i].Width + 27;
+                    }
+                }
+                for (int i = seat.Groups.Count - 1; i >= 0; i--)
+                {
+                    var m = seat.Groups[i];
+                    if (m.Values.Length == 0) continue;
+                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1);
+                }
+                return;
+            }
+
+            float curRight = 0;
             foreach (var m in seat.Groups)
             {
                 if (m.Values.Length == 0) continue;
-                Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, right, -1, m.Added ? m.AddedValue : -1);
-                right -= m.Width + (s % 2 == 1 ? 27 : 10);
+                Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1);
+                curRight -= m.Width + (s % 2 == 1 ? 27 : 10);
             }
         }
 

@@ -74,8 +74,14 @@ namespace Mahjong.Unity.UI.Prototype
         };
 
         public readonly List<int> Hand = new List<int>();
+        public readonly List<bool> HandDisabled = new List<bool>();
+        public readonly List<bool> HandMarked = new List<bool>();
         public int Drawn = -1;
+        public bool DrawnDisabled;
+        public bool DrawnMarked;
         public int Selected = -1;
+
+        public int DrawnSlotIndex => Drawn >= 0 ? Hand.Count : -1;
 
         public bool HasBoardData;
         public string RoundName = "-";
