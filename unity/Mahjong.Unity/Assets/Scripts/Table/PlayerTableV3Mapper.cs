@@ -65,6 +65,41 @@ namespace Mahjong.Unity.Table
 
         public static V3TableRenderState Map(PlayerTableViewState view, V3Appearance? baseAppearance = null)
         {
+            return Map(view, baseAppearance, sortOwnHand: false, publicSeatSplitDrawOverrides: null);
+        }
+
+        public static V3TableRenderState Map(PlayerTableViewState view, V3Appearance? baseAppearance, bool sortOwnHand)
+        {
+            return Map(view, baseAppearance, sortOwnHand, publicSeatSplitDrawOverrides: null);
+        }
+
+        public static void BuildDisplayedClosedTiles(PlayerOwnState own, bool sortOwnHand, List<uint> output)
+        {
+            if (own == null) throw new ArgumentNullException(nameof(own));
+            if (output == null) throw new ArgumentNullException(nameof(output));
+            output.Clear();
+            for (int i = 0; i < own.ClosedTiles.Count; i++)
+            {
+                output.Add(own.ClosedTiles[i]);
+            }
+
+            if (sortOwnHand)
+            {
+                output.Sort();
+            }
+        }
+
+        /// <summary>
+        /// Maps a confirmed view projection to V3 render state.
+        /// <paramref name="publicSeatSplitDrawOverrides"/> supplies confirmed per-absolute-seat draw/meld
+        /// action tracking (null = unknown, fall back conservatively to public board facts without guessing).
+        /// </summary>
+        public static V3TableRenderState Map(
+            PlayerTableViewState view,
+            V3Appearance? baseAppearance,
+            bool sortOwnHand,
+            IReadOnlyList<bool?>? publicSeatSplitDrawOverrides)
+        {
             if (view == null) throw new ArgumentNullException(nameof(view));
 
             var state = new V3TableRenderState();
@@ -131,7 +166,7 @@ namespace Mahjong.Unity.Table
                     target.Riichi = seatState.Riichi;
                     int handCount = seatState.HandCount.HasValue ? (int)seatState.HandCount.Value : 0;
                     target.Count = handCount;
-                    target.SplitDraw = handCount > 0 && (handCount % 3 == 2);
+                    target.SplitDraw = ResolvePublicSplitDraw(view, board, seatState, absSeat, ownSeat, handCount, activeTurnAllowed, publicSeatSplitDrawOverrides);
 
                     MapDiscards(seatState.Discards, target);
                     MapMelds(seatState.Melds, absSeat, target);
@@ -140,9 +175,11 @@ namespace Mahjong.Unity.Table
 
             if (view.Identity.IsPrivateAuthorized && view.Own != null)
             {
-                for (int i = 0; i < view.Own.ClosedTiles.Count; i++)
+                var closedTiles = new List<uint>(view.Own.ClosedTiles.Count);
+                BuildDisplayedClosedTiles(view.Own, sortOwnHand, closedTiles);
+                for (int i = 0; i < closedTiles.Count; i++)
                 {
-                    int faceIndex = TileFaceMapper.ToV3FaceIndex(view.Own.ClosedTiles[i]);
+                    int faceIndex = TileFaceMapper.ToV3FaceIndex(closedTiles[i]);
                     if (faceIndex >= 0) state.Hand.Add(faceIndex);
                 }
 
@@ -207,16 +244,27 @@ namespace Mahjong.Unity.Table
                 int calledFace = meld.CalledTileId.HasValue
                     ? TileFaceMapper.ToV3FaceIndex(meld.CalledTileId.Value)
                     : -1;
-                int addedValue = added && meld.TileIds.Count >= 4
-                    ? TileFaceMapper.ToV3FaceIndex(meld.TileIds[3])
-                    : -1;
+                uint? addedTileId = null;
+                int addedValue = -1;
+                if (added &&
+                    meld.TileIds.Count >= 4 &&
+                    meld.CalledTileId.HasValue &&
+                    meld.TileIds[3] != meld.CalledTileId.Value)
+                {
+                    // Authority Domain MeldsWithAddedKan appends the 4th tile at index 3.
+                    // Never invent an added tile when the called identity is absent or contradicts index 3.
+                    addedTileId = meld.TileIds[3];
+                    addedValue = TileFaceMapper.ToV3FaceIndex(addedTileId.Value);
+                }
 
                 if (calledFace >= 0 && calledIndex >= 0 && calledIndex < tileCount)
                 {
                     values[calledIndex] = calledFace;
                     bool skippedCalled = false;
+                    bool skippedAdded = false;
                     int write = 0;
-                    for (int t = 0; t < tileCount && write < tileCount; t++)
+                    int sourceLimit = added && addedTileId.HasValue && meld.TileIds.Count >= 4 ? 4 : tileCount;
+                    for (int t = 0; t < sourceLimit && write < tileCount; t++)
                     {
                         if (write == calledIndex) write++;
                         if (write >= tileCount) break;
@@ -224,6 +272,11 @@ namespace Mahjong.Unity.Table
                         if (!skippedCalled && meld.CalledTileId.HasValue && id == meld.CalledTileId.Value)
                         {
                             skippedCalled = true;
+                            continue;
+                        }
+                        if (added && !skippedAdded && addedTileId.HasValue && id == addedTileId.Value)
+                        {
+                            skippedAdded = true;
                             continue;
                         }
                         values[write++] = TileFaceMapper.ToV3FaceIndex(id);
@@ -237,8 +290,72 @@ namespace Mahjong.Unity.Table
                     }
                 }
 
-                target.Groups.Add(new V3Group(values, calledIndex, added, addedValue));
+                bool stackAdded = added && addedValue >= 0;
+                target.Groups.Add(new V3Group(values, calledIndex, stackAdded, stackAdded ? addedValue : -1));
             }
+        }
+
+        private static bool ResolvePublicSplitDraw(
+            PlayerTableViewState view,
+            PlayerBoardState board,
+            PlayerSeatState seatState,
+            int absSeat,
+            int ownSeat,
+            int handCount,
+            bool activeTurnAllowed,
+            IReadOnlyList<bool?>? publicSeatSplitDrawOverrides)
+        {
+            if (handCount <= 0 || handCount % 3 != 2) return false;
+
+            if (absSeat == ownSeat && view.Identity.IsPrivateAuthorized && view.Own != null)
+            {
+                return view.Own.DrawnTileId.HasValue;
+            }
+
+            if (!activeTurnAllowed || board.CurrentSeat != absSeat)
+            {
+                return false;
+            }
+
+            if (board.Phase != PlayerGamePhase.Discard && board.Phase != PlayerGamePhase.CheatWindow)
+            {
+                return false;
+            }
+
+            if (publicSeatSplitDrawOverrides != null &&
+                absSeat >= 0 &&
+                absSeat < publicSeatSplitDrawOverrides.Count &&
+                publicSeatSplitDrawOverrides[absSeat].HasValue)
+            {
+                return publicSeatSplitDrawOverrides[absSeat]!.Value;
+            }
+
+            // Without confirmed action history (e.g., cold recovery / single snapshot), never guess hidden state:
+            // - A preceding discard still present on the board indicates a normal draw occurred after that discard.
+            // - The dealer's initial 14-tile hand before any discard or meld has an active drawn/extra tile.
+            // - After a chi/pon call removes LastDiscard (LastDiscard == null with existing melds), stay conservative (false).
+            if (board.LastDiscard != null)
+            {
+                return true;
+            }
+
+            if (absSeat == board.DealerSeat && seatState.Melds.Count == 0 && AllSeatsHaveNoDiscardsOrMelds(view))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool AllSeatsHaveNoDiscardsOrMelds(PlayerTableViewState view)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                PlayerSeatState? s = view.Seat(i);
+                if (s == null || !s.HasPublicData) continue;
+                if (s.Discards.Count > 0 || s.Melds.Count > 0) return false;
+            }
+            return true;
         }
 
         private static int ResolveRelativeMeldSource(int callerSeat, int fromSeat)

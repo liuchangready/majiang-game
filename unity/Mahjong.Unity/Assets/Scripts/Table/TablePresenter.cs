@@ -61,21 +61,39 @@ namespace Mahjong.Unity.Table
         private bool _localLitePresentationRequested;
         private bool _v3OriginalGeometryCaptured;
         private Vector2 _origSessionPos, _origSessionSize;
+        private Vector4 _origSessionAnchors;
         private Vector2 _origCountdownPos, _origCountdownSize;
         private Vector2 _origDoraPos, _origDoraSize;
         private Vector2 _origLastDiscardPos, _origLastDiscardSize;
         private Vector2 _origControlStatusPos, _origControlStatusSize;
+        private Vector4 _origControlStatusAnchors, _origReleaseControlAnchors, _origClaimControlAnchors;
         private Vector2 _origReleaseControlPos, _origReleaseControlSize, _origClaimControlPos, _origClaimControlSize;
         private Vector2 _origCheatPanelPos, _origCheatPanelSize;
         private Vector2 _origCheatPointsPos, _origCheatPointsSize;
         private Vector2 _origTileMarkPos, _origTileMarkSize;
         private Vector2 _origSleeveBloomPos, _origSleeveBloomSize;
         private Vector2 _origBeamSwapPos, _origBeamSwapSize;
+        private Vector2 _origActionPanelPos, _origActionPanelSize;
+        private readonly List<(Button? Btn, Vector2 Pos, Vector2 Size)> _origActionButtonRects = new List<(Button?, Vector2, Vector2)>(9);
+        private bool _origActionPanelRaycastTarget = true;
+        private Vector2 _origStatusBannerPos, _origStatusBannerSize;
+        private Vector2 _origAnimationBannerPos, _origAnimationBannerSize;
+        private Vector2 _origHandSortPos = new Vector2(535f, -290f);
+        private Vector2 _origHandSortSize = new Vector2(100f, 54f);
         private Image? _canvasBackgroundImage;
         private Color _origCanvasBackgroundColor;
         private readonly List<uint> _displayedClosedTiles = new List<uint>();
+        private readonly bool?[] _publicSeatSplitDrawHints = new bool?[4];
         private bool _autoSortHand = true;
         private const string AutoSortHandPreferenceKey = "LocalLite.AutoSortHand";
+        private string? _renderedDecisionExpiredDecisionId;
+        private int _armedV3SlotIndex = -1;
+        private uint _armedV3SlotTileId;
+        private string? _armedV3RoundId;
+        private string? _armedV3DecisionId;
+        private ulong? _armedV3ControlEpoch;
+        private bool _armedV3TileMarkOpen;
+        private bool _armedV3BeamSwapOpen;
 
         [Header("Action Candidates")]
         [SerializeField] private GameObject? _actionPanelRoot;
@@ -258,13 +276,60 @@ namespace Mahjong.Unity.Table
                     if (_discardButton != null) _discardButton.interactable = false;
                     if (_tsumoButton != null) _tsumoButton.interactable = false;
                     if (_riichiButton != null) _riichiButton.interactable = false;
+                    if (_latestView != null) RenderOwnHand(_latestView);
                 }
             }
 
             UpdateCountdown();
+            CheckDecisionExpirationTransition();
             UpdateCheatOfferExpirations();
             UpdateAnimationBanner();
             TryOpenLocalSettlement();
+        }
+
+        private bool IsCurrentDecisionExpired(PlayerTableViewState? view)
+        {
+            var decision = view?.Own?.Decision;
+            return decision?.Countdown != null &&
+                   decision.Countdown.IsExpired(_clientClock.MonotonicMilliseconds);
+        }
+
+        private void CheckDecisionExpirationTransition()
+        {
+            var view = _latestView;
+            var decision = view?.Own?.Decision;
+            if (view == null || decision == null)
+            {
+                _renderedDecisionExpiredDecisionId = null;
+                return;
+            }
+
+            if (!IsCurrentDecisionExpired(view))
+            {
+                if (!string.Equals(_renderedDecisionExpiredDecisionId, decision.DecisionId, StringComparison.Ordinal))
+                {
+                    _renderedDecisionExpiredDecisionId = null;
+                }
+                return;
+            }
+
+            if (string.Equals(_renderedDecisionExpiredDecisionId, decision.DecisionId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _renderedDecisionExpiredDecisionId = decision.DecisionId;
+            _interactionState.ClearSelection();
+            ResetLiteDoubleClick();
+            ClearArmedV3Slot();
+            if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
+            {
+                CloseTileMarkDialog();
+            }
+            RenderOwnHand(view);
+            RenderActionButtons(view);
+            RenderCheats(view);
+            UpdateStatusText("本回合决策已超时");
         }
 
         private void TryOpenLocalSettlement()
@@ -321,6 +386,7 @@ namespace Mahjong.Unity.Table
             _localLitePresentationRequested = enabled;
             if (enabled)
             {
+                EnsureHandSortButton();
                 EnsureLocalLiteV3Setup();
             }
             else
@@ -459,6 +525,11 @@ namespace Mahjong.Unity.Table
         {
             Unbind();
             ClearAll();
+            if (_v3TableView != null)
+            {
+                _v3TableView.OwnTileSlotClicked -= OnV3OwnTileSlotClicked;
+                _v3TableView.OwnTileSlotPointerDown -= OnV3OwnTileSlotPointerDown;
+            }
             if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
             if (_handSortButton != null) Destroy(_handSortButton.gameObject);
             if (_uiModeToggleButton != null) Destroy(_uiModeToggleButton.gameObject);
@@ -481,12 +552,20 @@ namespace Mahjong.Unity.Table
                 if (_tsumoButton != null) _tsumoButton.interactable = false;
                 if (_riichiButton != null) _riichiButton.interactable = false;
                 SuspendAnimationsForLifecycle();
-                if (_latestView != null) RenderControl(_latestView);
+                if (_latestView != null)
+                {
+                    RenderOwnHand(_latestView);
+                    RenderControl(_latestView);
+                }
             }
             else
             {
                 ResumeAnimationsAfterLifecycle();
-                if (_latestView != null) RenderControl(_latestView);
+                if (_latestView != null)
+                {
+                    RenderOwnHand(_latestView);
+                    RenderControl(_latestView);
+                }
             }
         }
 
@@ -506,12 +585,20 @@ namespace Mahjong.Unity.Table
                 if (_tsumoButton != null) _tsumoButton.interactable = false;
                 if (_riichiButton != null) _riichiButton.interactable = false;
                 SuspendAnimationsForLifecycle();
-                if (_latestView != null) RenderControl(_latestView);
+                if (_latestView != null)
+                {
+                    RenderOwnHand(_latestView);
+                    RenderControl(_latestView);
+                }
             }
             else
             {
                 ResumeAnimationsAfterLifecycle();
-                if (_latestView != null) RenderControl(_latestView);
+                if (_latestView != null)
+                {
+                    RenderOwnHand(_latestView);
+                    RenderControl(_latestView);
+                }
             }
         }
 
@@ -630,8 +717,16 @@ namespace Mahjong.Unity.Table
 
             if (_latestView != null)
             {
-                RenderControl(_latestView);
+                RefreshInteractionUi(_latestView);
             }
+        }
+
+        private void RefreshInteractionUi(PlayerTableViewState view)
+        {
+            RenderOwnHand(view);
+            RenderActionButtons(view);
+            RenderCheats(view);
+            RenderControl(view);
         }
 
         private static bool WouldInteractionStateReject(TableInteractionState interactionState, PlayerTableViewState view)
@@ -911,12 +1006,16 @@ namespace Mahjong.Unity.Table
             }
 
             // 4. Model interaction fence: respect TableInteractionState evaluation
+            var prevView = _latestView;
             var applyOutcome = _interactionState.ApplyConfirmedView(nextView);
             if (!applyOutcome.Accepted)
             {
                 Debug.LogWarning($"[TablePresenter] InteractionState rejected confirmed view: {applyOutcome.Code} {applyOutcome.Message}");
                 return; // Dropped by model fence
             }
+
+            UpdatePublicSeatSplitDrawHints(isBaselineTransition, prevView, nextView, _lastVisibleEventMapping);
+            InvalidateArmedV3SlotIfContextChanged(nextView);
 
             // If authorization lost, reset animation banner and scrub private display
             if (authorizationLost)
@@ -1107,15 +1206,11 @@ namespace Mahjong.Unity.Table
             ApplyTableUiMode();
 
             RenderHeader(view);
-            if (IsV3TableActive)
-            {
-                _v3TableView!.ApplyState(PlayerTableV3Mapper.Map(view, _v3Resources?.DefaultAppearance));
-            }
-            else
+            RenderOwnHand(view);
+            if (!IsV3TableActive)
             {
                 RenderSeats(view);
             }
-            RenderOwnHand(view);
             RenderActionButtons(view);
             RenderCheats(view);
             RenderControl(view);
@@ -1185,9 +1280,155 @@ namespace Mahjong.Unity.Table
             }
         }
 
+        public bool IsHandSortEnabled =>
+            (LocalLiteRunContext.Enabled || _localLitePresentationRequested) && _autoSortHand;
+
+        private void UpdateDisplayedClosedTiles(PlayerTableViewState view)
+        {
+            if (view.Identity.IsPrivateAuthorized && view.Own != null)
+            {
+                PlayerTableV3Mapper.BuildDisplayedClosedTiles(view.Own, IsHandSortEnabled, _displayedClosedTiles);
+            }
+            else
+            {
+                _displayedClosedTiles.Clear();
+            }
+        }
+
+        private void HideLegacyOwnHand()
+        {
+            if (_ownHandPanelRoot != null) _ownHandPanelRoot.SetActive(false);
+            if (_handTileButtons != null)
+            {
+                for (int i = 0; i < _handTileButtons.Length; i++)
+                {
+                    if (_handTileButtons[i] != null)
+                    {
+                        TileFaceSprites.Hide(_handTileButtons[i].transform);
+                        _handTileButtons[i].gameObject.SetActive(false);
+                    }
+                    if (_handTileMarkBadges != null && i < _handTileMarkBadges.Length && _handTileMarkBadges[i] != null)
+                        _handTileMarkBadges[i].SetActive(false);
+                    if (_handTileTexts != null && i < _handTileTexts.Length && _handTileTexts[i] != null)
+                        _handTileTexts[i].text = string.Empty;
+                }
+            }
+            if (_drawnTileButton != null)
+            {
+                TileFaceSprites.Hide(_drawnTileButton.transform);
+                _drawnTileButton.gameObject.SetActive(false);
+            }
+            if (_drawnTileText != null) _drawnTileText.text = string.Empty;
+            if (_drawnTileMarkBadge != null) _drawnTileMarkBadge.SetActive(false);
+        }
+
+        private void SyncV3TableState(PlayerTableViewState view)
+        {
+            if (_v3TableView == null) return;
+            V3TableRenderState state = PlayerTableV3Mapper.Map(
+                view,
+                _v3Resources?.DefaultAppearance,
+                IsHandSortEnabled,
+                _publicSeatSplitDrawHints);
+
+            if (view.Identity.IsPrivateAuthorized && view.Own != null)
+            {
+                PlayerOwnState own = view.Own;
+                bool tileMarkOpen = _tileMarkDialog != null && _tileMarkDialog.activeSelf;
+                bool beamSwapOpen = _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+                bool decisionExpired = IsCurrentDecisionExpired(view);
+
+                bool humanControl = own.Control != null && !own.Control.ControlledByComputer;
+                bool canInteract = !view.Paused &&
+                                   !AnimationsSuspended &&
+                                   UiInputLifecycle.Instance.AcceptingInput &&
+                                   humanControl &&
+                                   !HasPendingControl() &&
+                                   _interactionState.Pending == null &&
+                                   !decisionExpired;
+
+                uint? selectedTileId = beamSwapOpen
+                    ? _selectedBeamHandTile
+                    : (canInteract && !tileMarkOpen ? SelectedHandEntity() : null);
+
+                bool IsTileEnabled(uint tileId)
+                {
+                    if (!canInteract) return false;
+                    if (tileMarkOpen)
+                    {
+                        var mark = own.Cheat?.TileMark;
+                        if (mark == null || mark.SelectableTileIds.Count == 0) return false;
+                        for (int k = 0; k < mark.SelectableTileIds.Count; k++)
+                        {
+                            if (mark.SelectableTileIds[k] == tileId) return true;
+                        }
+                        return false;
+                    }
+                    if (beamSwapOpen)
+                    {
+                        return own.Cheat?.BeamSwap != null;
+                    }
+                    return IsConfirmedDiscardCandidate(tileId);
+                }
+
+                bool IsTileMarkedForDisplay(uint tileId)
+                {
+                    if (own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId))
+                        return true;
+                    return tileMarkOpen && _tileMarkSelectedTiles.Contains(tileId);
+                }
+
+                state.HandDisabled.Clear();
+                state.HandMarked.Clear();
+                for (int i = 0; i < _displayedClosedTiles.Count; i++)
+                {
+                    uint tileId = _displayedClosedTiles[i];
+                    if (selectedTileId.HasValue && selectedTileId.Value == tileId)
+                    {
+                        state.Selected = i;
+                    }
+                    state.HandDisabled.Add(!IsTileEnabled(tileId));
+                    state.HandMarked.Add(IsTileMarkedForDisplay(tileId));
+                }
+
+                if (own.DrawnTileId.HasValue)
+                {
+                    uint drawnId = own.DrawnTileId.Value;
+                    if (selectedTileId.HasValue && selectedTileId.Value == drawnId)
+                    {
+                        state.Selected = _displayedClosedTiles.Count;
+                    }
+                    state.DrawnDisabled = !IsTileEnabled(drawnId);
+                    state.DrawnMarked = IsTileMarkedForDisplay(drawnId);
+                }
+                else
+                {
+                    state.DrawnDisabled = false;
+                    state.DrawnMarked = false;
+                }
+            }
+
+            _v3TableView.ApplyState(state);
+        }
+
         private void RenderOwnHand(PlayerTableViewState view)
         {
             bool hasPrivateHand = view.Identity.IsPrivateAuthorized && view.Own != null;
+
+            if (IsV3TableActive)
+            {
+                HideLegacyOwnHand();
+                if (!hasPrivateHand)
+                {
+                    ScrubPrivateDisplay();
+                }
+                else
+                {
+                    UpdateDisplayedClosedTiles(view);
+                }
+                SyncV3TableState(view);
+                return;
+            }
 
             if (_ownHandPanelRoot != null)
             {
@@ -1201,11 +1442,7 @@ namespace Mahjong.Unity.Table
             }
 
             var own = view.Own!;
-            _displayedClosedTiles.Clear();
-            for (int i = 0; i < own.ClosedTiles.Count; i++)
-                _displayedClosedTiles.Add(own.ClosedTiles[i]);
-            if (LocalLiteRunContext.Enabled && _autoSortHand)
-                _displayedClosedTiles.Sort();
+            UpdateDisplayedClosedTiles(view);
             var closed = _displayedClosedTiles;
             uint? selectedTileId = SelectedHandEntity();
 
@@ -1383,6 +1620,41 @@ namespace Mahjong.Unity.Table
             SetButtonActive(_ronButton, canRon);
             SetButtonActive(_passButton, canPass);
             SetButtonActive(_cancelSelectionButton, _interactionState.Selection.HasSelection);
+            if (IsV3TableActive)
+            {
+                ReflowV3ActionButtons();
+            }
+        }
+
+        private static readonly Vector2[] V3ActionButtonSlots =
+        {
+            // Left and right open felt pockets strictly outside central bottom river [-156..+156],
+            // below Left/Right rivers (-127) and above lifted own hand (-204) across all aspect ratios.
+            new Vector2(194f, 0f),
+            new Vector2(-194f, 0f),
+            new Vector2(276f, 0f),
+            new Vector2(-276f, 0f),
+            new Vector2(358f, 0f),
+            new Vector2(-358f, 0f),
+            new Vector2(194f, -38f),
+            new Vector2(-194f, -38f),
+            new Vector2(276f, -38f)
+        };
+
+        private void ReflowV3ActionButtons()
+        {
+            if (!_v3OriginalGeometryCaptured) return;
+            int slotIdx = 0;
+            for (int i = 0; i < _origActionButtonRects.Count; i++)
+            {
+                Button? btn = _origActionButtonRects[i].Btn;
+                if (btn == null || !btn.gameObject.activeSelf) continue;
+                Vector2 pos = slotIdx < V3ActionButtonSlots.Length
+                    ? V3ActionButtonSlots[slotIdx]
+                    : new Vector2(-276f, -38f);
+                slotIdx++;
+                SetRect(btn.GetComponent<RectTransform>(), pos, new Vector2(76f, 36f));
+            }
         }
 
         private bool HasPendingControl()
@@ -1847,16 +2119,27 @@ namespace Mahjong.Unity.Table
 
         private void EnsureHandSortButton()
         {
-            if (!LocalLiteRunContext.Enabled || _handSortButton != null ||
-                _ownHandPanelRoot == null || _cancelSelectionButton == null) return;
-            _handSortButton = Instantiate(_cancelSelectionButton, _ownHandPanelRoot.transform);
+            if (!(LocalLiteRunContext.Enabled || _localLitePresentationRequested) ||
+                _handSortButton != null || _cancelSelectionButton == null) return;
+            _handSortButton = Instantiate(_cancelSelectionButton, transform);
             _handSortButton.name = "LocalLiteHandSortButton";
             _handSortButton.onClick.RemoveAllListeners();
             _handSortButton.onClick.AddListener(OnHandSortClicked);
             RectTransform rect = _handSortButton.GetComponent<RectTransform>();
             rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0.5f);
-            rect.anchoredPosition = new Vector2(535f, 0f);
-            rect.sizeDelta = new Vector2(100f, 54f);
+            rect.pivot = new Vector2(0.5f, 0.5f);
+            _origHandSortPos = new Vector2(535f, -290f);
+            _origHandSortSize = new Vector2(100f, 54f);
+            if (IsV3TableActive)
+            {
+                rect.anchoredPosition = new Vector2(-576f, -324f);
+                rect.sizeDelta = new Vector2(104f, 38f);
+            }
+            else
+            {
+                rect.anchoredPosition = _origHandSortPos;
+                rect.sizeDelta = _origHandSortSize;
+            }
             // The cancel template can already be disabled when the table binds before Start.
             SetButtonActive(_handSortButton, true);
             UpdateHandSortLabel();
@@ -1872,6 +2155,7 @@ namespace Mahjong.Unity.Table
                 PlayerPrefs.Save();
             }
             ResetLiteDoubleClick();
+            ClearArmedV3Slot();
             UpdateHandSortLabel();
             if (_latestView != null) RenderOwnHand(_latestView);
         }
@@ -1908,20 +2192,162 @@ namespace Mahjong.Unity.Table
             SetControlStatus(string.Empty);
         }
 
+        private void ClearArmedV3Slot()
+        {
+            _armedV3SlotIndex = -1;
+            _armedV3SlotTileId = 0;
+            _armedV3RoundId = null;
+            _armedV3DecisionId = null;
+            _armedV3ControlEpoch = null;
+            _armedV3TileMarkOpen = false;
+            _armedV3BeamSwapOpen = false;
+        }
+
+        private bool TryResolveV3SlotTileId(int slotIndex, out uint tileId)
+        {
+            tileId = 0;
+            if (_latestView?.Own == null) return false;
+            if (slotIndex >= 0 && slotIndex < _displayedClosedTiles.Count)
+            {
+                return TryGetDisplayedClosedTile(slotIndex, out tileId);
+            }
+            if (slotIndex == _displayedClosedTiles.Count && _latestView.Own.DrawnTileId.HasValue)
+            {
+                tileId = _latestView.Own.DrawnTileId.Value;
+                return true;
+            }
+            return false;
+        }
+
+        private void OnV3OwnTileSlotPointerDown(int slotIndex)
+        {
+            if (_latestView?.Own == null || !TryResolveV3SlotTileId(slotIndex, out uint tileId))
+            {
+                ClearArmedV3Slot();
+                return;
+            }
+
+            _armedV3SlotIndex = slotIndex;
+            _armedV3SlotTileId = tileId;
+            _armedV3RoundId = _latestView.Identity.RoundId;
+            _armedV3DecisionId = _latestView.Own.Decision?.DecisionId;
+            _armedV3ControlEpoch = _latestView.Own.Control?.ControlEpoch;
+            _armedV3TileMarkOpen = _tileMarkDialog != null && _tileMarkDialog.activeSelf;
+            _armedV3BeamSwapOpen = _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+        }
+
+        private void InvalidateArmedV3SlotIfContextChanged(PlayerTableViewState nextView)
+        {
+            if (_armedV3SlotIndex < 0) return;
+            if (nextView.Own == null ||
+                !nextView.Identity.IsPrivateAuthorized ||
+                !string.Equals(_armedV3RoundId, nextView.Identity.RoundId, StringComparison.Ordinal) ||
+                !string.Equals(_armedV3DecisionId, nextView.Own.Decision?.DecisionId, StringComparison.Ordinal) ||
+                _armedV3ControlEpoch != nextView.Own.Control?.ControlEpoch)
+            {
+                ClearArmedV3Slot();
+                UiInputLifecycle.Instance.CancelArm();
+                return;
+            }
+
+            var nextDisplayed = new List<uint>(nextView.Own.ClosedTiles.Count);
+            PlayerTableV3Mapper.BuildDisplayedClosedTiles(nextView.Own, IsHandSortEnabled, nextDisplayed);
+            bool sameTile = false;
+            if (_armedV3SlotIndex >= 0 && _armedV3SlotIndex < nextDisplayed.Count)
+            {
+                sameTile = nextDisplayed[_armedV3SlotIndex] == _armedV3SlotTileId;
+            }
+            else if (_armedV3SlotIndex == nextDisplayed.Count && nextView.Own.DrawnTileId.HasValue)
+            {
+                sameTile = nextView.Own.DrawnTileId.Value == _armedV3SlotTileId;
+            }
+
+            if (!sameTile)
+            {
+                ClearArmedV3Slot();
+                UiInputLifecycle.Instance.CancelArm();
+            }
+        }
+
+        public void OnV3OwnTileSlotClicked(int slotIndex)
+        {
+            if (_v3TableView == null || !ConsumeInputLifecycle(_v3TableView.GetOwnSlotObject(slotIndex))) return;
+            if (_latestView == null || _latestView.Own == null)
+            {
+                ClearArmedV3Slot();
+                return;
+            }
+
+            if (!TryResolveV3SlotTileId(slotIndex, out uint tileId))
+            {
+                ClearArmedV3Slot();
+                return;
+            }
+
+            if (_armedV3SlotIndex >= 0)
+            {
+                bool tileMarkOpen = _tileMarkDialog != null && _tileMarkDialog.activeSelf;
+                bool beamSwapOpen = _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+                bool samePress = _armedV3SlotIndex == slotIndex &&
+                                 _armedV3SlotTileId == tileId &&
+                                 string.Equals(_armedV3RoundId, _latestView.Identity.RoundId, StringComparison.Ordinal) &&
+                                 string.Equals(_armedV3DecisionId, _latestView.Own.Decision?.DecisionId, StringComparison.Ordinal) &&
+                                 _armedV3ControlEpoch == _latestView.Own.Control?.ControlEpoch &&
+                                 _armedV3TileMarkOpen == tileMarkOpen &&
+                                 _armedV3BeamSwapOpen == beamSwapOpen;
+                ClearArmedV3Slot();
+                if (!samePress)
+                {
+                    ResetLiteDoubleClick();
+                    RenderOwnHand(_latestView);
+                    UpdateStatusText("牌局或槽位已更新，请重新点击目标牌");
+                    return;
+                }
+            }
+
+            HandleOwnHandTileClicked(tileId);
+        }
+
         public void OnHandTileClicked(int index)
         {
             if (index < 0 || index >= _handTileButtons.Length ||
                 !ConsumeInputLifecycle(_handTileButtons[index]?.gameObject)) return;
             if (_latestView == null || _latestView.Own == null) return;
             if (!TryGetDisplayedClosedTile(index, out uint tileId)) return;
+            HandleOwnHandTileClicked(tileId);
+        }
+
+        private bool CanToggleTileMarkTile(PlayerOwnState own, uint tileId)
+        {
+            if (own.Control != null && own.Control.ControlledByComputer) return false;
+            if (IsCurrentDecisionExpired(_latestView) || _interactionState.Pending != null) return false;
+            var mark = own.Cheat?.TileMark;
+            if (mark == null || mark.SelectableTileIds.Count == 0) return false;
+            for (int i = 0; i < mark.SelectableTileIds.Count; i++)
+            {
+                if (mark.SelectableTileIds[i] == tileId) return true;
+            }
+            return false;
+        }
+
+        private void HandleOwnHandTileClicked(uint tileId)
+        {
+            if (_latestView == null || _latestView.Own == null) return;
 
             if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
             {
                 ResetLiteDoubleClick();
+                if (!CanToggleTileMarkTile(_latestView.Own, tileId))
+                {
+                    UpdateStatusText("该牌不在当前可落汗候选中");
+                    RenderOwnHand(_latestView);
+                    return;
+                }
                 _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
                 _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
                 _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
                 ToggleTileMarkTile(tileId);
+                RenderOwnHand(_latestView);
                 return;
             }
 
@@ -1930,6 +2356,7 @@ namespace Mahjong.Unity.Table
                 ResetLiteDoubleClick();
                 _selectedBeamHandTile = tileId;
                 UpdateBeamSwapStatus();
+                RenderOwnHand(_latestView);
                 return;
             }
 
@@ -1938,6 +2365,11 @@ namespace Mahjong.Unity.Table
                 RenderOwnHand(_latestView);
                 RenderActionButtons(_latestView);
                 MaybeSubmitLiteDoubleClick(tileId);
+            }
+            else
+            {
+                RenderOwnHand(_latestView);
+                RenderActionButtons(_latestView);
             }
         }
 
@@ -2000,32 +2432,7 @@ namespace Mahjong.Unity.Table
             if (!ConsumeInputLifecycle(_drawnTileButton?.gameObject)) return;
             if (_latestView == null || _latestView.Own == null || !_latestView.Own.DrawnTileId.HasValue) return;
 
-            uint tileId = _latestView.Own.DrawnTileId.Value;
-
-            if (_tileMarkDialog != null && _tileMarkDialog.activeSelf)
-            {
-                ResetLiteDoubleClick();
-                _tileMarkSelectionRoundId = _latestView.Identity.RoundId;
-                _tileMarkSelectionDecisionId = _latestView.Own.Decision?.DecisionId;
-                _tileMarkSelectionEpoch = _latestView.Own.Decision?.ControlEpoch;
-                ToggleTileMarkTile(tileId);
-                return;
-            }
-
-            if (_beamSwapDialog != null && _beamSwapDialog.activeSelf)
-            {
-                ResetLiteDoubleClick();
-                _selectedBeamHandTile = tileId;
-                UpdateBeamSwapStatus();
-                return;
-            }
-
-            if (TrySelectConfirmedDiscardTile(tileId))
-            {
-                RenderOwnHand(_latestView);
-                RenderActionButtons(_latestView);
-                MaybeSubmitLiteDoubleClick(tileId);
-            }
+            HandleOwnHandTileClicked(_latestView.Own.DrawnTileId.Value);
         }
 
         private void MaybeSubmitLiteDoubleClick(uint tileId)
@@ -2093,6 +2500,9 @@ namespace Mahjong.Unity.Table
             }
             else
             {
+                _interactionState.ClearSelection();
+                ResetLiteDoubleClick();
+                RefreshInteractionUi(_latestView);
                 UpdateStatusText($"打牌无法提交: {FormatRejection(outcome.Code)}");
             }
         }
@@ -2268,6 +2678,7 @@ namespace Mahjong.Unity.Table
             _tileMarkSelectionEpoch = _latestView?.Own?.Decision?.ControlEpoch;
             if (_tileMarkDialog != null) _tileMarkDialog.SetActive(true);
             UpdateTileMarkStatus();
+            if (_latestView != null) RenderOwnHand(_latestView);
         }
 
         public void CloseTileMarkDialog()
@@ -2277,6 +2688,7 @@ namespace Mahjong.Unity.Table
             _tileMarkSelectionDecisionId = null;
             _tileMarkSelectionEpoch = null;
             if (_tileMarkDialog != null) _tileMarkDialog.SetActive(false);
+            if (_latestView != null) RenderOwnHand(_latestView);
         }
 
         private void ToggleTileMarkTile(uint tileId)
@@ -2652,6 +3064,7 @@ namespace Mahjong.Unity.Table
 
             if (_beamSwapDialog != null) _beamSwapDialog.SetActive(true);
             UpdateBeamSwapDialog(beam);
+            if (_latestView != null) RenderOwnHand(_latestView);
         }
 
         public void CloseBeamSwapDialog()
@@ -2660,6 +3073,7 @@ namespace Mahjong.Unity.Table
             _currentBeamOfferId = null;
             _selectedBeamHandTile = null;
             _selectedBeamCandidate = null;
+            if (_latestView != null) RenderOwnHand(_latestView);
         }
 
         private void UpdateBeamSwapDialog(PlayerBeamSwapState? beam)
@@ -3043,6 +3457,7 @@ namespace Mahjong.Unity.Table
 
             var command = intent.Command;
             UpdateStatusText($"已提交: {opName} (等待权威确认)...");
+            RefreshInteractionUi(_latestView);
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             CommandSubmission submission;
@@ -3096,7 +3511,7 @@ namespace Mahjong.Unity.Table
                 UpdateStatusText($"操作被服务器拒绝: {opName}");
             }
 
-            RenderControl(_latestView);
+            RefreshInteractionUi(_latestView);
         }
 
         private bool IsPendingRequest(string requestId)
@@ -3117,7 +3532,7 @@ namespace Mahjong.Unity.Table
             UpdateStatusText(status);
             if (_latestView != null)
             {
-                RenderControl(_latestView);
+                RefreshInteractionUi(_latestView);
             }
         }
 
@@ -3132,7 +3547,7 @@ namespace Mahjong.Unity.Table
             UpdateStatusText(status);
             if (_latestView != null)
             {
-                RenderControl(_latestView);
+                RefreshInteractionUi(_latestView);
             }
         }
 
@@ -3410,7 +3825,92 @@ namespace Mahjong.Unity.Table
             _tileMarkSelectionEpoch = null;
             _tileMarkSelectionDecisionId = null;
             _tileMarkSelectionRoundId = null;
+            ClearArmedV3Slot();
             if (_ownHandPanelRoot != null) _ownHandPanelRoot.SetActive(false);
+            _v3TableView?.ClearOwnHand();
+        }
+
+        private void UpdatePublicSeatSplitDrawHints(
+            bool isBaseline,
+            PlayerTableViewState? previous,
+            PlayerTableViewState current,
+            ClientVisibleEventMapping? mapping)
+        {
+            if (isBaseline || !current.Board.HasData)
+            {
+                for (int s = 0; s < 4; s++) _publicSeatSplitDrawHints[s] = null;
+                return;
+            }
+
+            if (mapping != null && mapping.AnimatedEvents != null && mapping.AnimatedEvents.Count > 0)
+            {
+                for (int i = 0; i < mapping.AnimatedEvents.Count; i++)
+                {
+                    ConfirmedVisibleEvent ev = mapping.AnimatedEvents[i];
+                    int s = ev.Seat;
+                    if (s < 0 || s > 3) continue;
+
+                    if (ev.Kind == ConfirmedVisibleEventKind.TileDrawn || ev.Kind == ConfirmedVisibleEventKind.RinshanDraw)
+                    {
+                        _publicSeatSplitDrawHints[s] = true;
+                    }
+                    else if (ev.Kind == ConfirmedVisibleEventKind.TileDiscarded ||
+                             ev.Kind == ConfirmedVisibleEventKind.ChiDeclared ||
+                             ev.Kind == ConfirmedVisibleEventKind.PonDeclared ||
+                             ev.Kind == ConfirmedVisibleEventKind.KanDeclared ||
+                             ev.Kind == ConfirmedVisibleEventKind.TileDealt)
+                    {
+                        _publicSeatSplitDrawHints[s] = false;
+                    }
+                }
+                return;
+            }
+
+            if (previous == null || !previous.Board.HasData) return;
+
+            bool wallDecreased = current.Board.WallRemaining < previous.Board.WallRemaining;
+            for (int s = 0; s < 4; s++)
+            {
+                PlayerSeatState? prevSeat = previous.Seat(s);
+                PlayerSeatState? currSeat = current.Seat(s);
+                if (prevSeat == null || currSeat == null || !prevSeat.HasPublicData || !currSeat.HasPublicData)
+                {
+                    continue;
+                }
+
+                if (currSeat.Discards.Count > prevSeat.Discards.Count)
+                {
+                    _publicSeatSplitDrawHints[s] = false;
+                    continue;
+                }
+
+                bool newMeld = currSeat.Melds.Count > prevSeat.Melds.Count;
+                if (newMeld)
+                {
+                    PlayerMeldKind newestKind = currSeat.Melds[currSeat.Melds.Count - 1].Kind;
+                    if (newestKind == PlayerMeldKind.Chi || newestKind == PlayerMeldKind.Pon)
+                    {
+                        _publicSeatSplitDrawHints[s] = false;
+                    }
+                    else if (wallDecreased && currSeat.HandCount.HasValue && currSeat.HandCount.Value % 3 == 2)
+                    {
+                        _publicSeatSplitDrawHints[s] = true;
+                    }
+                    else
+                    {
+                        _publicSeatSplitDrawHints[s] = false;
+                    }
+                    continue;
+                }
+
+                if (wallDecreased &&
+                    prevSeat.HandCount.HasValue &&
+                    currSeat.HandCount.HasValue &&
+                    currSeat.HandCount.Value == prevSeat.HandCount.Value + 1)
+                {
+                    _publicSeatSplitDrawHints[s] = true;
+                }
+            }
         }
 
         public void ClearAll()
@@ -3436,6 +3936,8 @@ namespace Mahjong.Unity.Table
             _currentSleeveOfferId = null;
             _presentedActionOptions.Clear();
             _lastDecisionId = null;
+            _renderedDecisionExpiredDecisionId = null;
+            for (int s = 0; s < 4; s++) _publicSeatSplitDrawHints[s] = null;
             _lastControlEpoch = null;
             _lastRoundId = null;
             _sleeveBeforeDraw = false;
@@ -3487,8 +3989,11 @@ namespace Mahjong.Unity.Table
                 TMP_FontAsset? font = _roundStatusText != null
                     ? _roundStatusText.font
                     : _sessionInfoText != null ? _sessionInfoText.font : null;
-                _v3TableView.Initialize(_v3Resources, font, renderOwnHand: false);
+                _v3TableView.Initialize(_v3Resources, font, renderOwnHand: true);
+                _v3TableView.OwnTileSlotClicked += OnV3OwnTileSlotClicked;
+                _v3TableView.OwnTileSlotPointerDown += OnV3OwnTileSlotPointerDown;
             }
+            EnsureHandSortButton();
 
             if (_uiModeToggleButton == null)
             {
@@ -3515,18 +4020,35 @@ namespace Mahjong.Unity.Table
         {
             if (_v3OriginalGeometryCaptured) return;
             _v3OriginalGeometryCaptured = true;
-            CaptureRect(_sessionInfoText?.rectTransform, out _origSessionPos, out _origSessionSize);
+            CaptureRectAndAnchors(_sessionInfoText?.rectTransform, out _origSessionPos, out _origSessionSize, out _origSessionAnchors);
             CaptureRect(_turnCountdownText?.rectTransform, out _origCountdownPos, out _origCountdownSize);
             CaptureRect(_doraIndicatorsText?.rectTransform, out _origDoraPos, out _origDoraSize);
             CaptureRect(_lastDiscardText?.rectTransform, out _origLastDiscardPos, out _origLastDiscardSize);
-            CaptureRect(_controlStatusText?.rectTransform, out _origControlStatusPos, out _origControlStatusSize);
-            CaptureRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, out _origReleaseControlPos, out _origReleaseControlSize);
-            CaptureRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, out _origClaimControlPos, out _origClaimControlSize);
+            CaptureRectAndAnchors(_controlStatusText?.rectTransform, out _origControlStatusPos, out _origControlStatusSize, out _origControlStatusAnchors);
+            CaptureRectAndAnchors(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, out _origReleaseControlPos, out _origReleaseControlSize, out _origReleaseControlAnchors);
+            CaptureRectAndAnchors(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, out _origClaimControlPos, out _origClaimControlSize, out _origClaimControlAnchors);
             CaptureRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, out _origCheatPanelPos, out _origCheatPanelSize);
             CaptureRect(_cheatPointsText?.rectTransform, out _origCheatPointsPos, out _origCheatPointsSize);
             CaptureRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, out _origTileMarkPos, out _origTileMarkSize);
             CaptureRect(_sleeveBloomButton != null ? _sleeveBloomButton.GetComponent<RectTransform>() : null, out _origSleeveBloomPos, out _origSleeveBloomSize);
             CaptureRect(_beamSwapButton != null ? _beamSwapButton.GetComponent<RectTransform>() : null, out _origBeamSwapPos, out _origBeamSwapSize);
+            CaptureRect(_actionPanelRoot != null ? _actionPanelRoot.GetComponent<RectTransform>() : null, out _origActionPanelPos, out _origActionPanelSize);
+            Image? actionPanelBg = _actionPanelRoot != null ? _actionPanelRoot.GetComponent<Image>() : null;
+            _origActionPanelRaycastTarget = actionPanelBg == null || actionPanelBg.raycastTarget;
+            _origActionButtonRects.Clear();
+            Button?[] actionBtns =
+            {
+                _discardButton, _riichiButton, _kanButton, _chiButton, _ponButton,
+                _tsumoButton, _ronButton, _passButton, _cancelSelectionButton
+            };
+            for (int i = 0; i < actionBtns.Length; i++)
+            {
+                Button? b = actionBtns[i];
+                CaptureRect(b != null ? b.GetComponent<RectTransform>() : null, out Vector2 bPos, out Vector2 bSize);
+                _origActionButtonRects.Add((b, bPos, bSize));
+            }
+            CaptureRect(_statusBannerText?.rectTransform, out _origStatusBannerPos, out _origStatusBannerSize);
+            CaptureRect(_animationBannerText?.rectTransform, out _origAnimationBannerPos, out _origAnimationBannerSize);
             Transform? bg = transform.parent?.parent?.Find("Background");
             _canvasBackgroundImage = bg != null ? bg.GetComponent<Image>() : null;
             if (_canvasBackgroundImage != null) _origCanvasBackgroundColor = _canvasBackgroundImage.color;
@@ -3554,6 +4076,7 @@ namespace Mahjong.Unity.Table
             if (_v3TableView != null)
             {
                 _v3TableView.gameObject.SetActive(useV3);
+                _v3TableView.SetRenderOwnHand(useV3);
             }
 
             if (_uiModeToggleButton != null)
@@ -3562,8 +4085,14 @@ namespace Mahjong.Unity.Table
                 SetActionLabel(_uiModeToggleButton, useV3 ? "原版桌面" : "新版牌桌");
             }
 
+            if (_handSortButton != null)
+            {
+                _handSortButton.gameObject.SetActive(liteActive);
+            }
+
             if (_roundStatusText != null) _roundStatusText.gameObject.SetActive(!useV3);
             if (_wallRemainingText != null) _wallRemainingText.gameObject.SetActive(!useV3);
+            if (useV3) HideLegacyOwnHand();
 
             if (_seatViews != null)
             {
@@ -3580,13 +4109,24 @@ namespace Mahjong.Unity.Table
             {
                 if (useV3)
                 {
-                    SetRect(_sessionInfoText?.rectTransform, new Vector2(-430f, 340f), new Vector2(380f, 26f));
-                    SetRect(_doraIndicatorsText?.rectTransform, new Vector2(-430f, 312f), new Vector2(380f, 22f));
-                    SetRect(_turnCountdownText?.rectTransform, new Vector2(445f, 340f), new Vector2(350f, 26f));
-                    SetRect(_lastDiscardText?.rectTransform, new Vector2(445f, 312f), new Vector2(350f, 22f));
-                    SetRect(_controlStatusText?.rectTransform, new Vector2(562f, 278f), new Vector2(132f, 22f));
-                    SetRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, new Vector2(562f, 244f), new Vector2(132f, 32f));
-                    SetRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, new Vector2(562f, 206f), new Vector2(132f, 32f));
+                    SetAnchoredRect(_sessionInfoText?.rectTransform, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(108f, -16f), new Vector2(200f, 22f));
+                    ConfigureBannerTypography(_sessionInfoText, compact: true, 9f, 14f);
+                    // Upper-left open felt space (below TopWall/TopMeld, right of LeftWall, left of TopRiver).
+                    SetRect(_doraIndicatorsText?.rectTransform, new Vector2(-285f, 254f), new Vector2(220f, 22f));
+                    SetRect(_statusBannerText?.rectTransform, new Vector2(-285f, 226f), new Vector2(220f, 24f));
+                    SetRect(_animationBannerText?.rectTransform, new Vector2(-285f, 198f), new Vector2(220f, 24f));
+                    ConfigureBannerTypography(_doraIndicatorsText, compact: true);
+                    ConfigureBannerTypography(_statusBannerText, compact: true);
+                    ConfigureBannerTypography(_animationBannerText, compact: true);
+                    // Upper-right open felt space (right of TopRiver, left of RightMeld, above RightRiver).
+                    SetRect(_turnCountdownText?.rectTransform, new Vector2(225f, 240f), new Vector2(220f, 24f));
+                    SetRect(_lastDiscardText?.rectTransform, new Vector2(225f, 212f), new Vector2(220f, 22f));
+                    ConfigureBannerTypography(_turnCountdownText, compact: true, 10f, 15f);
+                    ConfigureBannerTypography(_lastDiscardText, compact: true);
+                    // Far upper-right corner (right of RightMeld, above RightWall) across all aspect ratios.
+                    SetAnchoredRect(_controlStatusText?.rectTransform, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -24f), new Vector2(112f, 22f));
+                    SetAnchoredRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -58f), new Vector2(112f, 32f));
+                    SetAnchoredRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -96f), new Vector2(112f, 32f));
                     SetRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, new Vector2(532f, -219f), new Vector2(204f, 46f));
                     SetRect(_cheatPointsText?.rectTransform, new Vector2(0f, 12f), new Vector2(196f, 18f));
                     SetRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, new Vector2(-64f, -11f), new Vector2(56f, 22f));
@@ -3595,17 +4135,30 @@ namespace Mahjong.Unity.Table
                     SetCompactButtonTypography(_tileMarkButton, true);
                     SetCompactButtonTypography(_sleeveBloomButton, true);
                     SetCompactButtonTypography(_beamSwapButton, true);
+                    SetRect(_actionPanelRoot != null ? _actionPanelRoot.GetComponent<RectTransform>() : null, new Vector2(0f, -152f), _origActionPanelSize);
+                    Image? v3PanelImg = _actionPanelRoot != null ? _actionPanelRoot.GetComponent<Image>() : null;
+                    if (v3PanelImg != null) v3PanelImg.raycastTarget = false;
+                    ReflowV3ActionButtons();
+                    SetRect(_handSortButton != null ? _handSortButton.GetComponent<RectTransform>() : null, new Vector2(-576f, -324f), new Vector2(104f, 38f));
                     if (_canvasBackgroundImage != null) _canvasBackgroundImage.color = new Color32(10, 22, 34, 255);
                 }
                 else
                 {
-                    SetRect(_sessionInfoText?.rectTransform, _origSessionPos, _origSessionSize);
+                    SetAnchoredRect(_sessionInfoText?.rectTransform, new Vector2(_origSessionAnchors.x, _origSessionAnchors.y), new Vector2(_origSessionAnchors.z, _origSessionAnchors.w), _origSessionPos, _origSessionSize);
+                    ConfigureBannerTypography(_sessionInfoText, compact: false);
                     SetRect(_doraIndicatorsText?.rectTransform, _origDoraPos, _origDoraSize);
+                    ConfigureBannerTypography(_doraIndicatorsText, compact: false);
+                    SetRect(_statusBannerText?.rectTransform, _origStatusBannerPos, _origStatusBannerSize);
+                    SetRect(_animationBannerText?.rectTransform, _origAnimationBannerPos, _origAnimationBannerSize);
+                    ConfigureBannerTypography(_statusBannerText, compact: false);
+                    ConfigureBannerTypography(_animationBannerText, compact: false);
                     SetRect(_turnCountdownText?.rectTransform, _origCountdownPos, _origCountdownSize);
                     SetRect(_lastDiscardText?.rectTransform, _origLastDiscardPos, _origLastDiscardSize);
-                    SetRect(_controlStatusText?.rectTransform, _origControlStatusPos, _origControlStatusSize);
-                    SetRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, _origReleaseControlPos, _origReleaseControlSize);
-                    SetRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, _origClaimControlPos, _origClaimControlSize);
+                    ConfigureBannerTypography(_turnCountdownText, compact: false);
+                    ConfigureBannerTypography(_lastDiscardText, compact: false);
+                    SetAnchoredRect(_controlStatusText?.rectTransform, new Vector2(_origControlStatusAnchors.x, _origControlStatusAnchors.y), new Vector2(_origControlStatusAnchors.z, _origControlStatusAnchors.w), _origControlStatusPos, _origControlStatusSize);
+                    SetAnchoredRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, new Vector2(_origReleaseControlAnchors.x, _origReleaseControlAnchors.y), new Vector2(_origReleaseControlAnchors.z, _origReleaseControlAnchors.w), _origReleaseControlPos, _origReleaseControlSize);
+                    SetAnchoredRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, new Vector2(_origClaimControlAnchors.x, _origClaimControlAnchors.y), new Vector2(_origClaimControlAnchors.z, _origClaimControlAnchors.w), _origClaimControlPos, _origClaimControlSize);
                     SetRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, _origCheatPanelPos, _origCheatPanelSize);
                     SetRect(_cheatPointsText?.rectTransform, _origCheatPointsPos, _origCheatPointsSize);
                     SetRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, _origTileMarkPos, _origTileMarkSize);
@@ -3614,8 +4167,30 @@ namespace Mahjong.Unity.Table
                     SetCompactButtonTypography(_tileMarkButton, false);
                     SetCompactButtonTypography(_sleeveBloomButton, false);
                     SetCompactButtonTypography(_beamSwapButton, false);
+                    SetRect(_actionPanelRoot != null ? _actionPanelRoot.GetComponent<RectTransform>() : null, _origActionPanelPos, _origActionPanelSize);
+                    Image? origPanelImg = _actionPanelRoot != null ? _actionPanelRoot.GetComponent<Image>() : null;
+                    if (origPanelImg != null) origPanelImg.raycastTarget = _origActionPanelRaycastTarget;
+                    for (int i = 0; i < _origActionButtonRects.Count; i++)
+                    {
+                        var item = _origActionButtonRects[i];
+                        SetRect(item.Btn != null ? item.Btn.GetComponent<RectTransform>() : null, item.Pos, item.Size);
+                    }
+                    SetRect(_handSortButton != null ? _handSortButton.GetComponent<RectTransform>() : null, _origHandSortPos, _origHandSortSize);
                     if (_canvasBackgroundImage != null) _canvasBackgroundImage.color = _origCanvasBackgroundColor;
                 }
+            }
+        }
+
+        private static void ConfigureBannerTypography(TextMeshProUGUI? label, bool compact, float minSize = 11f, float maxSize = 16f)
+        {
+            if (label == null) return;
+            label.enableAutoSizing = compact;
+            if (compact)
+            {
+                label.fontSizeMin = minSize;
+                label.fontSizeMax = maxSize;
+                // Truncate avoids TMP missing-glyph warning spam when NotoSansSC-Regular SDF lacks U+2026 Ellipsis.
+                label.overflowMode = TextOverflowModes.Truncate;
             }
         }
 
@@ -3648,6 +4223,23 @@ namespace Mahjong.Unity.Table
         private static void SetRect(RectTransform? rt, Vector2 pos, Vector2 size)
         {
             if (rt == null) return;
+            rt.anchoredPosition = pos;
+            rt.sizeDelta = size;
+        }
+
+        private static void CaptureRectAndAnchors(RectTransform? rt, out Vector2 pos, out Vector2 size, out Vector4 anchors)
+        {
+            CaptureRect(rt, out pos, out size);
+            anchors = rt != null
+                ? new Vector4(rt.anchorMin.x, rt.anchorMin.y, rt.anchorMax.x, rt.anchorMax.y)
+                : new Vector4(0.5f, 0.5f, 0.5f, 0.5f);
+        }
+
+        private static void SetAnchoredRect(RectTransform? rt, Vector2 anchorMin, Vector2 anchorMax, Vector2 pos, Vector2 size)
+        {
+            if (rt == null) return;
+            rt.anchorMin = anchorMin;
+            rt.anchorMax = anchorMax;
             rt.anchoredPosition = pos;
             rt.sizeDelta = size;
         }
