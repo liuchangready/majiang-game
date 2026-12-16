@@ -30,6 +30,7 @@ namespace Mahjong.Unity.UI
         }
 
         public static bool Enabled { get; private set; }
+        public static bool UseLegacyTableUi { get; set; }
         public static string? RunRoot { get; private set; }
         public static string CurrentCaseId { get; private set; } = "random";
         public static string CurrentStage { get; private set; } = "boot";
@@ -43,6 +44,7 @@ namespace Mahjong.Unity.UI
         {
             Application.logMessageReceived -= CapturePublicDiagnostic;
             Enabled = false;
+            UseLegacyTableUi = false;
             RunRoot = null;
             CurrentCaseId = "random";
             CurrentStage = "boot";

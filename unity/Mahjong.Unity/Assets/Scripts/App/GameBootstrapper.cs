@@ -12,6 +12,7 @@ using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Unity.Table;
 using Mahjong.Unity.UI;
+using Mahjong.Unity.UI.Prototype;
 using Mahjong.Unity.UI.Session;
 
 namespace Mahjong.Unity.App
@@ -923,6 +924,40 @@ namespace Mahjong.Unity.App
                 rounds.Add(round);
                 scopes.Add(scope);
                 generations.Add(coordinator.Generation);
+
+                if (i == 0)
+                {
+                    yield return null;
+                    Canvas.ForceUpdateCanvases();
+                    TablePresenter? presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                    V3TableResources themeResources = V3TableThemeLoader.Load();
+                    V3TableView? v3View = presenter?.V3TableView;
+                    if (presenter == null ||
+                        !presenter.IsV3TableActive ||
+                        v3View == null ||
+                        v3View.FeltImage?.sprite == null ||
+                        !themeResources.HasAllFaceSprites ||
+                        v3View.Graphic == null ||
+                        v3View.Graphic.mainTexture == Texture2D.whiteTexture ||
+                        string.IsNullOrEmpty(v3View.RoundLabelText) ||
+                        v3View.RoundLabelText == "-")
+                    {
+                        failure = "LITE_V3_TABLE_VERIFY_FAILED";
+                        break;
+                    }
+                    string roundText = v3View.RoundLabelText;
+                    string texName = v3View.Graphic.mainTexture.name;
+                    presenter.SetUseV3Table(false);
+                    bool legacyWorked = !presenter.IsV3TableActive;
+                    presenter.SetUseV3Table(true);
+                    bool v3Restored = presenter.IsV3TableActive;
+                    if (!legacyWorked || !v3Restored)
+                    {
+                        failure = "LITE_V3_TOGGLE_VERIFY_FAILED";
+                        break;
+                    }
+                    Debug.Log($"PLAYER_V3_TABLE_VERIFIED round={roundText} faces=37 felt={v3View.FeltImage.sprite.name} tex={texName} toggle=ok");
+                }
 
                 // Bind one real client command to the fixed dealer-tsumo fixture
                 // in this same-package lifecycle run. This is automated Client
