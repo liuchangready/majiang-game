@@ -11,6 +11,7 @@ using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Contracts.Wire;
 using Mahjong.Unity.UI;
+using Mahjong.Unity.UI.Prototype;
 using Mahjong.Unity.UI.Session;
 
 namespace Mahjong.Unity.Table
@@ -54,6 +55,24 @@ namespace Mahjong.Unity.Table
         [SerializeField] private TextMeshProUGUI? _drawnTileText;
         [SerializeField] private GameObject? _drawnTileMarkBadge;
         private Button? _handSortButton;
+        private Button? _uiModeToggleButton;
+        private V3TableView? _v3TableView;
+        private V3TableResources? _v3Resources;
+        private bool _localLitePresentationRequested;
+        private bool _v3OriginalGeometryCaptured;
+        private Vector2 _origSessionPos, _origSessionSize;
+        private Vector2 _origCountdownPos, _origCountdownSize;
+        private Vector2 _origDoraPos, _origDoraSize;
+        private Vector2 _origLastDiscardPos, _origLastDiscardSize;
+        private Vector2 _origControlStatusPos, _origControlStatusSize;
+        private Vector2 _origReleaseControlPos, _origReleaseControlSize, _origClaimControlPos, _origClaimControlSize;
+        private Vector2 _origCheatPanelPos, _origCheatPanelSize;
+        private Vector2 _origCheatPointsPos, _origCheatPointsSize;
+        private Vector2 _origTileMarkPos, _origTileMarkSize;
+        private Vector2 _origSleeveBloomPos, _origSleeveBloomSize;
+        private Vector2 _origBeamSwapPos, _origBeamSwapSize;
+        private Image? _canvasBackgroundImage;
+        private Color _origCanvasBackgroundColor;
         private readonly List<uint> _displayedClosedTiles = new List<uint>();
         private bool _autoSortHand = true;
         private const string AutoSortHandPreferenceKey = "LocalLite.AutoSortHand";
@@ -188,6 +207,13 @@ namespace Mahjong.Unity.Table
         public PlayerTableViewState? LatestView => _latestView;
         public TableInteractionState InteractionState => _interactionState;
         public ConfirmedAnimationQueue AnimationQueue => _animationQueue;
+        public V3TableView? V3TableView => _v3TableView;
+        public Button? UiModeToggleButton => _uiModeToggleButton;
+        public bool IsV3TableActive =>
+            (LocalLiteRunContext.Enabled || _localLitePresentationRequested) &&
+            !LocalLiteRunContext.UseLegacyTableUi &&
+            _v3TableView != null &&
+            _v3TableView.gameObject.activeSelf;
 
         /// <summary>
         /// Last successfully mapped typed batch for diagnostics and directed
@@ -200,10 +226,26 @@ namespace Mahjong.Unity.Table
         {
             if (LocalLiteRunContext.Enabled && Application.platform == RuntimePlatform.WindowsPlayer)
                 _autoSortHand = PlayerPrefs.GetInt(AutoSortHandPreferenceKey, 1) != 0;
+            if (LocalLiteRunContext.Enabled &&
+                Array.IndexOf(Environment.GetCommandLineArgs(), "--legacy-table-ui") >= 0)
+            {
+                LocalLiteRunContext.UseLegacyTableUi = true;
+            }
             WireButtons();
             WireControlButtons();
             EnsureHandSortButton();
-            ResetAllViews();
+            if (LocalLiteRunContext.Enabled || _localLitePresentationRequested)
+            {
+                EnsureLocalLiteV3Setup();
+            }
+            if (_latestView != null)
+            {
+                RenderView(_latestView);
+            }
+            else
+            {
+                ResetAllViews();
+            }
         }
 
         private void Update()
@@ -274,6 +316,39 @@ namespace Mahjong.Unity.Table
             }
         }
 
+        public void ConfigureLocalLitePresentation(bool enabled)
+        {
+            _localLitePresentationRequested = enabled;
+            if (enabled)
+            {
+                EnsureLocalLiteV3Setup();
+            }
+            else
+            {
+                ApplyTableUiMode();
+            }
+        }
+
+        public void SetUseV3Table(bool useV3)
+        {
+            LocalLiteRunContext.UseLegacyTableUi = !useV3;
+            if (useV3 && (LocalLiteRunContext.Enabled || _localLitePresentationRequested))
+            {
+                EnsureLocalLiteV3Setup();
+            }
+            ApplyTableUiMode();
+            if (_latestView != null)
+            {
+                RenderView(_latestView);
+            }
+        }
+
+        public void OnToggleUiModeClicked()
+        {
+            if (_uiModeToggleButton == null || !ConsumeInputLifecycle(_uiModeToggleButton.gameObject)) return;
+            SetUseV3Table(LocalLiteRunContext.UseLegacyTableUi);
+        }
+
         public void Bind(
             ITableCommandSink? commandSink,
             IAppNavigation? navigation,
@@ -281,6 +356,11 @@ namespace Mahjong.Unity.Table
             Action? onOpenSettlement = null)
         {
             Unbind();
+
+            if (LocalLiteRunContext.Enabled || _localLitePresentationRequested)
+            {
+                EnsureLocalLiteV3Setup();
+            }
 
             _commandSink = commandSink;
             _navigation = navigation;
@@ -381,6 +461,8 @@ namespace Mahjong.Unity.Table
             ClearAll();
             if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
             if (_handSortButton != null) Destroy(_handSortButton.gameObject);
+            if (_uiModeToggleButton != null) Destroy(_uiModeToggleButton.gameObject);
+            if (_v3TableView != null) Destroy(_v3TableView.gameObject);
         }
 
         private void OnApplicationPause(bool paused)
@@ -1018,8 +1100,21 @@ namespace Mahjong.Unity.Table
 
         private void RenderView(PlayerTableViewState view)
         {
+            if ((LocalLiteRunContext.Enabled || _localLitePresentationRequested) && _v3TableView == null)
+            {
+                EnsureLocalLiteV3Setup();
+            }
+            ApplyTableUiMode();
+
             RenderHeader(view);
-            RenderSeats(view);
+            if (IsV3TableActive)
+            {
+                _v3TableView!.ApplyState(PlayerTableV3Mapper.Map(view, _v3Resources?.DefaultAppearance));
+            }
+            else
+            {
+                RenderSeats(view);
+            }
             RenderOwnHand(view);
             RenderActionButtons(view);
             RenderCheats(view);
@@ -1114,6 +1209,9 @@ namespace Mahjong.Unity.Table
             var closed = _displayedClosedTiles;
             uint? selectedTileId = SelectedHandEntity();
 
+            bool useV3HandCap = IsV3TableActive;
+            ResolveOwnTileEdgeColors(out Color v3BackYellow, out Color v3FrontWhite);
+
             for (int i = 0; i < _handTileButtons.Length; i++)
             {
                 var btn = _handTileButtons[i];
@@ -1127,7 +1225,10 @@ namespace Mahjong.Unity.Table
                     bool faceRendered = LocalLiteRunContext.Enabled && btn != null &&
                                         TileFaceSprites.Render(btn.transform, tileId,
                                             selectedTileId.HasValue && selectedTileId.Value == tileId,
-                                            acceptsPointer: true);
+                                            acceptsPointer: true,
+                                            renderV3StandingCap: useV3HandCap,
+                                            v3BackColor: v3BackYellow,
+                                            v3FrontColor: v3FrontWhite);
                     if (txt != null)
                     {
                         bool isSelected = selectedTileId.HasValue && selectedTileId.Value == tileId;
@@ -1143,7 +1244,11 @@ namespace Mahjong.Unity.Table
                 }
                 else
                 {
-                    if (btn != null) btn.gameObject.SetActive(false);
+                    if (btn != null)
+                    {
+                        TileFaceSprites.Hide(btn.transform);
+                        btn.gameObject.SetActive(false);
+                    }
                     if (badge != null) badge.SetActive(false);
                     if (txt != null) txt.text = string.Empty;
                 }
@@ -1159,7 +1264,10 @@ namespace Mahjong.Unity.Table
                     bool isMarked = own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId);
                     bool faceRendered = LocalLiteRunContext.Enabled &&
                                         TileFaceSprites.Render(_drawnTileButton.transform, tileId, isSelected,
-                                            acceptsPointer: true);
+                                            acceptsPointer: true,
+                                            renderV3StandingCap: useV3HandCap,
+                                            v3BackColor: v3BackYellow,
+                                            v3FrontColor: v3FrontWhite);
                     if (_drawnTileText != null)
                     {
                         string markStr = isMarked ? "★" : "";
@@ -1174,6 +1282,7 @@ namespace Mahjong.Unity.Table
                 }
                 else
                 {
+                    TileFaceSprites.Hide(_drawnTileButton.transform);
                     _drawnTileButton.gameObject.SetActive(false);
                     if (_drawnTileText != null) _drawnTileText.text = string.Empty;
                     if (_drawnTileMarkBadge != null) _drawnTileMarkBadge.SetActive(false);
@@ -3266,14 +3375,22 @@ namespace Mahjong.Unity.Table
             {
                 for (int i = 0; i < _handTileButtons.Length; i++)
                 {
-                    if (_handTileButtons[i] != null) _handTileButtons[i].gameObject.SetActive(false);
+                    if (_handTileButtons[i] != null)
+                    {
+                        TileFaceSprites.Hide(_handTileButtons[i].transform);
+                        _handTileButtons[i].gameObject.SetActive(false);
+                    }
                     if (_handTileMarkBadges != null && i < _handTileMarkBadges.Length && _handTileMarkBadges[i] != null)
                         _handTileMarkBadges[i].SetActive(false);
                     if (_handTileTexts != null && i < _handTileTexts.Length && _handTileTexts[i] != null)
                         _handTileTexts[i].text = string.Empty;
                 }
             }
-            if (_drawnTileButton != null) _drawnTileButton.gameObject.SetActive(false);
+            if (_drawnTileButton != null)
+            {
+                TileFaceSprites.Hide(_drawnTileButton.transform);
+                _drawnTileButton.gameObject.SetActive(false);
+            }
             if (_drawnTileText != null) _drawnTileText.text = string.Empty;
             if (_drawnTileMarkBadge != null) _drawnTileMarkBadge.SetActive(false);
 
@@ -3351,6 +3468,188 @@ namespace Mahjong.Unity.Table
             {
                 _seatViews[i]?.Clear();
             }
+            _v3TableView?.Clear();
+        }
+
+        private void EnsureLocalLiteV3Setup()
+        {
+            if (!(LocalLiteRunContext.Enabled || _localLitePresentationRequested)) return;
+
+            CaptureOriginalHeaderAndControlLayout();
+
+            if (_v3TableView == null)
+            {
+                _v3Resources ??= V3TableThemeLoader.Load();
+                var rootGo = new GameObject("V3TableRoot", typeof(RectTransform));
+                rootGo.transform.SetParent(transform, false);
+                rootGo.transform.SetAsFirstSibling();
+                _v3TableView = rootGo.AddComponent<V3TableView>();
+                TMP_FontAsset? font = _roundStatusText != null
+                    ? _roundStatusText.font
+                    : _sessionInfoText != null ? _sessionInfoText.font : null;
+                _v3TableView.Initialize(_v3Resources, font, renderOwnHand: false);
+            }
+
+            if (_uiModeToggleButton == null)
+            {
+                Button? template = _backButton != null ? _backButton : _cancelSelectionButton;
+                if (template != null)
+                {
+                    _uiModeToggleButton = Instantiate(template, transform);
+                    _uiModeToggleButton.name = "LocalLiteUiToggleButton";
+                    _uiModeToggleButton.onClick.RemoveAllListeners();
+                    _uiModeToggleButton.onClick.AddListener(OnToggleUiModeClicked);
+                    var rect = _uiModeToggleButton.GetComponent<RectTransform>();
+                    rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 0.5f);
+                    rect.pivot = new Vector2(0.5f, 0.5f);
+                    rect.anchoredPosition = new Vector2(-580f, 224f);
+                    rect.sizeDelta = new Vector2(90f, 34f);
+                    SetButtonActive(_uiModeToggleButton, true);
+                }
+            }
+
+            ApplyTableUiMode();
+        }
+
+        private void CaptureOriginalHeaderAndControlLayout()
+        {
+            if (_v3OriginalGeometryCaptured) return;
+            _v3OriginalGeometryCaptured = true;
+            CaptureRect(_sessionInfoText?.rectTransform, out _origSessionPos, out _origSessionSize);
+            CaptureRect(_turnCountdownText?.rectTransform, out _origCountdownPos, out _origCountdownSize);
+            CaptureRect(_doraIndicatorsText?.rectTransform, out _origDoraPos, out _origDoraSize);
+            CaptureRect(_lastDiscardText?.rectTransform, out _origLastDiscardPos, out _origLastDiscardSize);
+            CaptureRect(_controlStatusText?.rectTransform, out _origControlStatusPos, out _origControlStatusSize);
+            CaptureRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, out _origReleaseControlPos, out _origReleaseControlSize);
+            CaptureRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, out _origClaimControlPos, out _origClaimControlSize);
+            CaptureRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, out _origCheatPanelPos, out _origCheatPanelSize);
+            CaptureRect(_cheatPointsText?.rectTransform, out _origCheatPointsPos, out _origCheatPointsSize);
+            CaptureRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, out _origTileMarkPos, out _origTileMarkSize);
+            CaptureRect(_sleeveBloomButton != null ? _sleeveBloomButton.GetComponent<RectTransform>() : null, out _origSleeveBloomPos, out _origSleeveBloomSize);
+            CaptureRect(_beamSwapButton != null ? _beamSwapButton.GetComponent<RectTransform>() : null, out _origBeamSwapPos, out _origBeamSwapSize);
+            Transform? bg = transform.parent?.parent?.Find("Background");
+            _canvasBackgroundImage = bg != null ? bg.GetComponent<Image>() : null;
+            if (_canvasBackgroundImage != null) _origCanvasBackgroundColor = _canvasBackgroundImage.color;
+        }
+
+        private static void CaptureRect(RectTransform? rt, out Vector2 pos, out Vector2 size)
+        {
+            if (rt != null)
+            {
+                pos = rt.anchoredPosition;
+                size = rt.sizeDelta;
+            }
+            else
+            {
+                pos = Vector2.zero;
+                size = Vector2.zero;
+            }
+        }
+
+        private void ApplyTableUiMode()
+        {
+            bool liteActive = LocalLiteRunContext.Enabled || _localLitePresentationRequested;
+            bool useV3 = liteActive && !LocalLiteRunContext.UseLegacyTableUi && _v3TableView != null;
+
+            if (_v3TableView != null)
+            {
+                _v3TableView.gameObject.SetActive(useV3);
+            }
+
+            if (_uiModeToggleButton != null)
+            {
+                _uiModeToggleButton.gameObject.SetActive(liteActive);
+                SetActionLabel(_uiModeToggleButton, useV3 ? "原版桌面" : "新版牌桌");
+            }
+
+            if (_roundStatusText != null) _roundStatusText.gameObject.SetActive(!useV3);
+            if (_wallRemainingText != null) _wallRemainingText.gameObject.SetActive(!useV3);
+
+            if (_seatViews != null)
+            {
+                for (int i = 0; i < _seatViews.Length; i++)
+                {
+                    if (_seatViews[i]?.Root != null)
+                    {
+                        _seatViews[i].Root!.SetActive(!useV3);
+                    }
+                }
+            }
+
+            if (_v3OriginalGeometryCaptured)
+            {
+                if (useV3)
+                {
+                    SetRect(_sessionInfoText?.rectTransform, new Vector2(-430f, 340f), new Vector2(380f, 26f));
+                    SetRect(_doraIndicatorsText?.rectTransform, new Vector2(-430f, 312f), new Vector2(380f, 22f));
+                    SetRect(_turnCountdownText?.rectTransform, new Vector2(445f, 340f), new Vector2(350f, 26f));
+                    SetRect(_lastDiscardText?.rectTransform, new Vector2(445f, 312f), new Vector2(350f, 22f));
+                    SetRect(_controlStatusText?.rectTransform, new Vector2(562f, 278f), new Vector2(132f, 22f));
+                    SetRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, new Vector2(562f, 244f), new Vector2(132f, 32f));
+                    SetRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, new Vector2(562f, 206f), new Vector2(132f, 32f));
+                    SetRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, new Vector2(532f, -219f), new Vector2(204f, 46f));
+                    SetRect(_cheatPointsText?.rectTransform, new Vector2(0f, 12f), new Vector2(196f, 18f));
+                    SetRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, new Vector2(-64f, -11f), new Vector2(56f, 22f));
+                    SetRect(_sleeveBloomButton != null ? _sleeveBloomButton.GetComponent<RectTransform>() : null, new Vector2(-4f, -11f), new Vector2(60f, 22f));
+                    SetRect(_beamSwapButton != null ? _beamSwapButton.GetComponent<RectTransform>() : null, new Vector2(62f, -11f), new Vector2(66f, 22f));
+                    SetCompactButtonTypography(_tileMarkButton, true);
+                    SetCompactButtonTypography(_sleeveBloomButton, true);
+                    SetCompactButtonTypography(_beamSwapButton, true);
+                    if (_canvasBackgroundImage != null) _canvasBackgroundImage.color = new Color32(10, 22, 34, 255);
+                }
+                else
+                {
+                    SetRect(_sessionInfoText?.rectTransform, _origSessionPos, _origSessionSize);
+                    SetRect(_doraIndicatorsText?.rectTransform, _origDoraPos, _origDoraSize);
+                    SetRect(_turnCountdownText?.rectTransform, _origCountdownPos, _origCountdownSize);
+                    SetRect(_lastDiscardText?.rectTransform, _origLastDiscardPos, _origLastDiscardSize);
+                    SetRect(_controlStatusText?.rectTransform, _origControlStatusPos, _origControlStatusSize);
+                    SetRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, _origReleaseControlPos, _origReleaseControlSize);
+                    SetRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, _origClaimControlPos, _origClaimControlSize);
+                    SetRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, _origCheatPanelPos, _origCheatPanelSize);
+                    SetRect(_cheatPointsText?.rectTransform, _origCheatPointsPos, _origCheatPointsSize);
+                    SetRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, _origTileMarkPos, _origTileMarkSize);
+                    SetRect(_sleeveBloomButton != null ? _sleeveBloomButton.GetComponent<RectTransform>() : null, _origSleeveBloomPos, _origSleeveBloomSize);
+                    SetRect(_beamSwapButton != null ? _beamSwapButton.GetComponent<RectTransform>() : null, _origBeamSwapPos, _origBeamSwapSize);
+                    SetCompactButtonTypography(_tileMarkButton, false);
+                    SetCompactButtonTypography(_sleeveBloomButton, false);
+                    SetCompactButtonTypography(_beamSwapButton, false);
+                    if (_canvasBackgroundImage != null) _canvasBackgroundImage.color = _origCanvasBackgroundColor;
+                }
+            }
+        }
+
+        private void ResolveOwnTileEdgeColors(out Color backYellow, out Color frontWhite)
+        {
+            V3Appearance? skin = _v3Resources?.DefaultAppearance;
+            Color back = skin?.backPalette != null && skin.backPalette.Length > 0
+                ? skin.backPalette[Mathf.Clamp(skin.back, 0, skin.backPalette.Length - 1)]
+                : new Color(0.894f, 0.604f, 0.196f, 1f);
+            Color edge = skin?.edgePalette != null && skin.edgePalette.Length > 0
+                ? skin.edgePalette[Mathf.Clamp(skin.edge, 0, skin.edgePalette.Length - 1)]
+                : new Color(0.729f, 0.667f, 0.569f, 1f);
+            backYellow = back;
+            frontWhite = Color.Lerp(edge, Color.white, 0.86f);
+        }
+
+        private static void SetCompactButtonTypography(Button? button, bool compact)
+        {
+            if (button == null) return;
+            var label = button.GetComponentInChildren<TMP_Text>(true);
+            if (label == null) return;
+            label.enableAutoSizing = compact;
+            if (compact)
+            {
+                label.fontSizeMin = 8f;
+                label.fontSizeMax = 12f;
+            }
+        }
+
+        private static void SetRect(RectTransform? rt, Vector2 pos, Vector2 size)
+        {
+            if (rt == null) return;
+            rt.anchoredPosition = pos;
+            rt.sizeDelta = size;
         }
     }
 
@@ -3678,19 +3977,7 @@ namespace Mahjong.Unity.Table
     {
         private static readonly Dictionary<string, Sprite> Cache = new Dictionary<string, Sprite>(StringComparer.Ordinal);
 
-        internal static string? ResourceName(uint tileId)
-        {
-            if (tileId > 135) return null;
-            if (tileId == 19) return "man5r";
-            if (tileId == 55) return "sou5r";
-            if (tileId == 91) return "pin5r";
-            int kind = (int)(tileId / 4);
-            if (kind < 9) return "man" + (kind + 1);
-            if (kind < 18) return "sou" + (kind - 8);
-            if (kind < 27) return "pin" + (kind - 17);
-            if (kind < 31) return "wind" + (kind - 26);
-            return "dragon" + (kind - 30);
-        }
+        internal static string? ResourceName(uint tileId) => TileFaceMapper.ToResourceName(tileId);
 
         internal static Sprite? Get(uint tileId)
         {
@@ -3703,7 +3990,14 @@ namespace Mahjong.Unity.Table
             return sprite;
         }
 
-        internal static bool Render(Transform parent, uint tileId, bool highlighted = false, bool acceptsPointer = false)
+        internal static bool Render(
+            Transform parent,
+            uint tileId,
+            bool highlighted = false,
+            bool acceptsPointer = false,
+            bool renderV3StandingCap = false,
+            Color? v3BackColor = null,
+            Color? v3FrontColor = null)
         {
             Sprite? sprite = Get(tileId);
             if (sprite == null) return false;
@@ -3725,13 +4019,52 @@ namespace Mahjong.Unity.Table
             image.color = highlighted ? new Color(1f, 0.92f, 0.38f) : Color.white;
             face.SetActive(true);
             face.transform.SetAsLastSibling();
+
+            if (renderV3StandingCap)
+            {
+                Color back = v3BackColor ?? new Color(0.894f, 0.604f, 0.196f, 1f);
+                Color front = v3FrontColor ?? Color.Lerp(new Color(0.729f, 0.667f, 0.569f, 1f), Color.white, 0.86f);
+                RenderTopEdgeStrip(parent, "V3TileTopBackEdge", 0.87f, 0.97f, back);
+                RenderTopEdgeStrip(parent, "V3TileTopFrontEdge", 0.75f, 0.87f, front);
+            }
+            else
+            {
+                HideEdgeStrip(parent, "V3TileTopBackEdge");
+                HideEdgeStrip(parent, "V3TileTopFrontEdge");
+            }
             return true;
+        }
+
+        private static void RenderTopEdgeStrip(Transform parent, string name, float anchorYMin, float anchorYMax, Color color)
+        {
+            Transform? existing = parent.Find(name);
+            GameObject strip = existing != null ? existing.gameObject :
+                new GameObject(name, typeof(RectTransform), typeof(Image));
+            if (existing == null) strip.transform.SetParent(parent, false);
+            RectTransform rect = (RectTransform)strip.transform;
+            rect.anchorMin = new Vector2(0.05f, anchorYMin);
+            rect.anchorMax = new Vector2(0.95f, anchorYMax);
+            rect.offsetMin = Vector2.zero;
+            rect.offsetMax = Vector2.zero;
+            Image image = strip.GetComponent<Image>();
+            image.color = color;
+            image.raycastTarget = false;
+            strip.SetActive(true);
+            strip.transform.SetAsLastSibling();
+        }
+
+        private static void HideEdgeStrip(Transform parent, string name)
+        {
+            Transform? strip = parent.Find(name);
+            if (strip != null) strip.gameObject.SetActive(false);
         }
 
         internal static void Hide(Transform parent)
         {
             Transform? face = parent.Find("TileFaceImage");
             if (face != null) face.gameObject.SetActive(false);
+            HideEdgeStrip(parent, "V3TileTopBackEdge");
+            HideEdgeStrip(parent, "V3TileTopFrontEdge");
         }
     }
 

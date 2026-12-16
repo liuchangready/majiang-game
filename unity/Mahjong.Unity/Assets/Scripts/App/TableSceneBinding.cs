@@ -37,6 +37,7 @@ namespace Mahjong.Unity.App
 
             if (_tablePresenter != null && router != null)
             {
+                _tablePresenter.ConfigureLocalLitePresentation(LocalLiteRunContext.Enabled);
                 _tablePresenter.Initialize(
                     router,
                     sessionView,
@@ -54,6 +55,7 @@ namespace Mahjong.Unity.App
         {
             if (presenter == null) throw new ArgumentNullException(nameof(presenter));
             if (navigation == null) throw new ArgumentNullException(nameof(navigation));
+            presenter.ConfigureLocalLitePresentation(LocalLiteRunContext.Enabled);
             presenter.Initialize(navigation, sessionView, commandSink, onOpenSettlement);
         }
     }
