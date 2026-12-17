@@ -16,13 +16,41 @@ namespace Mahjong.Unity.UI.Prototype
 
         private Texture2D? sheet;
         private bool ownsSheet;
+        private Material? tileMaterial;
         private VertexHelper mesh = null!;
         private V3Appearance Skin => Model.Skin;
+
+        public const string TileShaderResourcePath = "TableV3/V3TableTile";
+        public static readonly Rect DoraRackTableRect = new Rect(224f, 58f, 146f, 38f);
+
+        public int LastSweepQuadCount { get; private set; }
+        public int LastDoraSlotCount { get; private set; }
+        public bool HasSweepMaterial => tileMaterial != null;
 
         protected override void Awake()
         {
             base.Awake();
             raycastTarget = false;
+            EnsureTileMaterial();
+        }
+
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+            EnsureTileMaterial();
+            EnsureCanvasShaderChannels();
+        }
+
+        protected override void OnTransformParentChanged()
+        {
+            base.OnTransformParentChanged();
+            EnsureCanvasShaderChannels();
+        }
+
+        protected override void OnCanvasHierarchyChanged()
+        {
+            base.OnCanvasHierarchyChanged();
+            EnsureCanvasShaderChannels();
         }
 
 #if UNITY_EDITOR
@@ -35,11 +63,50 @@ namespace Mahjong.Unity.UI.Prototype
 
         public override Texture mainTexture => sheet != null ? sheet : Texture2D.whiteTexture;
 
+        public void SetSweepManualPhase(float? phase)
+        {
+            EnsureTileMaterial();
+            if (tileMaterial != null)
+            {
+                tileMaterial.SetFloat("_SweepManualPhase", phase.HasValue ? phase.Value : -1f);
+            }
+        }
+
+        private void EnsureCanvasShaderChannels()
+        {
+            Canvas? targetCanvas = canvas;
+            if (targetCanvas == null) return;
+            const AdditionalCanvasShaderChannels required =
+                AdditionalCanvasShaderChannels.TexCoord1 | AdditionalCanvasShaderChannels.TexCoord2;
+            if ((targetCanvas.additionalShaderChannels & required) != required)
+            {
+                targetCanvas.additionalShaderChannels |= required;
+            }
+        }
+
+        private void EnsureTileMaterial()
+        {
+            if (tileMaterial != null) return;
+            Shader? shader = Resources.Load<Shader>(TileShaderResourcePath);
+            if (shader == null || !shader.isSupported) return;
+            tileMaterial = new Material(shader)
+            {
+                name = "V3TableTileSharedMaterial",
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            if (m_Material == null)
+            {
+                material = tileMaterial;
+            }
+        }
+
         public void Init(Sprite[] sprites)
         {
             if (ownsSheet && sheet != null) DestroyOwnedTexture(sheet);
             sheet = V3FaceSheet.Pack(sprites);
             ownsSheet = true;
+            EnsureTileMaterial();
+            EnsureCanvasShaderChannels();
             SetAllDirty();
         }
 
@@ -48,21 +115,34 @@ namespace Mahjong.Unity.UI.Prototype
             if (ownsSheet && sheet != null) DestroyOwnedTexture(sheet);
             sheet = texture;
             ownsSheet = false;
+            EnsureTileMaterial();
+            EnsureCanvasShaderChannels();
             SetAllDirty();
         }
 
         protected override void OnDestroy()
         {
+            if (tileMaterial != null)
+            {
+                if (m_Material == tileMaterial)
+                {
+                    material = null;
+                }
+                DestroyOwnedObject(tileMaterial);
+                tileMaterial = null;
+            }
             if (ownsSheet && sheet != null) DestroyOwnedTexture(sheet);
             sheet = null;
             ownsSheet = false;
             base.OnDestroy();
         }
 
-        private static void DestroyOwnedTexture(Texture2D texture)
+        private static void DestroyOwnedTexture(Texture2D texture) => DestroyOwnedObject(texture);
+
+        private static void DestroyOwnedObject(UnityEngine.Object obj)
         {
-            if (Application.isPlaying) Destroy(texture);
-            else DestroyImmediate(texture);
+            if (Application.isPlaying) Destroy(obj);
+            else DestroyImmediate(obj);
         }
 
         private static Color C(uint rgb, float alpha = 1) =>
@@ -364,10 +444,43 @@ namespace Mahjong.Unity.UI.Prototype
 
         private Rect screen;
 
-        private void Vert(Vector2 p, Color tint, Vector2 uv)
+        private void Vert(Vector2 p, Color tint, Vector2 uv, Vector2 uv1 = default, Vector2 uv2 = default)
         {
             p = Map(p);
-            mesh.AddVert(new Vector3(screen.xMin + p.x * screen.width / 1080f, screen.yMax - p.y * screen.height / 600f, 0), tint, uv);
+            var vert = UIVertex.simpleVert;
+            vert.position = new Vector3(screen.xMin + p.x * screen.width / 1080f, screen.yMax - p.y * screen.height / 600f, 0f);
+            vert.color = tint;
+            vert.uv0 = uv;
+            vert.uv1 = uv1;
+            vert.uv2 = uv2;
+            mesh.AddVert(vert);
+        }
+
+        private bool IsShinyTile(int tile) => V3DoraRules.IsDoraOrRedFive(tile, Model.DoraIndicators);
+
+        private void SweepQuad(Vector2 a, Vector2 b, Vector2 c, Vector2 d, bool rotated = false, float intensity = 1f)
+        {
+            int i = mesh.currentVertCount;
+            var white = V3FaceSheet.White;
+            var tint = new Color(1f, 1f, 1f, Mathf.Clamp01(intensity));
+            var sweepFlag = new Vector2(1f, 0f);
+            if (rotated)
+            {
+                Vert(a, tint, white, new Vector2(1f, 1f), sweepFlag);
+                Vert(b, tint, white, new Vector2(1f, 0f), sweepFlag);
+                Vert(c, tint, white, new Vector2(0f, 0f), sweepFlag);
+                Vert(d, tint, white, new Vector2(0f, 1f), sweepFlag);
+            }
+            else
+            {
+                Vert(a, tint, white, new Vector2(0f, 1f), sweepFlag);
+                Vert(b, tint, white, new Vector2(1f, 1f), sweepFlag);
+                Vert(c, tint, white, new Vector2(1f, 0f), sweepFlag);
+                Vert(d, tint, white, new Vector2(0f, 0f), sweepFlag);
+            }
+            mesh.AddTriangle(i, i + 1, i + 2);
+            mesh.AddTriangle(i, i + 2, i + 3);
+            LastSweepQuadCount++;
         }
 
         private void Quad(Vector2 a, Vector2 b, Vector2 c, Vector2 d, Color tint, Color? lower = null, int tile = -1)
@@ -499,7 +612,21 @@ namespace Mahjong.Unity.UI.Prototype
                 {
                     int key = slot + j;
                     int value = overrideTile ?? (key < Model.Hand.Count ? Model.Hand[key] : -1);
-                    Glyph(Face(u), Face(u + w), Base(u + w), Base(u), value, side: false, tint: glyphTint);
+                    Vector2 fa = Face(u);
+                    Vector2 fb = Face(u + w);
+                    Vector2 fc = Base(u + w);
+                    Vector2 fd = Base(u);
+                    bool shiny = IsShinyTile(value);
+                    if (shiny)
+                    {
+                        Color shinyFace = Color.Lerp(surface, new Color(0.82f, 0.86f, 0.92f, 1f), 0.36f);
+                        Quad(fa, fb, fc, fd, shinyFace, Color.Lerp(shinyFace, Color.black, .065f));
+                    }
+                    Glyph(fa, fb, fc, fd, value, side: false, tint: glyphTint);
+                    if (shiny)
+                    {
+                        SweepQuad(fa, fb, fc, fd, rotated: false, intensity: disabled ? 0.55f : 1f);
+                    }
                 }
             }
             if (lifted) Outline(Top(x), Top(end), Base(end), Base(x), Gold, 2.4f);
@@ -765,9 +892,14 @@ namespace Mahjong.Unity.UI.Prototype
                 var b = P(new Vector2(t.x + t.w, t.y));
                 var c = P(new Vector2(t.x + t.w, t.y + t.h));
                 var d = P(new Vector2(t.x, t.y + t.h));
-                Color fill = t.tile < 0 ? Back : Paper;
+                bool shiny = t.tile >= 0 && IsShinyTile(t.tile);
+                Color fill = t.tile < 0 ? Back : (shiny ? Color.Lerp(Paper, new Color(0.82f, 0.86f, 0.92f, 1f), 0.36f) : Paper);
                 Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .05f));
                 Glyph(a, b, c, d, t.tile, t.rotated);
+                if (shiny)
+                {
+                    SweepQuad(a, b, c, d, rotated: t.rotated);
+                }
                 Outline(a, b, c, d, Seam, .65f);
                 if (hasStackedAdded && t.rotated)
                 {
@@ -821,9 +953,14 @@ namespace Mahjong.Unity.UI.Prototype
             Vector2 tb = P(x + w, y, zTop);
             Vector2 tc = P(x + w, y + h, zTop);
             Vector2 td = P(x, y + h, zTop);
-            Color fill = tile < 0 ? Back : Paper;
+            bool shiny = tile >= 0 && IsShinyTile(tile);
+            Color fill = tile < 0 ? Back : (shiny ? Color.Lerp(Paper, new Color(0.82f, 0.86f, 0.92f, 1f), 0.36f) : Paper);
             Quad(ta, tb, tc, td, fill, Color.Lerp(fill, Color.black, .05f));
             Glyph(ta, tb, tc, td, tile, true);
+            if (shiny)
+            {
+                SweepQuad(ta, tb, tc, td, rotated: true);
+            }
             Outline(ta, tb, tc, td, Seam, .65f);
         }
 
@@ -881,14 +1018,74 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
+        private void DoraSlots()
+        {
+            if (!Model.HasBoardData) return;
+
+            float rackX = DoraRackTableRect.x;
+            float rackY = DoraRackTableRect.y;
+            float rackW = DoraRackTableRect.width;
+            float rackH = DoraRackTableRect.height;
+            const int maxSlots = V3DoraRules.MaxDoraIndicators;
+            const float tileW = 24f;
+            const float tileH = 31f;
+            const float gap = 3.5f;
+            const float padX = 6f;
+            const float padY = 2.5f;
+            const float thickness = 2.6f;
+
+            // Subtle felt pocket backing so 5 slots read as an anchored indicator rack without obstructing gameplay.
+            Box(rackX + 1f, rackY + 2f, rackW, rackH, new Color(0.02f, 0.06f, 0.11f, 0.42f));
+            Box(rackX, rackY, rackW, rackH, new Color(0.05f, 0.16f, 0.22f, 0.54f), new Color(0.03f, 0.11f, 0.16f, 0.54f));
+            Outline(
+                new Vector2(rackX, rackY),
+                new Vector2(rackX + rackW, rackY),
+                new Vector2(rackX + rackW, rackY + rackH),
+                new Vector2(rackX, rackY + rackH),
+                new Color(0.32f, 0.56f, 0.62f, 0.42f),
+                0.75f);
+
+            Color revealedRim = Color.Lerp(Edge, Color.white, .25f);
+            Color hiddenRim = Color.Lerp(Back, Color.black, .22f);
+
+            for (int i = 0; i < maxSlots; i++)
+            {
+                int tile = i < Model.DoraIndicators.Count ? Model.DoraIndicators[i] : -1;
+                float tx = rackX + padX + i * (tileW + gap);
+                float ty = rackY + padY;
+                var a = new Vector2(tx, ty);
+                var b = new Vector2(tx + tileW, ty);
+                var c = new Vector2(tx + tileW, ty + tileH);
+                var d = new Vector2(tx, ty + tileH);
+                var dc = c + new Vector2(0f, thickness);
+                var dd = d + new Vector2(0f, thickness);
+                var sc = dc + new Vector2(0f, 1.8f);
+                var sd = dd + new Vector2(0f, 1.8f);
+
+                Quad(dd, dc, sc, sd, Shadow, Color.clear);
+                Color rimColor = tile < 0 ? hiddenRim : revealedRim;
+                Quad(d, c, dc, dd, rimColor, Color.Lerp(rimColor, Color.black, .22f));
+                Color fill = tile < 0 ? Back : Paper;
+                Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .05f));
+                // Indicator tiles must NEVER receive dora-sweep treatment themselves.
+                Glyph(a, b, c, d, tile);
+                Outline(a, b, c, d, Seam, .65f);
+                LastDoraSlotCount++;
+            }
+        }
+
         protected override void OnPopulateMesh(VertexHelper vh)
         {
             vh.Clear();
             mesh = vh;
             screen = rectTransform.rect;
             group = -1;
+            LastSweepQuadCount = 0;
+            LastDoraSlotCount = 0;
+            EnsureCanvasShaderChannels();
             if (sheet == null) return;
             Center();
+            DoraSlots();
             for (int s = 0; s < 4; s++)
             {
                 group = s + 4;

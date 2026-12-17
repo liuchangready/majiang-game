@@ -30,17 +30,18 @@ namespace Mahjong.Unity.UI
             Canvas canvasParent = template.GetComponentInParent<Canvas>()
                 ?? throw new InvalidOperationException("The opening choice needs a Canvas.");
             var root = new GameObject("LocalLiteOpeningPreparationDialog",
-                typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster),
-                typeof(Image), typeof(LocalLiteOpeningPreparationDialog));
+                typeof(RectTransform), typeof(Image), typeof(LocalLiteOpeningPreparationDialog));
             root.transform.SetParent(canvasParent.transform, false);
+            root.transform.SetAsLastSibling();
             RectTransform rect = (RectTransform)root.transform;
             rect.anchorMin = Vector2.zero;
             rect.anchorMax = Vector2.one;
             rect.offsetMin = Vector2.zero;
             rect.offsetMax = Vector2.zero;
-            Canvas overlay = root.GetComponent<Canvas>();
+            Canvas overlay = root.AddComponent<Canvas>();
             overlay.overrideSorting = true;
             overlay.sortingOrder = 1000;
+            root.AddComponent<GraphicRaycaster>();
             Image backdrop = root.GetComponent<Image>();
             backdrop.color = new Color(0.025f, 0.045f, 0.06f, 0.94f);
             backdrop.raycastTarget = true;
@@ -82,6 +83,8 @@ namespace Mahjong.Unity.UI
         {
             Button button = Instantiate(template, transform);
             button.name = name;
+            if (button.GetComponent<UiPointerLifecycleTrigger>() == null)
+                button.gameObject.AddComponent<UiPointerLifecycleTrigger>();
             button.onClick.RemoveAllListeners();
             button.onClick.AddListener(action);
             RectTransform rect = button.GetComponent<RectTransform>();

@@ -50,6 +50,26 @@ namespace Mahjong.LocalHost
         public LocalTableSeatPlan SeatPlan => _options.SeatPlan;
         internal LocalTableRuntime? AuthorityForTest => _authority;
 
+        public bool TryGetTerminalResult(
+            out string roundId,
+            out IReadOnlyList<long> finalScores,
+            out IReadOnlyList<long> totalDeltas)
+        {
+            Mahjong.Domain.RoundResult? result = _authority?.CurrentRoundResult;
+            if (result != null && result.FinalScores.Count == 4 && result.TotalDeltas.Count == 4)
+            {
+                roundId = result.RoundId;
+                finalScores = result.FinalScores;
+                totalDeltas = result.TotalDeltas;
+                return true;
+            }
+
+            roundId = string.Empty;
+            finalScores = Array.Empty<long>();
+            totalDeltas = Array.Empty<long>();
+            return false;
+        }
+
         public static async ValueTask<LocalTableRoom> OpenAsync(
             LocalTableHostOptions options,
             CancellationToken cancellationToken = default)

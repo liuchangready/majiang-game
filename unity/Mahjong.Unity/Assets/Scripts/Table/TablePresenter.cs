@@ -82,6 +82,24 @@ namespace Mahjong.Unity.Table
         private Vector2 _origHandSortSize = new Vector2(100f, 54f);
         private Image? _canvasBackgroundImage;
         private Color _origCanvasBackgroundColor;
+        private Color _origActionPanelColor;
+        private bool _origActionPanelColorCaptured;
+        private Color _origCandidatePanelColor;
+        private bool _origCandidatePanelColorCaptured;
+        private Vector2 _origCandidatePanelPos, _origCandidatePanelSize;
+        private Vector2 _origCancelCandidatePos, _origCancelCandidateSize;
+        private Vector2 _origViewSettlementPos, _origViewSettlementSize;
+        private Vector4 _origViewSettlementAnchors;
+        private readonly List<(Button? Btn, Color Color)> _origActionButtonColors = new List<(Button?, Color)>(10);
+        private readonly List<(Button? Btn, Vector2 Pos, Vector2 Size, Color Color)> _origCandidateButtonRects = new List<(Button?, Vector2, Vector2, Color)>(8);
+        private Button? _specialActionButton;
+        private GameObject? _v3CandidateBlocker;
+        private Button? _v3CandidatePrevButton;
+        private Button? _v3CandidateNextButton;
+        private int _candidatePageIndex;
+        private int _candidatePageStartIndex;
+        private readonly HashSet<string> _candidateDuplicateSignatures = new HashSet<string>(StringComparer.Ordinal);
+        private bool _riichiDeclarationMode;
         private readonly List<uint> _displayedClosedTiles = new List<uint>();
         private readonly bool?[] _publicSeatSplitDrawHints = new bool?[4];
         private bool _autoSortHand = true;
@@ -227,6 +245,15 @@ namespace Mahjong.Unity.Table
         public ConfirmedAnimationQueue AnimationQueue => _animationQueue;
         public V3TableView? V3TableView => _v3TableView;
         public Button? UiModeToggleButton => _uiModeToggleButton;
+        public event Action<TableCommandIntent>? IntentSubmitted;
+
+        public void ClearSmokeFocusSuspensionForInputOverride()
+        {
+            if (_focusLostForAnimations)
+            {
+                OnApplicationFocus(true);
+            }
+        }
         public bool IsV3TableActive =>
             (LocalLiteRunContext.Enabled || _localLitePresentationRequested) &&
             !LocalLiteRunContext.UseLegacyTableUi &&
@@ -319,6 +346,8 @@ namespace Mahjong.Unity.Table
             }
 
             _renderedDecisionExpiredDecisionId = decision.DecisionId;
+            _riichiDeclarationMode = false;
+            CloseCandidateSelectionPanel();
             _interactionState.ClearSelection();
             ResetLiteDoubleClick();
             ClearArmedV3Slot();
@@ -531,6 +560,7 @@ namespace Mahjong.Unity.Table
                 _v3TableView.OwnTileSlotPointerDown -= OnV3OwnTileSlotPointerDown;
             }
             if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
+            if (_specialActionButton != null) Destroy(_specialActionButton.gameObject);
             if (_handSortButton != null) Destroy(_handSortButton.gameObject);
             if (_uiModeToggleButton != null) Destroy(_uiModeToggleButton.gameObject);
             if (_v3TableView != null) Destroy(_v3TableView.gameObject);
@@ -1079,10 +1109,22 @@ namespace Mahjong.Unity.Table
 
             if (decisionInvalidated)
             {
-                _lastLiteClickedTile = null;
-                _lastLiteClickDecisionId = null;
+                _riichiDeclarationMode = false;
+                ResetLiteDoubleClick();
                 CloseCandidateSelectionPanel();
                 _presentedActionOptions.Clear();
+            }
+
+            if (roundContextChanged)
+            {
+                _sleeveBeforeDraw = false;
+                _riichiDeclarationMode = false;
+                ResetLiteDoubleClick();
+                for (int s = 0; s < 4; s++) _publicSeatSplitDrawHints[s] = null;
+                if (nextView.Board.Phase is not (PlayerGamePhase.RoundEnd or PlayerGamePhase.MatchEnd))
+                {
+                    _automaticSettlementRoundId = null;
+                }
             }
 
             bool tileMarkInvalidated = decisionInvalidated;
@@ -1368,6 +1410,10 @@ namespace Mahjong.Unity.Table
                     {
                         return own.Cheat?.BeamSwap != null;
                     }
+                    if (_riichiDeclarationMode)
+                    {
+                        return IsConfirmedRiichiCandidate(tileId);
+                    }
                     return IsConfirmedDiscardCandidate(tileId);
                 }
 
@@ -1537,7 +1583,8 @@ namespace Mahjong.Unity.Table
             TableSelection selection = _interactionState.Selection;
             if (selection.Kind == TableSelectionKind.Action &&
                 selection.Action != null &&
-                selection.Action.Action == PlayerActionKind.DiscardTile &&
+                (selection.Action.Action == PlayerActionKind.DiscardTile ||
+                 selection.Action.Action == PlayerActionKind.DeclareRiichi) &&
                 selection.Action.TileIds.Count > 0)
             {
                 return selection.Action.TileIds[0];
@@ -1549,18 +1596,28 @@ namespace Mahjong.Unity.Table
         private void RenderActionButtons(PlayerTableViewState view)
         {
             bool humanControl = view.Own?.Control != null && !view.Own.Control.ControlledByComputer;
+            bool decisionExpired = IsCurrentDecisionExpired(view);
             bool hasDecision = view.Identity.IsPrivateAuthorized &&
                                view.Own?.Decision != null &&
                                humanControl &&
-                               !HasPendingControl();
+                               !HasPendingControl() &&
+                               _interactionState.Pending == null &&
+                               !decisionExpired &&
+                               !view.Paused &&
+                               !AnimationsSuspended &&
+                               UiInputLifecycle.Instance.AcceptingInput;
 
-            if (_actionPanelRoot != null)
-            {
-                _actionPanelRoot.SetActive(hasDecision);
-            }
+            bool candidatePanelOpen = IsV3TableActive &&
+                                      _candidateSelectionPanel != null &&
+                                      _candidateSelectionPanel.activeSelf;
 
             if (!hasDecision || view.Own?.Decision == null)
             {
+                _riichiDeclarationMode = false;
+                if (_actionPanelRoot != null)
+                {
+                    _actionPanelRoot.SetActive(false);
+                }
                 SetButtonActive(_discardButton, false);
                 SetButtonActive(_chiButton, false);
                 SetButtonActive(_ponButton, false);
@@ -1570,8 +1627,20 @@ namespace Mahjong.Unity.Table
                 SetButtonActive(_ronButton, false);
                 SetButtonActive(_passButton, false);
                 SetButtonActive(_cancelSelectionButton, false);
-                if (_candidateSelectionPanel != null) _candidateSelectionPanel.SetActive(false);
+                SetButtonActive(_specialActionButton, false);
+                if (_candidateSelectionPanel != null && _candidateSelectionPanel.activeSelf)
+                {
+                    CloseCandidateSelectionPanel();
+                }
                 return;
+            }
+
+            if (_actionPanelRoot != null)
+            {
+                bool hideRootForCandidates = candidatePanelOpen &&
+                                             _candidateSelectionPanel != null &&
+                                             !_candidateSelectionPanel.transform.IsChildOf(_actionPanelRoot.transform);
+                _actionPanelRoot.SetActive(!hideRootForCandidates);
             }
 
             var decision = view.Own.Decision;
@@ -1583,6 +1652,8 @@ namespace Mahjong.Unity.Table
             bool canTsumo = false;
             bool canRon = false;
             bool canPass = false;
+            bool canAbortiveDraw = false;
+            bool canAgariYame = false;
 
             for (int i = 0; i < decision.Candidates.Count; i++)
             {
@@ -1596,50 +1667,135 @@ namespace Mahjong.Unity.Table
                     case PlayerActionKind.DeclareTsumo: canTsumo = true; break;
                     case PlayerActionKind.DeclareRon: canRon = true; break;
                     case PlayerActionKind.Pass: canPass = true; break;
+                    case PlayerActionKind.DeclareAbortiveDraw: canAbortiveDraw = true; break;
+                    case PlayerActionKind.DeclareAgariYame: canAgariYame = true; break;
                 }
             }
 
-            // A confirmed discard selection is an Action-kind selection (SelectDiscardTile
-            // delegates to SelectAction); it deliberately carries no BeamSwap HandTileId.
-            bool discardSelected = _interactionState.Selection.Kind == TableSelectionKind.Action &&
-                                   _interactionState.Selection.Action != null &&
-                                   _interactionState.Selection.Action.Action == PlayerActionKind.DiscardTile;
+            if (_riichiDeclarationMode && (!canRiichi || !IsV3TableActive))
+            {
+                _riichiDeclarationMode = false;
+            }
+
+            // A confirmed discard or riichi selection is an Action-kind selection;
+            // it deliberately carries no BeamSwap HandTileId.
+            var selectedAction = _interactionState.Selection.Kind == TableSelectionKind.Action
+                ? _interactionState.Selection.Action
+                : null;
+            bool discardSelected = selectedAction != null && selectedAction.Action == PlayerActionKind.DiscardTile;
+            bool riichiSelected = selectedAction != null &&
+                                  selectedAction.Action == PlayerActionKind.DeclareRiichi &&
+                                  selectedAction.TileIds.Count > 0;
             bool canDraw = FindDrawOption(view) != null;
-            // Local play commits an ordinary discard only from the second click
-            // on the same confirmed physical tile. Fixture draw confirmation still
-            // uses this button when the host explicitly offers DrawTile.
-            SetButtonActive(_discardButton,
-                canDraw || (!LocalLiteRunContext.Enabled && canDiscard && discardSelected));
-            if (LocalLiteRunContext.Enabled)
-                SetActionLabel(_discardButton, canDraw ? "摸牌" : "出牌");
-            SetButtonActive(_chiButton, canChi);
-            SetButtonActive(_ponButton, canPon);
-            SetButtonActive(_kanButton, canKan);
-            SetButtonActive(_riichiButton, canRiichi);
-            SetButtonActive(_tsumoButton, canTsumo);
-            SetButtonActive(_ronButton, canRon);
-            SetButtonActive(_passButton, canPass);
-            SetButtonActive(_cancelSelectionButton, _interactionState.Selection.HasSelection);
+
+            if (IsV3TableActive && _riichiDeclarationMode)
+            {
+                SetButtonActive(_discardButton, riichiSelected);
+                SetActionLabel(_discardButton, "确认立直");
+                SetButtonActive(_chiButton, false);
+                SetButtonActive(_ponButton, false);
+                SetButtonActive(_kanButton, false);
+                SetButtonActive(_riichiButton, true);
+                SetActionLabel(_riichiButton, "取消立直");
+                SetButtonActive(_tsumoButton, false);
+                SetButtonActive(_ronButton, false);
+                SetButtonActive(_passButton, false);
+                SetButtonActive(_cancelSelectionButton, true);
+                SetActionLabel(_cancelSelectionButton, "取消选择");
+                SetButtonActive(_specialActionButton, false);
+            }
+            else
+            {
+                // Local play commits an ordinary discard only from the second click
+                // on the same confirmed physical tile. Fixture draw confirmation still
+                // uses this button when the host explicitly offers DrawTile.
+                SetButtonActive(_discardButton,
+                    canDraw || (!LocalLiteRunContext.Enabled && canDiscard && discardSelected));
+                if (LocalLiteRunContext.Enabled || IsV3TableActive)
+                    SetActionLabel(_discardButton, canDraw ? "摸牌" : "出牌");
+                SetButtonActive(_chiButton, canChi);
+                SetButtonActive(_ponButton, canPon);
+                SetButtonActive(_kanButton, canKan);
+                SetButtonActive(_riichiButton, canRiichi);
+                if (IsV3TableActive)
+                    SetActionLabel(_riichiButton, "立直");
+                SetButtonActive(_tsumoButton, canTsumo);
+                SetButtonActive(_ronButton, canRon);
+                SetButtonActive(_passButton, canPass);
+                if (IsV3TableActive)
+                    SetActionLabel(_passButton, "过");
+                SetButtonActive(_cancelSelectionButton, _interactionState.Selection.HasSelection);
+                if (IsV3TableActive)
+                    SetActionLabel(_cancelSelectionButton, "取消选择");
+
+                bool canSpecial = IsV3TableActive && (canAbortiveDraw || canAgariYame);
+                if (canSpecial)
+                {
+                    EnsureSpecialActionButton();
+                    SetButtonActive(_specialActionButton, _specialActionButton != null);
+                    SetActionLabel(_specialActionButton, canAgariYame ? "和了终局" : "流局申请");
+                }
+                else
+                {
+                    SetButtonActive(_specialActionButton, false);
+                }
+            }
+
+            if (candidatePanelOpen)
+            {
+                SetButtonActive(_discardButton, false);
+                SetButtonActive(_chiButton, false);
+                SetButtonActive(_ponButton, false);
+                SetButtonActive(_kanButton, false);
+                SetButtonActive(_riichiButton, false);
+                SetButtonActive(_tsumoButton, false);
+                SetButtonActive(_ronButton, false);
+                SetButtonActive(_passButton, false);
+                SetButtonActive(_cancelSelectionButton, false);
+                SetButtonActive(_specialActionButton, false);
+            }
+
             if (IsV3TableActive)
             {
                 ReflowV3ActionButtons();
+                ApplyV3ActionButtonStyles();
             }
         }
 
         private static readonly Vector2[] V3ActionButtonSlots =
         {
             // Left and right open felt pockets strictly outside central bottom river [-156..+156],
-            // below Left/Right rivers (-127) and above lifted own hand (-204) across all aspect ratios.
-            new Vector2(194f, 0f),
-            new Vector2(-194f, 0f),
-            new Vector2(276f, 0f),
-            new Vector2(-276f, 0f),
-            new Vector2(358f, 0f),
-            new Vector2(-358f, 0f),
-            new Vector2(194f, -38f),
-            new Vector2(-194f, -38f),
-            new Vector2(276f, -38f)
+            // below Left/Right rivers (-127) and above lifted own hand (-236) across all aspect ratios.
+            new Vector2(202f, 0f),
+            new Vector2(-202f, 0f),
+            new Vector2(284f, 0f),
+            new Vector2(-284f, 0f),
+            new Vector2(366f, 0f),
+            new Vector2(-366f, 0f),
+            new Vector2(202f, -38f),
+            new Vector2(-202f, -38f),
+            new Vector2(284f, -38f),
+            new Vector2(-284f, -38f),
+            new Vector2(-366f, -38f)
         };
+
+        private void EnsureSpecialActionButton()
+        {
+            if (_specialActionButton != null || _actionPanelRoot == null) return;
+            Button? template = _passButton != null ? _passButton : _tsumoButton;
+            if (template == null) return;
+            _specialActionButton = Instantiate(template, _actionPanelRoot.transform);
+            _specialActionButton.name = "SpecialActionButton";
+            _specialActionButton.onClick.RemoveAllListeners();
+            _specialActionButton.onClick.AddListener(OnSpecialActionButtonClicked);
+            if (_v3OriginalGeometryCaptured)
+            {
+                CaptureRect(_specialActionButton.GetComponent<RectTransform>(), out Vector2 pos, out Vector2 size);
+                _origActionButtonRects.Add((_specialActionButton, pos, size));
+                Image? img = _specialActionButton.GetComponent<Image>();
+                _origActionButtonColors.Add((_specialActionButton, img != null ? img.color : Color.white));
+            }
+        }
 
         private void ReflowV3ActionButtons()
         {
@@ -1651,10 +1807,53 @@ namespace Mahjong.Unity.Table
                 if (btn == null || !btn.gameObject.activeSelf) continue;
                 Vector2 pos = slotIdx < V3ActionButtonSlots.Length
                     ? V3ActionButtonSlots[slotIdx]
-                    : new Vector2(-276f, -38f);
+                    : new Vector2(366f, -38f);
                 slotIdx++;
-                SetRect(btn.GetComponent<RectTransform>(), pos, new Vector2(76f, 36f));
+                SetRect(btn.GetComponent<RectTransform>(), pos, new Vector2(76f, 34f));
+                SetV3ActionButtonTypography(btn);
             }
+        }
+
+        private void ApplyV3ActionButtonStyles()
+        {
+            SetV3ButtonVisual(_discardButton, new Color(0.15f, 0.49f, 0.36f, 0.96f));
+            SetV3ButtonVisual(_chiButton, new Color(0.11f, 0.42f, 0.38f, 0.96f));
+            SetV3ButtonVisual(_ponButton, new Color(0.11f, 0.42f, 0.38f, 0.96f));
+            SetV3ButtonVisual(_kanButton, new Color(0.15f, 0.37f, 0.46f, 0.96f));
+            SetV3ButtonVisual(_riichiButton, _riichiDeclarationMode
+                ? new Color(0.56f, 0.24f, 0.20f, 0.96f)
+                : new Color(0.76f, 0.48f, 0.14f, 0.96f));
+            SetV3ButtonVisual(_tsumoButton, new Color(0.72f, 0.22f, 0.18f, 0.98f));
+            SetV3ButtonVisual(_ronButton, new Color(0.72f, 0.22f, 0.18f, 0.98f));
+            SetV3ButtonVisual(_passButton, new Color(0.22f, 0.29f, 0.36f, 0.94f));
+            SetV3ButtonVisual(_cancelSelectionButton, new Color(0.32f, 0.25f, 0.28f, 0.94f));
+            SetV3ButtonVisual(_specialActionButton, new Color(0.27f, 0.32f, 0.51f, 0.96f));
+        }
+
+        private static void SetV3ButtonVisual(Button? button, Color fillColor)
+        {
+            if (button == null) return;
+            Image? img = button.GetComponent<Image>();
+            if (img != null)
+            {
+                img.color = fillColor;
+            }
+            var label = button.GetComponentInChildren<TMP_Text>(true);
+            if (label != null)
+            {
+                label.color = Color.white;
+            }
+        }
+
+        private static void SetV3ActionButtonTypography(Button? button)
+        {
+            if (button == null) return;
+            var label = button.GetComponentInChildren<TMP_Text>(true);
+            if (label == null) return;
+            label.enableAutoSizing = true;
+            label.fontSizeMin = 9.5f;
+            label.fontSizeMax = 14.5f;
+            label.overflowMode = TextOverflowModes.Truncate;
         }
 
         private bool HasPendingControl()
@@ -2055,7 +2254,7 @@ namespace Mahjong.Unity.Table
                     _candidateOptionButtons[i].onClick.AddListener(() => OnCandidateOptionClicked(optIdx));
             }
             if (_cancelCandidateOptionButton != null)
-                _cancelCandidateOptionButton.onClick.AddListener(CloseCandidateSelectionPanel);
+                _cancelCandidateOptionButton.onClick.AddListener(OnCancelCandidateOptionClicked);
 
             // Cheats
             if (_tileMarkButton != null)
@@ -2360,6 +2559,32 @@ namespace Mahjong.Unity.Table
                 return;
             }
 
+            if (_riichiDeclarationMode)
+            {
+                PlayerLegalActionState? riichiCandidate = FindRiichiCandidateForTile(tileId);
+                if (riichiCandidate == null)
+                {
+                    UpdateStatusText("该牌不能作为立直宣言牌");
+                    RenderOwnHand(_latestView);
+                    RenderActionButtons(_latestView);
+                    return;
+                }
+
+                TableInteractionOutcome outcome = _interactionState.SelectAction(riichiCandidate);
+                if (!outcome.Accepted)
+                {
+                    UpdateStatusText($"立直宣言选择失败: {FormatRejection(outcome.Code)}");
+                    RenderOwnHand(_latestView);
+                    RenderActionButtons(_latestView);
+                    return;
+                }
+
+                RenderOwnHand(_latestView);
+                RenderActionButtons(_latestView);
+                MaybeSubmitLiteDoubleClick(tileId);
+                return;
+            }
+
             if (TrySelectConfirmedDiscardTile(tileId))
             {
                 RenderOwnHand(_latestView);
@@ -2371,6 +2596,38 @@ namespace Mahjong.Unity.Table
                 RenderOwnHand(_latestView);
                 RenderActionButtons(_latestView);
             }
+        }
+
+        private bool IsConfirmedRiichiCandidate(uint tileId) => FindRiichiCandidateForTile(tileId) != null;
+
+        private PlayerLegalActionState? FindRiichiCandidateForTile(uint tileId)
+        {
+            PlayerDecisionState? decision = _latestView?.Own?.Decision;
+            if (decision == null)
+            {
+                return null;
+            }
+
+            IReadOnlyList<PlayerLegalActionState> candidates = decision.Candidates;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                PlayerLegalActionState candidate = candidates[i];
+                if (candidate.Action != PlayerActionKind.DeclareRiichi)
+                {
+                    continue;
+                }
+
+                IReadOnlyList<uint> tiles = candidate.TileIds;
+                for (int t = 0; t < tiles.Count; t++)
+                {
+                    if (tiles[t] == tileId)
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -2458,6 +2715,7 @@ namespace Mahjong.Unity.Table
         public void OnCancelSelectionClicked()
         {
             if (!ConsumeInputLifecycle(_cancelSelectionButton?.gameObject)) return;
+            _riichiDeclarationMode = false;
             ResetLiteDoubleClick();
             _interactionState.ClearSelection();
             if (_latestView != null)
@@ -2470,8 +2728,16 @@ namespace Mahjong.Unity.Table
         public void OnDiscardButtonClicked()
         {
             if (!ConsumeInputLifecycle(_discardButton?.gameObject)) return;
-            if (LocalLiteRunContext.Enabled && (_latestView == null || FindDrawOption(_latestView) == null))
+            bool allowingRiichiConfirm = IsV3TableActive &&
+                                         _riichiDeclarationMode &&
+                                         _interactionState.Selection.Kind == TableSelectionKind.Action &&
+                                         _interactionState.Selection.Action?.Action == PlayerActionKind.DeclareRiichi;
+            if (LocalLiteRunContext.Enabled &&
+                !allowingRiichiConfirm &&
+                (_latestView == null || FindDrawOption(_latestView) == null))
+            {
                 return;
+            }
             SubmitCurrentAction();
         }
 
@@ -2496,7 +2762,9 @@ namespace Mahjong.Unity.Table
             if (outcome.Accepted && outcome.Intent != null)
             {
                 if (draw != null) _sleeveBeforeDraw = false;
+                _riichiDeclarationMode = false;
                 SubmitIntentAsync(outcome.Intent);
+                RefreshInteractionUi(_latestView);
             }
             else
             {
@@ -2505,6 +2773,23 @@ namespace Mahjong.Unity.Table
                 RefreshInteractionUi(_latestView);
                 UpdateStatusText($"打牌无法提交: {FormatRejection(outcome.Code)}");
             }
+        }
+
+        public void OnSpecialActionButtonClicked()
+        {
+            if (!ConsumeInputLifecycle(_specialActionButton?.gameObject)) return;
+            if (_latestView == null || _latestView.Own?.Decision == null) return;
+
+            var candidates = _latestView.Own.Decision.Candidates;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                if (candidates[i].Action == PlayerActionKind.DeclareAgariYame)
+                {
+                    TriggerActionKind(PlayerActionKind.DeclareAgariYame);
+                    return;
+                }
+            }
+            TriggerActionKind(PlayerActionKind.DeclareAbortiveDraw);
         }
 
         public void OnActionButtonClicked(PlayerActionKind kind)
@@ -2518,10 +2803,20 @@ namespace Mahjong.Unity.Table
                 PlayerActionKind.DeclareTsumo => _tsumoButton?.gameObject,
                 PlayerActionKind.DeclareRon => _ronButton?.gameObject,
                 PlayerActionKind.Pass => _passButton?.gameObject,
+                PlayerActionKind.DeclareAbortiveDraw => _specialActionButton?.gameObject,
+                PlayerActionKind.DeclareAgariYame => _specialActionButton?.gameObject,
                 _ => null
             };
             if (!ConsumeInputLifecycle(btnTarget)) return;
+            TriggerActionKind(kind);
+        }
+
+        private void TriggerActionKind(PlayerActionKind kind)
+        {
             if (_latestView == null || _latestView.Own?.Decision == null) return;
+            if (_latestView.Own.Control != null && _latestView.Own.Control.ControlledByComputer) return;
+            if (_latestView.Paused || AnimationsSuspended || HasPendingControl() || _interactionState.Pending != null) return;
+            if (IsCurrentDecisionExpired(_latestView)) return;
 
             var matching = new List<PlayerLegalActionState>();
             var candidates = _latestView.Own.Decision.Candidates;
@@ -2536,7 +2831,43 @@ namespace Mahjong.Unity.Table
 
             if (matching.Count == 0) return;
 
-            // If multiple candidates exist for the same action type (e.g. 2 Chi options):
+            if (kind == PlayerActionKind.DeclareRiichi &&
+                IsV3TableActive &&
+                matching.Exists(a => a.TileIds.Count > 0))
+            {
+                if (_riichiDeclarationMode)
+                {
+                    _riichiDeclarationMode = false;
+                    ResetLiteDoubleClick();
+                    _interactionState.ClearSelection();
+                    UpdateStatusText("已取消立直宣言选择");
+                    RenderOwnHand(_latestView);
+                    RenderActionButtons(_latestView);
+                    return;
+                }
+
+                CloseCandidateSelectionPanel();
+                _riichiDeclarationMode = true;
+                ResetLiteDoubleClick();
+                uint? preSelected = SelectedHandEntity();
+                PlayerLegalActionState? matchedPreselect = preSelected.HasValue
+                    ? FindRiichiCandidateForTile(preSelected.Value)
+                    : null;
+                if (matchedPreselect != null)
+                {
+                    _interactionState.SelectAction(matchedPreselect);
+                }
+                else
+                {
+                    _interactionState.ClearSelection();
+                }
+                UpdateStatusText("请点选立直牌，再点确认立直");
+                RenderOwnHand(_latestView);
+                RenderActionButtons(_latestView);
+                return;
+            }
+
+            // If multiple candidates exist for the same action type (e.g. 2 Chi options or multiple Kans):
             // Present them for explicit player choice! Do not submit immediately!
             if (matching.Count > 1)
             {
@@ -2552,33 +2883,33 @@ namespace Mahjong.Unity.Table
         {
             _presentedActionOptions.Clear();
             _presentedActionOptions.AddRange(options);
+            _candidatePageIndex = 0;
+            _candidatePageStartIndex = 0;
+            PopulateDuplicateCandidateSignatures(_presentedActionOptions, _candidateDuplicateSignatures);
+
+            bool v3Mode = IsV3TableActive;
 
             if (_candidateSelectionPanel != null)
             {
                 _candidateSelectionPanel.SetActive(true);
+                if (v3Mode)
+                {
+                    ConfigureV3CandidatePanelChrome(active: true);
+                    _candidateSelectionPanel.transform.SetAsLastSibling();
+                }
             }
 
-            if (_candidateOptionButtons != null && _candidateOptionButtons.Length > 0 && options.Count > _candidateOptionButtons.Length)
+            if (v3Mode)
             {
-                var parent = _candidateOptionButtons[0].transform.parent;
-                var newButtons = new List<Button>(_candidateOptionButtons);
-                var newTexts = new List<TextMeshProUGUI>(_candidateOptionTexts);
-                for (int i = _candidateOptionButtons.Length; i < options.Count; i++)
-                {
-                    var template = _candidateOptionButtons[0].gameObject;
-                    var clone = UnityEngine.Object.Instantiate(template, parent);
-                    clone.name = $"CandidateOption_{i}";
-                    var btn = clone.GetComponent<Button>();
-                    var txt = clone.GetComponentInChildren<TextMeshProUGUI>();
-                    int optIdx = i;
-                    btn.onClick.RemoveAllListeners();
-                    btn.onClick.AddListener(() => OnCandidateOptionClicked(optIdx));
-                    newButtons.Add(btn);
-                    newTexts.Add(txt);
-                }
-                _candidateOptionButtons = newButtons.ToArray();
-                _candidateOptionTexts = newTexts.ToArray();
+                EnsureCandidateOptionButtonPool(Math.Min(V3CandidateSinglePageMax, Math.Max(1, options.Count)));
+                EnsureV3CandidatePaginationButtons();
+                RenderV3CandidatePage();
+                return;
             }
+
+            if (_v3CandidatePrevButton != null) _v3CandidatePrevButton.gameObject.SetActive(false);
+            if (_v3CandidateNextButton != null) _v3CandidateNextButton.gameObject.SetActive(false);
+            EnsureCandidateOptionButtonPool(options.Count);
 
             for (int i = 0; i < _candidateOptionButtons.Length; i++)
             {
@@ -2587,9 +2918,19 @@ namespace Mahjong.Unity.Table
 
                 if (i < options.Count)
                 {
+                    var opt = options[i];
+                    string kindLabel = TileTextHelper.FormatCandidateActionKind(opt);
+                    string tilesText = TileTextHelper.FormatTileList(opt.TileIds);
+                    if (txt != null)
+                    {
+                        txt.text = $"{kindLabel}: {tilesText}";
+                    }
+
                     if (btn != null)
                     {
                         btn.gameObject.SetActive(true);
+                        HideV3CandidateOptionVisuals(btn);
+                        if (txt != null) txt.gameObject.SetActive(true);
                         var rt = btn.GetComponent<RectTransform>();
                         if (rt != null)
                         {
@@ -2610,27 +2951,559 @@ namespace Mahjong.Unity.Table
                             }
                         }
                     }
-                    if (txt != null)
-                    {
-                        var opt = options[i];
-                        string tiles = TileTextHelper.FormatTileList(opt.TileIds);
-                        txt.text = $"{TileTextHelper.FormatActionKind(opt.Action)}: {tiles}";
-                    }
                 }
                 else
                 {
-                    if (btn != null) btn.gameObject.SetActive(false);
+                    if (btn != null)
+                    {
+                        HideV3CandidateOptionVisuals(btn);
+                        btn.gameObject.SetActive(false);
+                    }
                     if (txt != null) txt.text = string.Empty;
                 }
             }
         }
 
+        private const int V3CandidateSinglePageMax = 7;
+        private const int V3CandidatePagedSize = 5;
+
+        private void EnsureCandidateOptionButtonPool(int requiredCount)
+        {
+            if (_candidateOptionButtons == null || _candidateOptionButtons.Length == 0 || requiredCount <= _candidateOptionButtons.Length)
+                return;
+
+            var parent = _candidateOptionButtons[0].transform.parent;
+            var newButtons = new List<Button>(_candidateOptionButtons);
+            var newTexts = new List<TextMeshProUGUI>(_candidateOptionTexts);
+            for (int i = _candidateOptionButtons.Length; i < requiredCount; i++)
+            {
+                var template = _candidateOptionButtons[0].gameObject;
+                var clone = UnityEngine.Object.Instantiate(template, parent);
+                clone.name = $"CandidateOption_{i}";
+                var btn = clone.GetComponent<Button>();
+                var txt = clone.GetComponentInChildren<TextMeshProUGUI>(true);
+                int optIdx = i;
+                btn.onClick.RemoveAllListeners();
+                btn.onClick.AddListener(() => OnCandidateOptionClicked(optIdx));
+                newButtons.Add(btn);
+                newTexts.Add(txt);
+            }
+            _candidateOptionButtons = newButtons.ToArray();
+            _candidateOptionTexts = newTexts.ToArray();
+        }
+
+        private void EnsureV3CandidatePaginationButtons()
+        {
+            if (_candidateSelectionPanel == null || _cancelCandidateOptionButton == null) return;
+            if (_v3CandidatePrevButton == null)
+            {
+                var prevGo = UnityEngine.Object.Instantiate(_cancelCandidateOptionButton.gameObject, _cancelCandidateOptionButton.transform.parent);
+                prevGo.name = "V3CandidatePrevPageButton";
+                _v3CandidatePrevButton = prevGo.GetComponent<Button>();
+                _v3CandidatePrevButton.onClick.RemoveAllListeners();
+                _v3CandidatePrevButton.onClick.AddListener(OnPrevCandidatePageClicked);
+                prevGo.SetActive(false);
+            }
+            if (_v3CandidateNextButton == null)
+            {
+                var nextGo = UnityEngine.Object.Instantiate(_cancelCandidateOptionButton.gameObject, _cancelCandidateOptionButton.transform.parent);
+                nextGo.name = "V3CandidateNextPageButton";
+                _v3CandidateNextButton = nextGo.GetComponent<Button>();
+                _v3CandidateNextButton.onClick.RemoveAllListeners();
+                _v3CandidateNextButton.onClick.AddListener(OnNextCandidatePageClicked);
+                nextGo.SetActive(false);
+            }
+        }
+
+        public void OnPrevCandidatePageClicked()
+        {
+            if (!ConsumeInputLifecycle(_v3CandidatePrevButton?.gameObject)) return;
+            if (_candidatePageIndex <= 0) return;
+            _candidatePageIndex--;
+            RenderV3CandidatePage();
+        }
+
+        public void OnNextCandidatePageClicked()
+        {
+            if (!ConsumeInputLifecycle(_v3CandidateNextButton?.gameObject)) return;
+            int total = _presentedActionOptions.Count;
+            if (total <= V3CandidateSinglePageMax) return;
+            int pageCount = (total + V3CandidatePagedSize - 1) / V3CandidatePagedSize;
+            if (_candidatePageIndex >= pageCount - 1) return;
+            _candidatePageIndex++;
+            RenderV3CandidatePage();
+        }
+
+        private void RenderV3CandidatePage()
+        {
+            int total = _presentedActionOptions.Count;
+            bool paged = total > V3CandidateSinglePageMax;
+            int pageSize = paged ? V3CandidatePagedSize : V3CandidateSinglePageMax;
+            int pageCount = paged ? Math.Max(1, (total + pageSize - 1) / pageSize) : 1;
+            _candidatePageIndex = Math.Max(0, Math.Min(_candidatePageIndex, pageCount - 1));
+            _candidatePageStartIndex = _candidatePageIndex * pageSize;
+
+            for (int slotIdx = 0; slotIdx < _candidateOptionButtons.Length; slotIdx++)
+            {
+                var btn = _candidateOptionButtons[slotIdx];
+                var txt = slotIdx < _candidateOptionTexts.Length ? _candidateOptionTexts[slotIdx] : null;
+                int optionIndex = _candidatePageStartIndex + slotIdx;
+                bool visibleSlot = slotIdx < pageSize && optionIndex < total;
+
+                if (visibleSlot)
+                {
+                    var opt = _presentedActionOptions[optionIndex];
+                    string kindLabel = TileTextHelper.FormatCandidateActionKind(opt);
+                    string tilesText = TileTextHelper.FormatTileList(opt.TileIds);
+                    string signature = FormatCandidateFaceSignature(opt);
+                    bool showEntityBadge = _candidateDuplicateSignatures.Contains(signature);
+                    string entitySuffix = showEntityBadge ? $" #{FormatCompactEntityIds(opt.TileIds)}" : string.Empty;
+                    if (txt != null)
+                    {
+                        txt.text = $"{kindLabel}: {tilesText}{entitySuffix}";
+                    }
+
+                    if (btn != null)
+                    {
+                        btn.gameObject.SetActive(true);
+                        var rt = btn.GetComponent<RectTransform>();
+                        if (rt != null)
+                        {
+                            rt.anchoredPosition = GetV3CandidateOptionSlot(slotIdx);
+                            rt.sizeDelta = new Vector2(124f, 34f);
+                        }
+                        Image? cardImg = btn.GetComponent<Image>();
+                        if (cardImg != null)
+                        {
+                            cardImg.color = new Color(0.09f, 0.30f, 0.30f, 0.96f);
+                        }
+                        bool renderedSprites = RenderV3CandidateOptionVisuals(btn, opt, kindLabel, showEntityBadge ? FormatCompactEntityIds(opt.TileIds) : null);
+                        if (txt != null)
+                        {
+                            txt.gameObject.SetActive(!renderedSprites);
+                            if (!renderedSprites)
+                            {
+                                txt.color = Color.white;
+                                txt.enableAutoSizing = true;
+                                txt.fontSizeMin = 8f;
+                                txt.fontSizeMax = 11.5f;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    if (btn != null)
+                    {
+                        HideV3CandidateOptionVisuals(btn);
+                        btn.gameObject.SetActive(false);
+                    }
+                    if (txt != null) txt.text = string.Empty;
+                }
+            }
+
+            if (_v3CandidatePrevButton != null)
+            {
+                _v3CandidatePrevButton.gameObject.SetActive(paged);
+                if (paged)
+                {
+                    _v3CandidatePrevButton.interactable = _candidatePageIndex > 0;
+                    SetActionLabel(_v3CandidatePrevButton, $"上页 {_candidatePageIndex + 1}/{pageCount}");
+                    SetRect(_v3CandidatePrevButton.GetComponent<RectTransform>(), new Vector2(-370f, -22f), new Vector2(124f, 34f));
+                    SetV3ButtonVisual(_v3CandidatePrevButton, new Color(0.14f, 0.28f, 0.34f, 0.96f));
+                    SetV3ActionButtonTypography(_v3CandidatePrevButton);
+                }
+            }
+
+            if (_v3CandidateNextButton != null)
+            {
+                _v3CandidateNextButton.gameObject.SetActive(paged);
+                if (paged)
+                {
+                    _v3CandidateNextButton.interactable = _candidatePageIndex < pageCount - 1;
+                    SetActionLabel(_v3CandidateNextButton, $"下页 {_candidatePageIndex + 1}/{pageCount}");
+                    SetRect(_v3CandidateNextButton.GetComponent<RectTransform>(), new Vector2(-238f, -22f), new Vector2(124f, 34f));
+                    SetV3ButtonVisual(_v3CandidateNextButton, new Color(0.14f, 0.28f, 0.34f, 0.96f));
+                    SetV3ActionButtonTypography(_v3CandidateNextButton);
+                }
+            }
+
+            if (_cancelCandidateOptionButton != null)
+            {
+                _cancelCandidateOptionButton.gameObject.SetActive(true);
+                SetActionLabel(_cancelCandidateOptionButton, "取消选项");
+                SetRect(_cancelCandidateOptionButton.GetComponent<RectTransform>(), GetV3CandidateCancelSlot(), new Vector2(124f, 34f));
+                SetV3ButtonVisual(_cancelCandidateOptionButton, new Color(0.38f, 0.23f, 0.25f, 0.96f));
+                SetV3ActionButtonTypography(_cancelCandidateOptionButton);
+            }
+
+            if (_latestView != null)
+            {
+                RenderActionButtons(_latestView);
+            }
+        }
+
+        private static readonly Vector2[] V3CandidateOptionSlots =
+        {
+            // Strictly bounded inside open left/right felt pockets |x| in [176..432], y in [-201..-131]
+            // relative to screen center, keeping center river, compass, hand, side rivers and side walls clear
+            // across 1024x768, 1280x720 and 2560x1080.
+            new Vector2(238f, 14f),
+            new Vector2(-238f, 14f),
+            new Vector2(370f, 14f),
+            new Vector2(-370f, 14f),
+            new Vector2(238f, -22f),
+            new Vector2(-238f, -22f),
+            new Vector2(-370f, -22f)
+        };
+
+        private static Vector2 GetV3CandidateOptionSlot(int index)
+        {
+            int clamped = Math.Max(0, Math.Min(index, V3CandidateOptionSlots.Length - 1));
+            return V3CandidateOptionSlots[clamped];
+        }
+
+        private static Vector2 GetV3CandidateCancelSlot() => new Vector2(370f, -22f);
+
+        private static string FormatCandidateFaceSignature(PlayerLegalActionState option)
+        {
+            var sb = new StringBuilder(option.Action.ToString());
+            sb.Append(':');
+            for (int i = 0; i < option.TileIds.Count; i++)
+            {
+                if (i > 0) sb.Append('-');
+                uint id = option.TileIds[i];
+                bool red5 = id == 19 || id == 55 || id == 91;
+                sb.Append(red5 ? 'r' : 'n').Append(id / 4);
+            }
+            return sb.ToString();
+        }
+
+        private static string FormatCompactEntityIds(IReadOnlyList<uint> tileIds)
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < tileIds.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(tileIds[i]);
+            }
+            return sb.ToString();
+        }
+
+        private static void PopulateDuplicateCandidateSignatures(IReadOnlyList<PlayerLegalActionState> options, HashSet<string> duplicates)
+        {
+            duplicates.Clear();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < options.Count; i++)
+            {
+                string sig = FormatCandidateFaceSignature(options[i]);
+                if (!seen.Add(sig))
+                {
+                    duplicates.Add(sig);
+                }
+            }
+        }
+
+        private void EnsureV3CandidateBlocker()
+        {
+            if (_v3CandidateBlocker != null || _candidateSelectionPanel == null) return;
+            var blocker = new GameObject("V3CandidateInputBlocker", typeof(RectTransform), typeof(Image));
+            blocker.transform.SetParent(_candidateSelectionPanel.transform, false);
+            blocker.transform.SetAsFirstSibling();
+            var rt = (RectTransform)blocker.transform;
+            rt.anchorMin = new Vector2(0.5f, 0.5f);
+            rt.anchorMax = new Vector2(0.5f, 0.5f);
+            rt.anchoredPosition = new Vector2(0f, 162f);
+            rt.sizeDelta = new Vector2(4000f, 4000f);
+            var img = blocker.GetComponent<Image>();
+            img.color = new Color(0.02f, 0.06f, 0.10f, 0.18f);
+            img.raycastTarget = true;
+            _v3CandidateBlocker = blocker;
+        }
+
+        private void ConfigureV3CandidatePanelChrome(bool active)
+        {
+            if (_candidateSelectionPanel == null) return;
+            var rt = _candidateSelectionPanel.GetComponent<RectTransform>();
+            var bg = _candidateSelectionPanel.GetComponent<Image>();
+            if (active)
+            {
+                if (rt != null)
+                {
+                    rt.anchoredPosition = new Vector2(0f, -162f);
+                    rt.sizeDelta = new Vector2(880f, 76f);
+                }
+                if (bg != null)
+                {
+                    bg.color = new Color(0f, 0f, 0f, 0f);
+                    bg.raycastTarget = false;
+                }
+                EnsureV3CandidateBlocker();
+                if (_v3CandidateBlocker != null)
+                {
+                    _v3CandidateBlocker.SetActive(true);
+                    _v3CandidateBlocker.transform.SetAsFirstSibling();
+                }
+            }
+            else
+            {
+                if (_v3CandidateBlocker != null) _v3CandidateBlocker.SetActive(false);
+                if (_v3OriginalGeometryCaptured)
+                {
+                    SetRect(rt, _origCandidatePanelPos, _origCandidatePanelSize);
+                    if (bg != null && _origCandidatePanelColorCaptured)
+                    {
+                        bg.color = _origCandidatePanelColor;
+                        bg.raycastTarget = true;
+                    }
+                }
+            }
+        }
+
+        private bool RenderV3CandidateOptionVisuals(Button button, PlayerLegalActionState option, string kindLabel, string? entityTag)
+        {
+            int count = Math.Min(4, option.TileIds.Count);
+            if (count <= 0)
+            {
+                HideV3CandidateOptionVisuals(button);
+                return false;
+            }
+
+            Sprite?[] sprites = new Sprite?[count];
+            for (int i = 0; i < count; i++)
+            {
+                sprites[i] = TileFaceSprites.Get(option.TileIds[i]);
+                if (sprites[i] == null)
+                {
+                    HideV3CandidateOptionVisuals(button);
+                    return false;
+                }
+            }
+
+            Transform? rowTr = button.transform.Find("V3CandidateTilesRow");
+            GameObject rowGo = rowTr != null
+                ? rowTr.gameObject
+                : new GameObject("V3CandidateTilesRow", typeof(RectTransform));
+            if (rowTr == null) rowGo.transform.SetParent(button.transform, false);
+            var rowRt = (RectTransform)rowGo.transform;
+            rowRt.anchorMin = Vector2.zero;
+            rowRt.anchorMax = Vector2.one;
+            rowRt.offsetMin = Vector2.zero;
+            rowRt.offsetMax = Vector2.zero;
+            rowGo.SetActive(true);
+
+            TMP_FontAsset? referenceFont = (_candidateOptionTexts != null && _candidateOptionTexts.Length > 0 && _candidateOptionTexts[0] != null)
+                ? _candidateOptionTexts[0].font
+                : (_roundStatusText != null ? _roundStatusText.font : null);
+
+            Transform? kindTr = rowGo.transform.Find("V3CardKindLabel");
+            TextMeshProUGUI kindText;
+            if (kindTr == null)
+            {
+                var kindGo = new GameObject("V3CardKindLabel");
+                kindGo.SetActive(false);
+                kindGo.AddComponent<RectTransform>();
+                kindGo.transform.SetParent(rowGo.transform, false);
+                kindText = kindGo.AddComponent<TextMeshProUGUI>();
+                if (referenceFont != null) kindText.font = referenceFont;
+                kindGo.SetActive(true);
+            }
+            else
+            {
+                kindText = kindTr.GetComponent<TextMeshProUGUI>();
+            }
+
+            if (referenceFont != null && kindText.font == null)
+            {
+                kindText.font = referenceFont;
+            }
+            var kindRt = kindText.rectTransform;
+            kindRt.anchorMin = new Vector2(0f, 0.5f);
+            kindRt.anchorMax = new Vector2(0f, 0.5f);
+            kindRt.pivot = new Vector2(0f, 0.5f);
+            kindRt.anchoredPosition = new Vector2(4f, 0f);
+            kindRt.sizeDelta = new Vector2(32f, 28f);
+            kindText.text = kindLabel;
+            kindText.color = new Color(1f, 0.92f, 0.65f, 1f);
+            kindText.fontStyle = FontStyles.Bold;
+            kindText.alignment = TextAlignmentOptions.Center;
+            kindText.enableAutoSizing = true;
+            kindText.fontSizeMin = 8.5f;
+            kindText.fontSizeMax = 11.5f;
+            kindText.overflowMode = TextOverflowModes.Truncate;
+            kindText.raycastTarget = false;
+            kindText.gameObject.SetActive(true);
+
+            float areaStart = 37f;
+            float tileW = count >= 4 ? 18f : 21f;
+            float tileH = !string.IsNullOrEmpty(entityTag) ? 20f : (count >= 4 ? 26f : 27f);
+            float tileY = !string.IsNullOrEmpty(entityTag) ? 4f : 0f;
+            float gap = count >= 4 ? 1.5f : 3f;
+            float totalW = count * tileW + (count - 1) * gap;
+            float availW = 124f - areaStart - 4f;
+            float startX = areaStart + Math.Max(0f, (availW - totalW) * 0.5f);
+
+            for (int i = 0; i < 4; i++)
+            {
+                string slotName = $"V3CandidateTile_{i}";
+                Transform? tileTr = rowGo.transform.Find(slotName);
+                if (i >= count)
+                {
+                    if (tileTr != null) tileTr.gameObject.SetActive(false);
+                    continue;
+                }
+
+                uint tileId = option.TileIds[i];
+                bool isRedFive = tileId == 19 || tileId == 55 || tileId == 91;
+
+                GameObject tileBgGo = tileTr != null
+                    ? tileTr.gameObject
+                    : new GameObject(slotName, typeof(RectTransform), typeof(Image));
+                if (tileTr == null) tileBgGo.transform.SetParent(rowGo.transform, false);
+                var tileRt = (RectTransform)tileBgGo.transform;
+                tileRt.anchorMin = new Vector2(0f, 0.5f);
+                tileRt.anchorMax = new Vector2(0f, 0.5f);
+                tileRt.pivot = new Vector2(0f, 0.5f);
+                tileRt.anchoredPosition = new Vector2(startX + i * (tileW + gap), tileY);
+                tileRt.sizeDelta = new Vector2(tileW, tileH);
+
+                Image bgImg = tileBgGo.GetComponent<Image>();
+                bgImg.color = isRedFive
+                    ? new Color(1f, 0.93f, 0.91f, 1f)
+                    : new Color(0.99f, 0.985f, 0.955f, 1f);
+                bgImg.raycastTarget = false;
+
+                Transform? faceTr = tileBgGo.transform.Find("Face");
+                GameObject faceGo = faceTr != null
+                    ? faceTr.gameObject
+                    : new GameObject("Face", typeof(RectTransform), typeof(Image));
+                if (faceTr == null) faceGo.transform.SetParent(tileBgGo.transform, false);
+                var faceRt = (RectTransform)faceGo.transform;
+                faceRt.anchorMin = Vector2.zero;
+                faceRt.anchorMax = Vector2.one;
+                faceRt.offsetMin = new Vector2(1.5f, 1.5f);
+                faceRt.offsetMax = new Vector2(-1.5f, -1.5f);
+                Image faceImg = faceGo.GetComponent<Image>();
+                faceImg.sprite = sprites[i];
+                faceImg.preserveAspect = true;
+                faceImg.color = Color.white;
+                faceImg.raycastTarget = false;
+                faceGo.SetActive(true);
+
+                Transform? redTr = tileBgGo.transform.Find("V3RedFiveMark");
+                if (isRedFive)
+                {
+                    GameObject redGo = redTr != null
+                        ? redTr.gameObject
+                        : new GameObject("V3RedFiveMark", typeof(RectTransform), typeof(Image));
+                    if (redTr == null) redGo.transform.SetParent(tileBgGo.transform, false);
+                    var redRt = (RectTransform)redGo.transform;
+                    redRt.anchorMin = new Vector2(1f, 1f);
+                    redRt.anchorMax = new Vector2(1f, 1f);
+                    redRt.pivot = new Vector2(1f, 1f);
+                    redRt.anchoredPosition = new Vector2(-1f, -1f);
+                    redRt.sizeDelta = new Vector2(5f, 5f);
+                    Image redImg = redGo.GetComponent<Image>();
+                    redImg.color = new Color(0.86f, 0.16f, 0.16f, 1f);
+                    redImg.raycastTarget = false;
+                    redGo.SetActive(true);
+                }
+                else if (redTr != null)
+                {
+                    redTr.gameObject.SetActive(false);
+                }
+
+                tileBgGo.SetActive(true);
+            }
+
+            Transform? entityTr = rowGo.transform.Find("V3CardEntityLabel");
+            if (!string.IsNullOrEmpty(entityTag))
+            {
+                TextMeshProUGUI entityText;
+                if (entityTr == null)
+                {
+                    var entityGo = new GameObject("V3CardEntityLabel");
+                    entityGo.SetActive(false);
+                    entityGo.AddComponent<RectTransform>();
+                    entityGo.transform.SetParent(rowGo.transform, false);
+                    entityText = entityGo.AddComponent<TextMeshProUGUI>();
+                    if (referenceFont != null) entityText.font = referenceFont;
+                    entityGo.SetActive(true);
+                }
+                else
+                {
+                    entityText = entityTr.GetComponent<TextMeshProUGUI>();
+                }
+                if (referenceFont != null && entityText.font == null) entityText.font = referenceFont;
+                var entityRt = entityText.rectTransform;
+                entityRt.anchorMin = new Vector2(0f, 0f);
+                entityRt.anchorMax = new Vector2(1f, 0f);
+                entityRt.pivot = new Vector2(0.5f, 0f);
+                entityRt.anchoredPosition = new Vector2(16f, 0.5f);
+                entityRt.sizeDelta = new Vector2(-38f, 11f);
+                entityText.text = "#" + entityTag;
+                entityText.color = new Color(0.86f, 0.95f, 1f, 0.95f);
+                entityText.fontSize = 8.5f;
+                entityText.enableAutoSizing = true;
+                entityText.fontSizeMin = 6.5f;
+                entityText.fontSizeMax = 8.5f;
+                entityText.alignment = TextAlignmentOptions.Center;
+                entityText.overflowMode = TextOverflowModes.Truncate;
+                entityText.raycastTarget = false;
+                entityText.gameObject.SetActive(true);
+            }
+            else if (entityTr != null)
+            {
+                entityTr.gameObject.SetActive(false);
+            }
+
+            return true;
+        }
+
+        private static void HideV3CandidateOptionVisuals(Button button)
+        {
+            Transform? rowTr = button.transform.Find("V3CandidateTilesRow");
+            if (rowTr != null)
+            {
+                rowTr.gameObject.SetActive(false);
+            }
+        }
+
+        public void OnCancelCandidateOptionClicked()
+        {
+            if (!ConsumeInputLifecycle(_cancelCandidateOptionButton?.gameObject)) return;
+            CloseCandidateSelectionPanel();
+            if (_latestView != null)
+            {
+                RenderActionButtons(_latestView);
+            }
+        }
+
         public void CloseCandidateSelectionPanel()
         {
+            if (_v3CandidateBlocker != null)
+            {
+                _v3CandidateBlocker.SetActive(false);
+            }
+            if (_v3CandidatePrevButton != null) _v3CandidatePrevButton.gameObject.SetActive(false);
+            if (_v3CandidateNextButton != null) _v3CandidateNextButton.gameObject.SetActive(false);
             if (_candidateSelectionPanel != null)
             {
                 _candidateSelectionPanel.SetActive(false);
             }
+            if (_candidateOptionButtons != null)
+            {
+                for (int i = 0; i < _candidateOptionButtons.Length; i++)
+                {
+                    if (_candidateOptionButtons[i] != null)
+                    {
+                        HideV3CandidateOptionVisuals(_candidateOptionButtons[i]);
+                    }
+                }
+            }
+            _candidatePageIndex = 0;
+            _candidatePageStartIndex = 0;
+            _candidateDuplicateSignatures.Clear();
             _presentedActionOptions.Clear();
         }
 
@@ -2639,8 +3512,9 @@ namespace Mahjong.Unity.Table
             var btn = (_candidateOptionButtons != null && index >= 0 && index < _candidateOptionButtons.Length) ? _candidateOptionButtons[index]?.gameObject : null;
             if (!ConsumeInputLifecycle(btn)) return;
 
-            if (index < 0 || index >= _presentedActionOptions.Count) return;
-            var action = _presentedActionOptions[index];
+            int optionIndex = IsV3TableActive ? _candidatePageStartIndex + index : index;
+            if (optionIndex < 0 || optionIndex >= _presentedActionOptions.Count) return;
+            var action = _presentedActionOptions[optionIndex];
             CloseCandidateSelectionPanel();
             SubmitSpecificAction(action);
         }
@@ -2661,7 +3535,9 @@ namespace Mahjong.Unity.Table
             var outcome = _interactionState.BuildIntent(TableIntentKind.SubmitAction, ownerContext);
             if (outcome.Accepted && outcome.Intent != null)
             {
+                _riichiDeclarationMode = false;
                 SubmitIntentAsync(outcome.Intent);
+                RefreshInteractionUi(_latestView);
             }
             else
             {
@@ -3355,7 +4231,9 @@ namespace Mahjong.Unity.Table
             var outcome = _interactionState.BuildIntent(TableIntentKind.NextRound, ownerContext);
             if (outcome.Accepted && outcome.Intent != null)
             {
+                _riichiDeclarationMode = false;
                 SubmitIntentAsync(outcome.Intent);
+                RefreshInteractionUi(_latestView);
             }
             else
             {
@@ -3458,6 +4336,7 @@ namespace Mahjong.Unity.Table
             var command = intent.Command;
             UpdateStatusText($"已提交: {opName} (等待权威确认)...");
             RefreshInteractionUi(_latestView);
+            IntentSubmitted?.Invoke(intent);
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             CommandSubmission submission;
@@ -3941,6 +4820,9 @@ namespace Mahjong.Unity.Table
             _lastControlEpoch = null;
             _lastRoundId = null;
             _sleeveBeforeDraw = false;
+            _riichiDeclarationMode = false;
+            _automaticSettlementRoundId = null;
+            ResetLiteDoubleClick();
             _lastOwnerEpoch = null;
             _lastDisplayedSkipReason = null;
             SetControlButtons(visible: false, claimInteractable: false, releaseInteractable: false);
@@ -4027,6 +4909,7 @@ namespace Mahjong.Unity.Table
             CaptureRectAndAnchors(_controlStatusText?.rectTransform, out _origControlStatusPos, out _origControlStatusSize, out _origControlStatusAnchors);
             CaptureRectAndAnchors(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, out _origReleaseControlPos, out _origReleaseControlSize, out _origReleaseControlAnchors);
             CaptureRectAndAnchors(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, out _origClaimControlPos, out _origClaimControlSize, out _origClaimControlAnchors);
+            CaptureRectAndAnchors(_viewSettlementButton != null ? _viewSettlementButton.GetComponent<RectTransform>() : null, out _origViewSettlementPos, out _origViewSettlementSize, out _origViewSettlementAnchors);
             CaptureRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, out _origCheatPanelPos, out _origCheatPanelSize);
             CaptureRect(_cheatPointsText?.rectTransform, out _origCheatPointsPos, out _origCheatPointsSize);
             CaptureRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, out _origTileMarkPos, out _origTileMarkSize);
@@ -4035,17 +4918,41 @@ namespace Mahjong.Unity.Table
             CaptureRect(_actionPanelRoot != null ? _actionPanelRoot.GetComponent<RectTransform>() : null, out _origActionPanelPos, out _origActionPanelSize);
             Image? actionPanelBg = _actionPanelRoot != null ? _actionPanelRoot.GetComponent<Image>() : null;
             _origActionPanelRaycastTarget = actionPanelBg == null || actionPanelBg.raycastTarget;
+            if (actionPanelBg != null)
+            {
+                _origActionPanelColor = actionPanelBg.color;
+                _origActionPanelColorCaptured = true;
+            }
             _origActionButtonRects.Clear();
+            _origActionButtonColors.Clear();
             Button?[] actionBtns =
             {
                 _discardButton, _riichiButton, _kanButton, _chiButton, _ponButton,
-                _tsumoButton, _ronButton, _passButton, _cancelSelectionButton
+                _tsumoButton, _ronButton, _passButton, _cancelSelectionButton, _specialActionButton
             };
             for (int i = 0; i < actionBtns.Length; i++)
             {
                 Button? b = actionBtns[i];
                 CaptureRect(b != null ? b.GetComponent<RectTransform>() : null, out Vector2 bPos, out Vector2 bSize);
                 _origActionButtonRects.Add((b, bPos, bSize));
+                Image? bImg = b != null ? b.GetComponent<Image>() : null;
+                _origActionButtonColors.Add((b, bImg != null ? bImg.color : Color.white));
+            }
+            CaptureRect(_candidateSelectionPanel != null ? _candidateSelectionPanel.GetComponent<RectTransform>() : null, out _origCandidatePanelPos, out _origCandidatePanelSize);
+            Image? candBg = _candidateSelectionPanel != null ? _candidateSelectionPanel.GetComponent<Image>() : null;
+            if (candBg != null)
+            {
+                _origCandidatePanelColor = candBg.color;
+                _origCandidatePanelColorCaptured = true;
+            }
+            CaptureRect(_cancelCandidateOptionButton != null ? _cancelCandidateOptionButton.GetComponent<RectTransform>() : null, out _origCancelCandidatePos, out _origCancelCandidateSize);
+            _origCandidateButtonRects.Clear();
+            for (int i = 0; i < _candidateOptionButtons.Length; i++)
+            {
+                Button? cb = _candidateOptionButtons[i];
+                CaptureRect(cb != null ? cb.GetComponent<RectTransform>() : null, out Vector2 cbPos, out Vector2 cbSize);
+                Image? cbImg = cb != null ? cb.GetComponent<Image>() : null;
+                _origCandidateButtonRects.Add((cb, cbPos, cbSize, cbImg != null ? cbImg.color : Color.white));
             }
             CaptureRect(_statusBannerText?.rectTransform, out _origStatusBannerPos, out _origStatusBannerSize);
             CaptureRect(_animationBannerText?.rectTransform, out _origAnimationBannerPos, out _origAnimationBannerSize);
@@ -4092,6 +4999,7 @@ namespace Mahjong.Unity.Table
 
             if (_roundStatusText != null) _roundStatusText.gameObject.SetActive(!useV3);
             if (_wallRemainingText != null) _wallRemainingText.gameObject.SetActive(!useV3);
+            if (_doraIndicatorsText != null) _doraIndicatorsText.gameObject.SetActive(!useV3);
             if (useV3) HideLegacyOwnHand();
 
             if (_seatViews != null)
@@ -4127,6 +5035,8 @@ namespace Mahjong.Unity.Table
                     SetAnchoredRect(_controlStatusText?.rectTransform, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -24f), new Vector2(112f, 22f));
                     SetAnchoredRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -58f), new Vector2(112f, 32f));
                     SetAnchoredRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -96f), new Vector2(112f, 32f));
+                    SetAnchoredRect(_viewSettlementButton != null ? _viewSettlementButton.GetComponent<RectTransform>() : null, new Vector2(1f, 1f), new Vector2(1f, 1f), new Vector2(-68f, -134f), new Vector2(112f, 32f));
+                    SetCompactButtonTypography(_viewSettlementButton, true);
                     SetRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, new Vector2(532f, -219f), new Vector2(204f, 46f));
                     SetRect(_cheatPointsText?.rectTransform, new Vector2(0f, 12f), new Vector2(196f, 18f));
                     SetRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, new Vector2(-64f, -11f), new Vector2(56f, 22f));
@@ -4137,8 +5047,17 @@ namespace Mahjong.Unity.Table
                     SetCompactButtonTypography(_beamSwapButton, true);
                     SetRect(_actionPanelRoot != null ? _actionPanelRoot.GetComponent<RectTransform>() : null, new Vector2(0f, -152f), _origActionPanelSize);
                     Image? v3PanelImg = _actionPanelRoot != null ? _actionPanelRoot.GetComponent<Image>() : null;
-                    if (v3PanelImg != null) v3PanelImg.raycastTarget = false;
+                    if (v3PanelImg != null)
+                    {
+                        v3PanelImg.raycastTarget = false;
+                        v3PanelImg.color = new Color(0f, 0f, 0f, 0f);
+                    }
                     ReflowV3ActionButtons();
+                    ApplyV3ActionButtonStyles();
+                    if (_candidateSelectionPanel != null && _candidateSelectionPanel.activeSelf)
+                    {
+                        ConfigureV3CandidatePanelChrome(active: true);
+                    }
                     SetRect(_handSortButton != null ? _handSortButton.GetComponent<RectTransform>() : null, new Vector2(-576f, -324f), new Vector2(104f, 38f));
                     if (_canvasBackgroundImage != null) _canvasBackgroundImage.color = new Color32(10, 22, 34, 255);
                 }
@@ -4159,6 +5078,8 @@ namespace Mahjong.Unity.Table
                     SetAnchoredRect(_controlStatusText?.rectTransform, new Vector2(_origControlStatusAnchors.x, _origControlStatusAnchors.y), new Vector2(_origControlStatusAnchors.z, _origControlStatusAnchors.w), _origControlStatusPos, _origControlStatusSize);
                     SetAnchoredRect(_releaseControlButton != null ? _releaseControlButton.GetComponent<RectTransform>() : null, new Vector2(_origReleaseControlAnchors.x, _origReleaseControlAnchors.y), new Vector2(_origReleaseControlAnchors.z, _origReleaseControlAnchors.w), _origReleaseControlPos, _origReleaseControlSize);
                     SetAnchoredRect(_claimControlButton != null ? _claimControlButton.GetComponent<RectTransform>() : null, new Vector2(_origClaimControlAnchors.x, _origClaimControlAnchors.y), new Vector2(_origClaimControlAnchors.z, _origClaimControlAnchors.w), _origClaimControlPos, _origClaimControlSize);
+                    SetAnchoredRect(_viewSettlementButton != null ? _viewSettlementButton.GetComponent<RectTransform>() : null, new Vector2(_origViewSettlementAnchors.x, _origViewSettlementAnchors.y), new Vector2(_origViewSettlementAnchors.z, _origViewSettlementAnchors.w), _origViewSettlementPos, _origViewSettlementSize);
+                    SetCompactButtonTypography(_viewSettlementButton, false);
                     SetRect(_cheatPanelRoot != null ? _cheatPanelRoot.GetComponent<RectTransform>() : null, _origCheatPanelPos, _origCheatPanelSize);
                     SetRect(_cheatPointsText?.rectTransform, _origCheatPointsPos, _origCheatPointsSize);
                     SetRect(_tileMarkButton != null ? _tileMarkButton.GetComponent<RectTransform>() : null, _origTileMarkPos, _origTileMarkSize);
@@ -4169,11 +5090,46 @@ namespace Mahjong.Unity.Table
                     SetCompactButtonTypography(_beamSwapButton, false);
                     SetRect(_actionPanelRoot != null ? _actionPanelRoot.GetComponent<RectTransform>() : null, _origActionPanelPos, _origActionPanelSize);
                     Image? origPanelImg = _actionPanelRoot != null ? _actionPanelRoot.GetComponent<Image>() : null;
-                    if (origPanelImg != null) origPanelImg.raycastTarget = _origActionPanelRaycastTarget;
+                    if (origPanelImg != null)
+                    {
+                        origPanelImg.raycastTarget = _origActionPanelRaycastTarget;
+                        if (_origActionPanelColorCaptured) origPanelImg.color = _origActionPanelColor;
+                    }
                     for (int i = 0; i < _origActionButtonRects.Count; i++)
                     {
                         var item = _origActionButtonRects[i];
                         SetRect(item.Btn != null ? item.Btn.GetComponent<RectTransform>() : null, item.Pos, item.Size);
+                    }
+                    for (int i = 0; i < _origActionButtonColors.Count; i++)
+                    {
+                        var item = _origActionButtonColors[i];
+                        Image? bImg = item.Btn != null ? item.Btn.GetComponent<Image>() : null;
+                        if (bImg != null) bImg.color = item.Color;
+                    }
+                    ConfigureV3CandidatePanelChrome(active: false);
+                    if (_v3CandidatePrevButton != null) _v3CandidatePrevButton.gameObject.SetActive(false);
+                    if (_v3CandidateNextButton != null) _v3CandidateNextButton.gameObject.SetActive(false);
+                    if (_specialActionButton != null) _specialActionButton.gameObject.SetActive(false);
+                    for (int i = 0; i < _origCandidateButtonRects.Count; i++)
+                    {
+                        var item = _origCandidateButtonRects[i];
+                        if (item.Btn == null) continue;
+                        SetRect(item.Btn.GetComponent<RectTransform>(), item.Pos, item.Size);
+                        Image? cbImg = item.Btn.GetComponent<Image>();
+                        if (cbImg != null) cbImg.color = item.Color;
+                        HideV3CandidateOptionVisuals(item.Btn);
+                    }
+                    if (_candidateOptionTexts != null)
+                    {
+                        for (int i = 0; i < _candidateOptionTexts.Length; i++)
+                        {
+                            if (_candidateOptionTexts[i] != null) _candidateOptionTexts[i].gameObject.SetActive(true);
+                        }
+                    }
+                    if (_cancelCandidateOptionButton != null)
+                    {
+                        SetRect(_cancelCandidateOptionButton.GetComponent<RectTransform>(), _origCancelCandidatePos, _origCancelCandidateSize);
+                        SetActionLabel(_cancelCandidateOptionButton, "取消");
                     }
                     SetRect(_handSortButton != null ? _handSortButton.GetComponent<RectTransform>() : null, _origHandSortPos, _origHandSortSize);
                     if (_canvasBackgroundImage != null) _canvasBackgroundImage.color = _origCanvasBackgroundColor;
@@ -4758,6 +5714,17 @@ namespace Mahjong.Unity.Table
             };
         }
 
+        public static string FormatCandidateActionKind(PlayerLegalActionState action)
+        {
+            if (action.Action == PlayerActionKind.DeclareKan && !string.IsNullOrEmpty(action.OptionId))
+            {
+                if (action.OptionId.StartsWith("closed-kan-", StringComparison.Ordinal)) return "暗杠";
+                if (action.OptionId.StartsWith("added-kan-", StringComparison.Ordinal)) return "加杠";
+                if (action.OptionId.StartsWith("open-kan-", StringComparison.Ordinal)) return "大明杠";
+            }
+            return FormatActionKind(action.Action);
+        }
+
         public static string FormatActionKind(PlayerActionKind kind)
         {
             return kind switch
@@ -4771,6 +5738,7 @@ namespace Mahjong.Unity.Table
                 PlayerActionKind.DeclareRon => "荣和",
                 PlayerActionKind.Pass => "跳过",
                 PlayerActionKind.DeclareAbortiveDraw => "流局申请",
+                PlayerActionKind.DeclareAgariYame => "和了终局",
                 _ => "操作"
             };
         }

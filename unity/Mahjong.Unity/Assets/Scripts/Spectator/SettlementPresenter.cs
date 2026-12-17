@@ -51,6 +51,9 @@ namespace Mahjong.Unity.Spectator
         public TextMeshProUGUI? ScoreBreakdownText => _scoreBreakdownText;
         public TextMeshProUGUI? PaymentsText => _paymentsText;
         public TextMeshProUGUI? NewScoresText => _newScoresText;
+        public string? CurrentRoundInfoSummary => _roundInfoText != null ? _roundInfoText.text : null;
+        public string? CurrentPaymentsSummary => _paymentsText != null ? _paymentsText.text : null;
+        public string? CurrentNewScoresSummary => _newScoresText != null ? _newScoresText.text : null;
         public GameObject? MatchSummaryRoot => _matchSummaryRoot;
         public TextMeshProUGUI? MatchRankingsText => _matchRankingsText;
         public PrivateLedgerPresenter? PrivateLedger => _privateLedger;
@@ -137,6 +140,7 @@ namespace Mahjong.Unity.Spectator
 
         private void Start()
         {
+            EnsurePointerLifecycleTrigger(_backButton);
             if (_localLiteMode && _backButton != null) ConfigureLiteActions();
             if (_sessionView != null) UpdateSessionState(_sessionView.Current);
             if (_backButton != null)
@@ -267,12 +271,20 @@ namespace Mahjong.Unity.Spectator
 
             if (_titleText != null)
             {
+                string nextWindLabel = liteMatch?.RoundWind switch
+                {
+                    1 => "东",
+                    2 => "南",
+                    3 => "西",
+                    4 => "北",
+                    _ => "东"
+                };
                 _titleText.text = _localLiteMode
                     ? liteMatch == null ? "【单局结算】 G2 Local Lite"
                         : liteMatch.Finished ? "【整场结算】"
                         : fastContinue ? "四风连打，进入下一小局"
                         : "【本局结算】 下一局：" +
-                          (liteMatch.RoundWind == 1 ? "东" : "南") +
+                          nextWindLabel +
                           (liteMatch.RoundNumber + 1) + "局（5 秒后继续）"
                     : match.IsFinished ? "【终局对局结算】" : "【本局结算】";
             }
@@ -281,6 +293,14 @@ namespace Mahjong.Unity.Spectator
             {
                 bool canContinue = round != null && !string.IsNullOrEmpty(round.RoundId) && !liteMatch.Finished;
                 _restartButton.gameObject.SetActive(canContinue);
+                if (_backButton != null)
+                {
+                    RectTransform? backRt = _backButton.GetComponent<RectTransform>();
+                    if (backRt != null)
+                    {
+                        backRt.anchoredPosition = canContinue ? new Vector2(-150f, -325f) : new Vector2(0f, -325f);
+                    }
+                }
                 if (!canContinue)
                 {
                     _continueAt = double.PositiveInfinity;
@@ -322,7 +342,11 @@ namespace Mahjong.Unity.Spectator
 
                 if (_yakuListText != null)
                 {
-                    if (round.Yaku.Count > 0)
+                    bool hasLiteDora = _localLiteMode &&
+                                       round.Breakdown != null &&
+                                       (round.Breakdown.DoraCount > 0 ||
+                                        (round.Breakdown.UraAuthorized && round.Breakdown.UraCount > 0));
+                    if (round.Yaku.Count > 0 || hasLiteDora)
                     {
                         var sb = new StringBuilder("【役种列表】\n");
                         sb.AppendLine($"席位{round.WinnerSeat}:");
@@ -333,6 +357,10 @@ namespace Mahjong.Unity.Spectator
                         if (round.Breakdown != null && round.Breakdown.DoraCount > 0)
                         {
                             sb.AppendLine($"  - 宝牌 ({round.Breakdown.DoraCount}番)");
+                        }
+                        if (_localLiteMode && round.Breakdown != null && round.Breakdown.UraAuthorized && round.Breakdown.UraCount > 0)
+                        {
+                            sb.AppendLine($"  - 里宝牌 ({round.Breakdown.UraCount}番)");
                         }
                         _yakuListText.text = sb.ToString().TrimEnd();
                     }
@@ -346,13 +374,45 @@ namespace Mahjong.Unity.Spectator
                 {
                     if (round.WinnerSeat >= 0)
                     {
-                        _scoreBreakdownText.text = $"【番符得分明细】\n席位{round.WinnerSeat}: {round.Han}番{round.Fu}符 -> 算分总计: {round.Score}点";
+                        if (_localLiteMode)
+                        {
+                            string winTileLabel = FormatTileLabel(round.WinTileId);
+                            _scoreBreakdownText.text = $"【番符得分明细】\n席位{round.WinnerSeat}: {round.Han}番{round.Fu}符 (和牌: {winTileLabel}) -> 算分总计: {round.Score}点";
+                        }
+                        else
+                        {
+                            _scoreBreakdownText.text = $"【番符得分明细】\n席位{round.WinnerSeat}: {round.Han}番{round.Fu}符 -> 算分总计: {round.Score}点";
+                        }
+                    }
+                    else if (_localLiteMode && !string.IsNullOrEmpty(round.DrawReason))
+                    {
+                        if (round.TenpaiSeats.Count > 0)
+                        {
+                            var sb = new StringBuilder("【流局听牌席位】\n");
+                            for (int i = 0; i < round.TenpaiSeats.Count; i++)
+                            {
+                                if (i > 0) sb.Append(" | ");
+                                sb.Append($"席位{round.TenpaiSeats[i]}");
+                            }
+                            _scoreBreakdownText.text = sb.ToString();
+                        }
+                        else
+                        {
+                            _scoreBreakdownText.text = "【流局听牌席位】\n无人听牌";
+                        }
                     }
                     else
                     {
                         _scoreBreakdownText.text = string.Empty;
                     }
                 }
+
+                LocalLiteRoundSettlementSummary? liteSummary = _localLiteMode
+                    ? liteMatch?.LastRoundSettlement ?? (_navigation as ILocalLiteRoundSettlementSource)?.LastRoundSettlement
+                    : null;
+                bool hasMatchedLiteSummary = liteSummary != null &&
+                                             !string.IsNullOrEmpty(round.RoundId) &&
+                                             string.Equals(liteSummary.RoundId, round.RoundId, StringComparison.Ordinal);
 
                 if (_paymentsText != null)
                 {
@@ -365,6 +425,39 @@ namespace Mahjong.Unity.Spectator
                         }
                         _paymentsText.text = sb.ToString().TrimEnd();
                     }
+                    else if (_localLiteMode && hasMatchedLiteSummary && liteSummary!.TotalDeltas.Count == 4)
+                    {
+                        bool anyDelta = false;
+                        for (int s = 0; s < 4; s++)
+                        {
+                            if (liteSummary.TotalDeltas[s] != 0)
+                            {
+                                anyDelta = true;
+                                break;
+                            }
+                        }
+
+                        if (!anyDelta)
+                        {
+                            _paymentsText.text = "【点棒收付变动】\n无点棒变动（各席 0点）";
+                        }
+                        else
+                        {
+                            var sb = new StringBuilder("【点棒收付变动】\n");
+                            for (int s = 0; s < 4; s++)
+                            {
+                                if (s > 0) sb.Append(" | ");
+                                long delta = liteSummary.TotalDeltas[s];
+                                string signed = delta > 0 ? $"+{delta}" : delta.ToString();
+                                sb.Append($"席位{s}: {signed}点");
+                            }
+                            _paymentsText.text = sb.ToString();
+                        }
+                    }
+                    else if (_localLiteMode)
+                    {
+                        _paymentsText.text = "【点棒收付变动】\n权威点棒明细尚未到达";
+                    }
                     else
                     {
                         _paymentsText.text = string.Empty;
@@ -373,15 +466,30 @@ namespace Mahjong.Unity.Spectator
 
                 if (_newScoresText != null)
                 {
-                    if (round.NewScores.Count > 0)
+                    IReadOnlyList<SeatScoreItem> effectiveScores = round.NewScores;
+                    if (effectiveScores.Count == 0 && _localLiteMode && hasMatchedLiteSummary && liteSummary!.FinalScores.Count == 4)
+                    {
+                        var fallbackScores = new List<SeatScoreItem>(4);
+                        for (int s = 0; s < 4; s++)
+                        {
+                            fallbackScores.Add(new SeatScoreItem(s, liteSummary.FinalScores[s]));
+                        }
+                        effectiveScores = fallbackScores;
+                    }
+
+                    if (effectiveScores.Count > 0)
                     {
                         var sb = new StringBuilder("【结算后点棒】: ");
-                        for (int i = 0; i < round.NewScores.Count; i++)
+                        for (int i = 0; i < effectiveScores.Count; i++)
                         {
                             if (i > 0) sb.Append(" | ");
-                            sb.Append($"席位{round.NewScores[i].Seat}: {round.NewScores[i].Score}点");
+                            sb.Append($"席位{effectiveScores[i].Seat}: {effectiveScores[i].Score}点");
                         }
                         _newScoresText.text = sb.ToString();
+                    }
+                    else if (_localLiteMode)
+                    {
+                        _newScoresText.text = "【结算后点棒】: 数据尚未到达";
                     }
                     else
                     {
@@ -447,6 +555,10 @@ namespace Mahjong.Unity.Spectator
         {
             _continueAt = double.PositiveInfinity;
             _countdownRoundId = null;
+            _lastLiteSettlementRound = null;
+            _restarting = false;
+            _returningToMenu = false;
+            _activePreparation = null;
             if (_titleText != null) _titleText.text = "结算画面";
             if (_roundInfoText != null) _roundInfoText.text = string.Empty;
             if (_winSummaryText != null) _winSummaryText.text = string.Empty;
@@ -502,6 +614,7 @@ namespace Mahjong.Unity.Spectator
             if (_backButton == null) return;
             _restartButton = Instantiate(_backButton, _backButton.transform.parent);
             _restartButton.name = "LocalLiteRestartButton";
+            EnsurePointerLifecycleTrigger(_restartButton);
             _restartButton.onClick.RemoveAllListeners();
             _restartButton.onClick.AddListener(OnRestartClicked);
             SetLiteLabel(_backButton, "返回开始", "Back to menu");
@@ -513,6 +626,14 @@ namespace Mahjong.Unity.Spectator
                 SetLiteLabel(_restartButton, "再开一局", "New round");
             RectTransform restart = _restartButton.GetComponent<RectTransform>();
             if (restart != null) restart.anchoredPosition = new Vector2(150f, -325f);
+        }
+
+        private static void EnsurePointerLifecycleTrigger(Button? button)
+        {
+            if (button != null && button.GetComponent<UiPointerLifecycleTrigger>() == null)
+            {
+                button.gameObject.AddComponent<UiPointerLifecycleTrigger>();
+            }
         }
 
         private static void SetLiteLabel(Button button, string label, string fallback)
@@ -557,6 +678,30 @@ namespace Mahjong.Unity.Spectator
         {
             TMP_Text? text = button.GetComponentInChildren<TMP_Text>(true);
             if (text != null) text.text = label;
+        }
+
+        private static string FormatTileLabel(uint tileId)
+        {
+            if (tileId > 135) return $"?[{tileId}]";
+            if (tileId == 19) return "赤5万";
+            if (tileId == 55) return "赤5索";
+            if (tileId == 91) return "赤5筒";
+
+            int kind = (int)(tileId / 4);
+            if (kind < 9) return $"{kind + 1}万";
+            if (kind < 18) return $"{kind - 8}索";
+            if (kind < 27) return $"{kind - 17}筒";
+            return kind switch
+            {
+                27 => "东",
+                28 => "南",
+                29 => "西",
+                30 => "北",
+                31 => "白",
+                32 => "发",
+                33 => "中",
+                _ => $"?[{tileId}]"
+            };
         }
 
         private void OnRestartClicked()

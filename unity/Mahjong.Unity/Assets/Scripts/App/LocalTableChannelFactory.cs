@@ -303,6 +303,45 @@ namespace Mahjong.Unity.App
             return match?.DescribeRuntimeForTest() ?? "match=null";
         }
 
+        public bool TryGetTerminalRoundResult(
+            out string roundId,
+            out IReadOnlyList<long> finalScores,
+            out IReadOnlyList<long> totalDeltas)
+        {
+            LocalTableRoom? room = Volatile.Read(ref _room);
+            if (room != null && room.TryGetTerminalResult(out roundId, out finalScores, out totalDeltas))
+            {
+                return true;
+            }
+
+            LocalMatchSnapshot? match = CurrentMatch;
+            if (match != null && match.Records != null && match.Records.Count > 0)
+            {
+                int lastIdx = match.Records.Count - 1;
+                LocalMatchRoundRecord last = match.Records[lastIdx];
+                if (last.FinalScores.Count == 4)
+                {
+                    IReadOnlyList<long> prev = lastIdx > 0 && match.Records[lastIdx - 1].FinalScores.Count == 4
+                        ? match.Records[lastIdx - 1].FinalScores
+                        : new long[] { 25_000L, 25_000L, 25_000L, 25_000L };
+                    var deltas = new long[4];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        deltas[i] = last.FinalScores[i] - prev[i];
+                    }
+                    roundId = last.RoundId;
+                    finalScores = last.FinalScores;
+                    totalDeltas = Array.AsReadOnly(deltas);
+                    return true;
+                }
+            }
+
+            roundId = string.Empty;
+            finalScores = Array.Empty<long>();
+            totalDeltas = Array.Empty<long>();
+            return false;
+        }
+
         public Task<ITableChannel> CreateAsync(
             TableTransportKind kind,
             CancellationToken cancellationToken)

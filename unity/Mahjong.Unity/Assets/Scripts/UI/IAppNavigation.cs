@@ -114,10 +114,33 @@ namespace Mahjong.Unity.UI
         Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation);
     }
 
+    public sealed class LocalLiteRoundSettlementSummary
+    {
+        public LocalLiteRoundSettlementSummary(
+            string roundId,
+            IReadOnlyList<long> finalScores,
+            IReadOnlyList<long> totalDeltas)
+        {
+            RoundId = roundId ?? string.Empty;
+            FinalScores = finalScores ?? Array.Empty<long>();
+            TotalDeltas = totalDeltas ?? Array.Empty<long>();
+        }
+
+        public string RoundId { get; }
+        public IReadOnlyList<long> FinalScores { get; }
+        public IReadOnlyList<long> TotalDeltas { get; }
+    }
+
+    public interface ILocalLiteRoundSettlementSource
+    {
+        LocalLiteRoundSettlementSummary? LastRoundSettlement { get; }
+    }
+
     public sealed class LocalLiteMatchProgress
     {
         public LocalLiteMatchProgress(int roundWind, int roundNumber, int honba,
-            IReadOnlyList<long> scores, bool finished, IReadOnlyList<int> rankingSeats)
+            IReadOnlyList<long> scores, bool finished, IReadOnlyList<int> rankingSeats,
+            LocalLiteRoundSettlementSummary? lastRoundSettlement = null)
         {
             RoundWind = roundWind;
             RoundNumber = roundNumber;
@@ -125,6 +148,7 @@ namespace Mahjong.Unity.UI
             Scores = scores;
             Finished = finished;
             RankingSeats = rankingSeats;
+            LastRoundSettlement = lastRoundSettlement;
         }
 
         public int RoundWind { get; }
@@ -133,6 +157,7 @@ namespace Mahjong.Unity.UI
         public IReadOnlyList<long> Scores { get; }
         public bool Finished { get; }
         public IReadOnlyList<int> RankingSeats { get; }
+        public LocalLiteRoundSettlementSummary? LastRoundSettlement { get; }
     }
 
     public interface ILocalLiteMatchNavigation

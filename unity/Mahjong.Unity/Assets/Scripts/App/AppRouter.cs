@@ -24,7 +24,8 @@ namespace Mahjong.Unity.App
     }
 
     public sealed class AppRouter : IAppNavigation, ILocalLiteNavigation,
-        ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation, ILocalLiteMatchNavigation
+        ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation, ILocalLiteMatchNavigation,
+        ILocalLiteRoundSettlementSource
     {
         private readonly AppComposition _composition;
         private readonly BackRouter _backRouter;
@@ -36,6 +37,8 @@ namespace Mahjong.Unity.App
         private PreparedOpening? _openingPreparation;
         private bool _currentRoundRecorded;
         private bool _settlementOpening;
+        private string? _lastAutoOpenedSettlementRoundId;
+        private LocalLiteRoundSettlementSummary? _lastRoundSettlementSummary;
 
         public event Action<SceneId>? SceneLoaded;
 
@@ -77,8 +80,11 @@ namespace Mahjong.Unity.App
         public bool TryOpenLocalMatchSettlement(string roundId)
         {
             if (_currentScene != SceneId.Table || _settlementOpening || _isTransitioning || IsStartInFlight ||
+                string.IsNullOrEmpty(roundId) ||
+                string.Equals(_lastAutoOpenedSettlementRoundId, roundId, StringComparison.Ordinal) ||
                 _composition.CurrentProductMatch is not { } match ||
                 !string.Equals(match.RoundId, roundId, StringComparison.Ordinal)) return false;
+            _lastAutoOpenedSettlementRoundId = roundId;
             OpenSettlement();
             return true;
         }
@@ -96,6 +102,7 @@ namespace Mahjong.Unity.App
                     if (generation != Volatile.Read(ref _navigationGeneration)) return;
                     _currentRoundRecorded = true;
                 }
+                _lastRoundSettlementSummary = _composition.CurrentTerminalRoundSummary ?? _lastRoundSettlementSummary;
                 await LoadAsync(SceneId.Settlement);
             }
             catch (Exception ex)
@@ -106,6 +113,11 @@ namespace Mahjong.Unity.App
             finally { _settlementOpening = false; }
         }
 
+        public LocalLiteRoundSettlementSummary? LastRoundSettlement =>
+            _composition.Config.localLiteMode
+                ? _composition.CurrentTerminalRoundSummary ?? _lastRoundSettlementSummary
+                : null;
+
         public LocalLiteMatchProgress? CurrentMatchProgress
         {
             get
@@ -114,7 +126,8 @@ namespace Mahjong.Unity.App
                 return match == null ? null : new LocalLiteMatchProgress(
                     match.RoundWind, match.RoundNumber, match.Honba,
                     match.Finished ? match.FinalScores : match.Scores,
-                    match.Finished, match.RankingSeats);
+                    match.Finished, match.RankingSeats,
+                    LastRoundSettlement);
             }
         }
 
@@ -389,6 +402,8 @@ namespace Mahjong.Unity.App
                 }
 
                 _lastCharacterId = characterId;
+                _lastAutoOpenedSettlementRoundId = null;
+                _lastRoundSettlementSummary = null;
                 if (_composition.Config.localLiteMode)
                     LocalLiteRunContext.RecordStage(scenarioId, "table");
 
@@ -558,6 +573,8 @@ namespace Mahjong.Unity.App
                 }
                 await _composition.EndProductMatchAsync(CancellationToken.None);
                 _currentRoundRecorded = false;
+                _lastAutoOpenedSettlementRoundId = null;
+                _lastRoundSettlementSummary = null;
                 bool loaded = await LoadAsyncInternal(SceneId.Menu);
                 if (loaded && _composition.Config.localLiteMode)
                 {

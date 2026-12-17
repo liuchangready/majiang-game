@@ -378,5 +378,59 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.AreEqual(3, match.Rankings[3].Seat);
             Assert.AreEqual(12000, match.Rankings[3].FinalScore);
         }
+
+        [Test]
+        public void SettlementModelExtractor_NonLiteRemoteSpectatorAndPlayer_LeavesNewScoresEmptyUntilScoreSettled()
+        {
+            foreach (var role in new[] { ProtocolRole.Spectator, ProtocolRole.Player })
+            {
+                int seat = role == ProtocolRole.Spectator ? -1 : 0;
+                var snap = new PublicSnapshot
+                {
+                    SessionId = "sess_remote",
+                    RoundId = "r-remote-1",
+                    View = new PublicMatchView
+                    {
+                        SettlementRoundId = "r-remote-1",
+                        Board = new PublicBoardView(),
+                        Session = new PublicSessionSummary { Finished = true }
+                    }
+                };
+                for (int s = 0; s < 4; s++)
+                {
+                    snap.View.Board.Scores.Add(new ScoreView { Seat = s, Score = 25000 });
+                    snap.View.Session.FinalScores.Add(new ScoreView { Seat = s, Score = 20000 + s * 2000 });
+                }
+                snap.View.SettlementEvents.Add(new PublicEventEnvelope
+                {
+                    RonWin = new RonWin { Winner = 1, Loser = 2, Han = 2, Fu = 30, Score = 2000 }
+                });
+
+                var beforeSettled = new SessionViewState(
+                    1, TableConnectionState.Ready, CreateBinding("sess_remote", role: role, seat: seat),
+                    null, snap, null, null, null);
+                var roundBefore = SettlementModelExtractor.ExtractRound(beforeSettled);
+                Assert.IsNotNull(roundBefore);
+                Assert.AreEqual(0, roundBefore!.NewScores.Count,
+                    $"Role {role}: NewScores must remain empty before ScoreSettled arrives.");
+
+                var settledEnv = new PublicEventEnvelope { ScoreSettled = new ScoreSettled() };
+                settledEnv.ScoreSettled.Payments.Add(new PaymentView { FromSeat = 2, ToSeat = 1, Amount = 2000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 0, Score = 25000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 1, Score = 27000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 2, Score = 23000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 3, Score = 25000 });
+                snap.View.SettlementEvents.Add(settledEnv);
+
+                var afterSettled = new SessionViewState(
+                    2, TableConnectionState.Ready, CreateBinding("sess_remote", role: role, seat: seat),
+                    null, snap, null, null, null);
+                var roundAfter = SettlementModelExtractor.ExtractRound(afterSettled);
+                Assert.IsNotNull(roundAfter);
+                Assert.AreEqual(4, roundAfter!.NewScores.Count);
+                Assert.AreEqual(27000, roundAfter.NewScores[1].Score);
+                Assert.AreEqual(23000, roundAfter.NewScores[2].Score);
+            }
+        }
     }
 }

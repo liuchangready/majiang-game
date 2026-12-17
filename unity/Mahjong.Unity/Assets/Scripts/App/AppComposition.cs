@@ -224,6 +224,18 @@ namespace Mahjong.Unity.App
             ChannelFactory is LocalTableChannelFactory local && local.ProductMatchActive
                 ? local.CurrentMatch : null;
 
+        public LocalLiteRoundSettlementSummary? CurrentTerminalRoundSummary
+        {
+            get
+            {
+                if (!Config.localLiteMode || ChannelFactory is not LocalTableChannelFactory local)
+                    return null;
+                return local.TryGetTerminalRoundResult(out string roundId, out var finalScores, out var totalDeltas)
+                    ? new LocalLiteRoundSettlementSummary(roundId, finalScores, totalDeltas)
+                    : null;
+            }
+        }
+
         public Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken) =>
             ChannelFactory is LocalTableChannelFactory local
                 ? local.BeginProductMatchAsync(length, cancellationToken)
