@@ -139,6 +139,12 @@ namespace Mahjong.Unity.Table
             state.Honba = (int)board.Honba;
             state.DealerSeat = MapAbsoluteSeatToRelative(ownSeat, board.DealerSeat);
             state.CurrentTurnSeat = activeTurnAllowed ? MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat) : -1;
+            int indicatorLimit = Math.Min(board.DoraIndicators.Count, V3DoraRules.MaxDoraIndicators);
+            for (int i = 0; i < indicatorLimit; i++)
+            {
+                int faceIndex = TileFaceMapper.ToV3FaceIndex(board.DoraIndicators[i]);
+                if (faceIndex >= 0) state.DoraIndicators.Add(faceIndex);
+            }
 
             var scoreBySeat = new Dictionary<int, long>(4);
             for (int i = 0; i < board.Scores.Count; i++)

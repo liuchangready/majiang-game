@@ -74,6 +74,64 @@ namespace Mahjong.Unity.App
         public string PublicProof { get; }
     }
 
+    public enum V3PostClickStatus
+    {
+        SubmittedPending = 0,
+        SubmittedAlreadyResolved = 1,
+        RevokedWithoutSubmission = 2,
+        Failed = 3
+    }
+
+    public sealed class V3PreClickMarker
+    {
+        public V3PreClickMarker(int receiptCount, int publicationCount, int submissionCount, string? prePendingRequestId)
+        {
+            ReceiptCount = receiptCount;
+            PublicationCount = publicationCount;
+            SubmissionCount = submissionCount;
+            PrePendingRequestId = prePendingRequestId;
+        }
+
+        public int ReceiptCount { get; }
+        public int PublicationCount { get; }
+        public int SubmissionCount { get; }
+        public string? PrePendingRequestId { get; }
+    }
+
+    public sealed class V3RevokedDecisionEvidence
+    {
+        public V3RevokedDecisionEvidence(
+            string decisionId,
+            string? optionId,
+            ulong controlEpoch,
+            PlayerGamePhase latestPhase,
+            ulong latestStateVersion,
+            ulong latestEventSeq,
+            string reason)
+        {
+            DecisionId = decisionId;
+            OptionId = optionId ?? string.Empty;
+            ControlEpoch = controlEpoch;
+            LatestPhase = latestPhase;
+            LatestStateVersion = latestStateVersion;
+            LatestEventSeq = latestEventSeq;
+            Reason = reason;
+        }
+
+        public string DecisionId { get; }
+        public string OptionId { get; }
+        public ulong ControlEpoch { get; }
+        public PlayerGamePhase LatestPhase { get; }
+        public ulong LatestStateVersion { get; }
+        public ulong LatestEventSeq { get; }
+        public string Reason { get; }
+
+        public override string ToString()
+        {
+            return $"dec={DecisionId}:opt={OptionId}:epoch={ControlEpoch}:phase={LatestPhase}:ver={LatestStateVersion}:seq={LatestEventSeq}:why={Reason}";
+        }
+    }
+
     /// <summary>
     /// Shared receipt and authoritative public-event/projection reconciler for G2 Local Lite
     /// V3 round verification (used by both GameBootstrapper smoke and PlayMode tests).
@@ -83,11 +141,32 @@ namespace Mahjong.Unity.App
         private readonly List<TableReceiptResolvedEventArgs> _receipts = new List<TableReceiptResolvedEventArgs>();
         private readonly List<(SessionViewState Session, PlayerTableViewState? Projected)> _publications =
             new List<(SessionViewState, PlayerTableViewState?)>();
+        private readonly List<TableCommandIntent> _submissions = new List<TableCommandIntent>();
 
         public void Clear()
         {
             _receipts.Clear();
             _publications.Clear();
+            _submissions.Clear();
+        }
+
+        public void RecordSubmission(TableCommandIntent? intent)
+        {
+            if (intent == null) return;
+            _submissions.Add(intent);
+            if (_submissions.Count > 128)
+            {
+                _submissions.RemoveAt(0);
+            }
+        }
+
+        public V3PreClickMarker CapturePreClickMarker(TablePresenter? presenter)
+        {
+            return new V3PreClickMarker(
+                _receipts.Count,
+                _publications.Count,
+                _submissions.Count,
+                presenter?.InteractionState.Pending?.Intent.Command.RequestId.Value);
         }
 
         public void RecordReceipt(TableReceiptResolvedEventArgs? receipt)
@@ -119,11 +198,235 @@ namespace Mahjong.Unity.App
             out V3PendingActionAttempt? attempt,
             out string failure)
         {
+            return TryBuildAttemptFromIntent(
+                presenter?.InteractionState.Pending?.Intent,
+                preActionView,
+                actionKind,
+                null,
+                null,
+                expectedTileId,
+                expectedTsumogiri,
+                out attempt,
+                out failure);
+        }
+
+        public bool IsAuthoritativelyRevokedWithoutSubmission(
+            TablePresenter presenter,
+            PlayerTableViewState? preActionView,
+            string? expectedOptionId,
+            V3PreClickMarker marker,
+            out V3RevokedDecisionEvidence? revokedEvidence)
+        {
+            revokedEvidence = null;
+            if (presenter == null || marker == null || preActionView?.Own?.Decision == null)
+            {
+                return false;
+            }
+
+            if (presenter.InteractionState.Pending != null)
+            {
+                return false;
+            }
+
+            string preScopeId = preActionView.Identity.ScopeId ?? string.Empty;
+            string preRoundId = preActionView.Identity.RoundId ?? string.Empty;
+            string preDecisionId = preActionView.Own.Decision.DecisionId ?? string.Empty;
+            ulong preEpoch = preActionView.Own.Decision.ControlEpoch;
+
+            // Prove zero SubmitAction submission or receipt occurred since marker for this decision/scope.
+            for (int i = Math.Max(0, marker.SubmissionCount); i < _submissions.Count; i++)
+            {
+                TableCommandIntent sub = _submissions[i];
+                if (sub.Kind == CommandKind.SubmitAction &&
+                    string.Equals(sub.Command.ScopeId?.Value, preScopeId, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            for (int i = Math.Max(0, marker.ReceiptCount); i < _receipts.Count; i++)
+            {
+                TableReceiptResolvedEventArgs rec = _receipts[i];
+                if (rec.Command != null &&
+                    rec.Command.Kind == CommandKind.SubmitAction &&
+                    string.Equals(rec.Command.ScopeId, preScopeId, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            PlayerTableViewState? latest = presenter.LatestView;
+            if (latest == null)
+            {
+                return false;
+            }
+
+            bool roundEnded = latest.Board.Phase == PlayerGamePhase.RoundEnd ||
+                              latest.Board.Phase == PlayerGamePhase.MatchEnd;
+            if (latest.Own?.Control?.ControlledByComputer == true && !roundEnded)
+            {
+                return false;
+            }
+
+            string? revokeReason = null;
+            if (roundEnded)
+            {
+                revokeReason = $"terminal_phase_{latest.Board.Phase}";
+            }
+            else if (!string.Equals(latest.Identity.RoundId, preRoundId, StringComparison.Ordinal))
+            {
+                revokeReason = $"round_changed_{latest.Identity.RoundId}";
+            }
+            else if (latest.Own?.Decision == null)
+            {
+                revokeReason = "decision_cleared";
+            }
+            else if (!string.Equals(latest.Own.Decision.DecisionId, preDecisionId, StringComparison.Ordinal))
+            {
+                revokeReason = $"decision_superseded_{latest.Own.Decision.DecisionId}";
+            }
+            else if (latest.Own.Decision.ControlEpoch != preEpoch)
+            {
+                revokeReason = $"epoch_advanced_{latest.Own.Decision.ControlEpoch}";
+            }
+
+            if (revokeReason == null)
+            {
+                return false;
+            }
+
+            revokedEvidence = new V3RevokedDecisionEvidence(
+                preDecisionId,
+                expectedOptionId,
+                preEpoch,
+                latest.Board.Phase,
+                latest.Identity.StateVersion,
+                latest.Identity.EventSeq,
+                revokeReason);
+            return true;
+        }
+
+        public V3PostClickStatus TryBeginOrDetectRevocation(
+            TablePresenter presenter,
+            PlayerTableViewState? preActionView,
+            PlayerActionKind actionKind,
+            string? expectedOptionId,
+            ulong expectedEpoch,
+            uint? expectedTileId,
+            bool? expectedTsumogiri,
+            V3PreClickMarker marker,
+            out V3PendingActionAttempt? attempt,
+            out V3RevokedDecisionEvidence? revokedEvidence,
+            out string failure)
+        {
+            attempt = null;
+            revokedEvidence = null;
+            failure = string.Empty;
+
+            if (presenter == null || marker == null)
+            {
+                failure = "RECONCILER_NULL_PRESENTER_OR_MARKER";
+                return V3PostClickStatus.Failed;
+            }
+
+            TablePendingIntent? pending = presenter.InteractionState.Pending;
+            if (pending != null)
+            {
+                if (TryBuildAttemptFromIntent(
+                        pending.Intent,
+                        preActionView,
+                        actionKind,
+                        expectedOptionId,
+                        expectedEpoch,
+                        expectedTileId,
+                        expectedTsumogiri,
+                        out attempt,
+                        out failure))
+                {
+                    return V3PostClickStatus.SubmittedPending;
+                }
+                return V3PostClickStatus.Failed;
+            }
+
+            if (preActionView == null || preActionView.Own?.Decision == null)
+            {
+                failure = $"PRE_ACTION_DECISION_MISSING:action={actionKind}";
+                return V3PostClickStatus.Failed;
+            }
+
+            string preScopeId = preActionView.Identity.ScopeId ?? string.Empty;
+            string preDecisionId = preActionView.Own.Decision.DecisionId ?? string.Empty;
+
+            // Check if a submission occurred synchronously and already resolved before Pending was observed.
+            TableCommandIntent? newSubmission = null;
+            for (int i = _submissions.Count - 1; i >= Math.Max(0, marker.SubmissionCount); i--)
+            {
+                TableCommandIntent cand = _submissions[i];
+                if (cand.Kind == CommandKind.SubmitAction &&
+                    string.Equals(cand.Command.ScopeId?.Value, preScopeId, StringComparison.Ordinal))
+                {
+                    newSubmission = cand;
+                    break;
+                }
+            }
+
+            if (newSubmission != null)
+            {
+                if (TryBuildAttemptFromIntent(
+                        newSubmission,
+                        preActionView,
+                        actionKind,
+                        expectedOptionId,
+                        expectedEpoch,
+                        expectedTileId,
+                        expectedTsumogiri,
+                        out attempt,
+                        out failure))
+                {
+                    return V3PostClickStatus.SubmittedAlreadyResolved;
+                }
+                return V3PostClickStatus.Failed;
+            }
+
+            // Fail if any receipt arrived in scope without matching submission (e.g. rejected/unexpected command).
+            for (int i = Math.Max(0, marker.ReceiptCount); i < _receipts.Count; i++)
+            {
+                TableReceiptResolvedEventArgs rec = _receipts[i];
+                if (rec.Command != null &&
+                    rec.Command.Kind == CommandKind.SubmitAction &&
+                    string.Equals(rec.Command.ScopeId, preScopeId, StringComparison.Ordinal))
+                {
+                    failure = $"UNTRACKED_SUBMIT_RECEIPT:status={rec.Resolution.ReceiptStatus}:reason={rec.Resolution.ReasonCode}:req={rec.Command.RequestId}";
+                    return V3PostClickStatus.Failed;
+                }
+            }
+
+            // Prove decision was authoritatively revoked without any command submission.
+            if (IsAuthoritativelyRevokedWithoutSubmission(presenter, preActionView, expectedOptionId, marker, out revokedEvidence))
+            {
+                return V3PostClickStatus.RevokedWithoutSubmission;
+            }
+
+            PlayerTableViewState? latest = presenter.LatestView;
+            failure = $"PENDING_INTENT_MISSING:action={actionKind}:tile={expectedTileId?.ToString() ?? "-"}:dec={preDecisionId}:latestPhase={latest?.Board.Phase}:latestDec={latest?.Own?.Decision?.DecisionId ?? "-"}";
+            return V3PostClickStatus.Failed;
+        }
+
+        private bool TryBuildAttemptFromIntent(
+            TableCommandIntent? intent,
+            PlayerTableViewState? preActionView,
+            PlayerActionKind actionKind,
+            string? expectedOptionId,
+            ulong? expectedEpoch,
+            uint? expectedTileId,
+            bool? expectedTsumogiri,
+            out V3PendingActionAttempt? attempt,
+            out string failure)
+        {
             attempt = null;
             failure = string.Empty;
 
-            TablePendingIntent? pending = presenter?.InteractionState.Pending;
-            if (pending == null)
+            if (intent == null)
             {
                 failure = $"PENDING_INTENT_MISSING:action={actionKind}:tile={expectedTileId?.ToString() ?? "-"}";
                 return false;
@@ -135,8 +438,8 @@ namespace Mahjong.Unity.App
                 return false;
             }
 
-            string scopeId = pending.Intent.Command.ScopeId?.Value ?? string.Empty;
-            string requestId = pending.Intent.Command.RequestId.Value ?? string.Empty;
+            string scopeId = intent.Command.ScopeId?.Value ?? string.Empty;
+            string requestId = intent.Command.RequestId.Value ?? string.Empty;
             string roundId = preActionView.Identity.RoundId ?? string.Empty;
             string decisionId = preActionView.Own.Decision.DecisionId ?? string.Empty;
             if (string.IsNullOrEmpty(scopeId) ||
@@ -154,14 +457,58 @@ namespace Mahjong.Unity.App
                 return false;
             }
 
-            if (pending.Intent.Kind != CommandKind.SubmitAction)
+            if (intent.Kind != CommandKind.SubmitAction)
             {
-                failure = $"UNEXPECTED_COMMAND_KIND:{pending.Intent.Kind}";
+                failure = $"UNEXPECTED_COMMAND_KIND:{intent.Kind}";
                 return false;
             }
 
-            if (actionKind == PlayerActionKind.DiscardTile || actionKind == PlayerActionKind.DeclareRiichi)
+            try
             {
+                CanonicalPayloadDocument parsed = CanonicalPayloadParser.Parse(intent.Command.Payload);
+                string cmdRoundId = ReadCanonicalString(parsed, CommandPayloadFields.RoundIdField, "roundId");
+                string cmdDecisionId = ReadCanonicalString(parsed, CommandPayloadFields.DecisionIdField, "decisionId");
+                ulong cmdEpoch = parsed.RequireUInt64(CommandPayloadFields.ControlEpochField, "controlEpoch");
+                uint cmdActionType = parsed.RequireUInt32(CommandPayloadFields.ActionType, "actionType");
+
+                if (!string.Equals(cmdRoundId, roundId, StringComparison.Ordinal))
+                {
+                    failure = $"COMMAND_ROUND_MISMATCH:expected={roundId}:actual={cmdRoundId}";
+                    return false;
+                }
+
+                if (!string.Equals(cmdDecisionId, decisionId, StringComparison.Ordinal))
+                {
+                    failure = $"COMMAND_DECISION_MISMATCH:expected={decisionId}:actual={cmdDecisionId}";
+                    return false;
+                }
+
+                if (expectedEpoch.HasValue && cmdEpoch != expectedEpoch.Value)
+                {
+                    failure = $"COMMAND_EPOCH_MISMATCH:expected={expectedEpoch.Value}:actual={cmdEpoch}";
+                    return false;
+                }
+
+                if (!MatchesProtocolActionType(actionKind, cmdActionType))
+                {
+                    failure = $"COMMAND_ACTION_MISMATCH:expected={actionKind}:actualRaw={cmdActionType}";
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(expectedOptionId))
+                {
+                    string cmdOptionId = parsed.HasField(CommandPayloadFields.OptionId)
+                        ? ReadCanonicalString(parsed, CommandPayloadFields.OptionId, "optionId")
+                        : string.Empty;
+                    if (!string.Equals(cmdOptionId, expectedOptionId, StringComparison.Ordinal))
+                    {
+                        failure = $"COMMAND_OPTION_MISMATCH:expected={expectedOptionId}:actual={cmdOptionId}";
+                        return false;
+                    }
+                }
+
+                if (actionKind == PlayerActionKind.DiscardTile || actionKind == PlayerActionKind.DeclareRiichi)
+                {
                     if (!expectedTileId.HasValue || !expectedTsumogiri.HasValue)
                     {
                         failure = "DISCARD_EXPECTATION_MISSING";
@@ -176,10 +523,6 @@ namespace Mahjong.Unity.App
                         return false;
                     }
 
-                // Verify the actual outbound canonical command payload encodes the exact expected tile entity.
-                try
-                {
-                    CanonicalPayloadDocument parsed = CanonicalPayloadParser.Parse(pending.Intent.Command.Payload);
                     IReadOnlyList<uint> cmdTiles = parsed.RequireRepeatedUInt32(CommandPayloadFields.TileIds, "tileIds");
                     if (cmdTiles.Count == 0 || cmdTiles[0] != expectedTileId.Value)
                     {
@@ -187,11 +530,11 @@ namespace Mahjong.Unity.App
                         return false;
                     }
                 }
-                catch (Exception ex)
-                {
-                    failure = $"COMMAND_PAYLOAD_PARSE_FAILED:{ex.GetType().Name}:{ex.Message}";
-                    return false;
-                }
+            }
+            catch (Exception ex)
+            {
+                failure = $"COMMAND_PAYLOAD_PARSE_FAILED:{ex.GetType().Name}:{ex.Message}";
+                return false;
             }
 
             int ownSeat = PlayerTableV3Mapper.ResolveOwnSeat(preActionView);
@@ -208,6 +551,35 @@ namespace Mahjong.Unity.App
                 expectedTileId,
                 expectedTsumogiri);
             return true;
+        }
+
+        private static string ReadCanonicalString(CanonicalPayloadDocument document, ushort fieldNumber, string fieldName)
+        {
+            byte[] encoded = System.Text.Encoding.UTF8.GetBytes(document.RequireString(fieldNumber, fieldName));
+            if (encoded.Length < 4 || BitConverter.ToUInt32(encoded, 0) != encoded.Length - 4)
+            {
+                throw new System.IO.InvalidDataException("Canonical string field " + fieldName + " has an invalid inner length.");
+            }
+            return new System.Text.UTF8Encoding(false, true).GetString(encoded, 4, encoded.Length - 4);
+        }
+
+        private static bool MatchesProtocolActionType(PlayerActionKind actionKind, uint rawActionType)
+        {
+            return actionKind switch
+            {
+                PlayerActionKind.DrawTile => rawActionType == (uint)ProtocolActionType.DrawTile,
+                PlayerActionKind.DiscardTile => rawActionType == (uint)ProtocolActionType.DiscardTile,
+                PlayerActionKind.DeclareChi => rawActionType == (uint)ProtocolActionType.DeclareChi,
+                PlayerActionKind.DeclarePon => rawActionType == (uint)ProtocolActionType.DeclarePon,
+                PlayerActionKind.DeclareKan => rawActionType == (uint)ProtocolActionType.DeclareKan,
+                PlayerActionKind.DeclareRiichi => rawActionType == (uint)ProtocolActionType.DeclareRiichi,
+                PlayerActionKind.DeclareTsumo => rawActionType == (uint)ProtocolActionType.DeclareTsumo,
+                PlayerActionKind.DeclareRon => rawActionType == (uint)ProtocolActionType.DeclareRon,
+                PlayerActionKind.Pass => rawActionType == (uint)ProtocolActionType.Pass,
+                PlayerActionKind.DeclareAbortiveDraw => rawActionType == (uint)ProtocolActionType.DeclareAbortiveDraw,
+                PlayerActionKind.DeclareAgariYame => rawActionType == (uint)ProtocolActionType.DeclareAgariYame,
+                _ => false
+            };
         }
 
         public bool TryReconcile(

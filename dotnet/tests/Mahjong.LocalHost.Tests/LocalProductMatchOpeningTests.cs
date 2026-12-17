@@ -254,5 +254,102 @@ namespace Mahjong.LocalHost.Tests
             TableTimingSnapshot recovered = await restored.ActorForTest.GetTimingSnapshotAsync(ct);
             Assert.All(recovered.Seats, seat => Assert.Equal(3_000L, seat.RemainingReserveMillis));
         }
+
+        [Fact]
+        public async Task AutoDrawHumanSeatAtWallZero_SettlesExhaustiveDrawInsteadOfStallingInDrawPhase()
+        {
+            await using var harness = new P41Harness();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(15));
+            CancellationToken ct = timeout.Token;
+
+            const int dealerSeat = 2;
+            // Interleave kinds (stride 3 mod 34, copys spread across table) and make seat 0 tsumogiri so WallRemaining hits 0 cleanly.
+            var interleaved = new TileId[TileId.Count];
+            int write = 0;
+            for (int copy = 0; copy < 4; copy++)
+            {
+                for (int step = 0; step < 34; step++)
+                {
+                    int kind = (step * 5 + copy * 7) % 34;
+                    interleaved[write++] = new TileId(kind * 4 + copy);
+                }
+            }
+
+            var spec = new RoundSpec("wallzero-autodraw", dealerSeat, 1, 0, 0,
+                new long[] { 25_000L, 25_000L, 25_000L, 25_000L }, 0,
+                confirmSeatZeroDraw: false, automaticFourWinds: false, automaticFourKans: true);
+            RoundStateMachine initial = RoundStateMachine.CreateDealt(spec,
+                TilePositionMap.CreateDealt(RecordedRandomDraw.Create("wallzero", interleaved), dealerSeat),
+                RoundPhase.CheatWindow);
+
+            harness.Options.ConfirmSeatZeroDraw = false;
+            harness.Options.InitialRound = initial;
+            harness.Options.SeatPlan = LocalTableSeatPlan.SingleHumanSeatZero;
+            harness.Options.Ai = new LocalAiOptions { ProfileId = LocalAiProfiles.Basic, AllowCheats = false };
+            await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(harness.Options, ct);
+            LocalTableConnectionTicket ticket = room.CreatePlayerTicket(0);
+            ITableChannel channel = await room.ConnectAsync(ticket, ct);
+            var session = new TableSession(channel, new InMemoryOutboxStore());
+            await session.OpenAsync(new TableSessionOpenRequest(ticket.Value, "wallzero-human"), ct);
+
+            string? lastDecisionId = null;
+            int reqCounter = 0;
+            while (!ct.IsCancellationRequested)
+            {
+                RoundStateMachine live = room.AuthorityForTest!.ActorForTest.GetRoundStateForHost();
+                if (live.Phase == RoundPhase.RoundEnd)
+                {
+                    RoundResult? result = live.GetResult();
+                    Assert.NotNull(result);
+                    Assert.Equal(RoundOutcomeKind.ExhaustiveDraw, result!.Outcome.Kind);
+                    break;
+                }
+
+                using (var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    pumpCts.CancelAfter(30);
+                    try { await session.PumpOnceAsync(pumpCts.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                }
+
+                PlayerSnapshot? snap = session.PlayerSnapshot;
+                Mahjong.Contracts.Wire.DecisionView? dec = snap?.PrivateView?.Decision;
+                if (snap != null && dec != null &&
+                    !string.Equals(dec.DecisionId, lastDecisionId, StringComparison.Ordinal))
+                {
+                    Mahjong.Contracts.Wire.LegalActionView? chosen = dec.Actions.FirstOrDefault(a => a.ActionType == (uint)ProtocolActionType.DiscardTile)
+                        ?? dec.Actions.FirstOrDefault(a => a.ActionType == (uint)ProtocolActionType.Pass)
+                        ?? dec.Actions.FirstOrDefault();
+                    if (chosen != null)
+                    {
+                        lastDecisionId = dec.DecisionId;
+                        string reqId = "wz-" + (++reqCounter);
+                        BusinessPayload payload = CommandPayloadFactory.SubmitAction(
+                            snap.RoundId,
+                            dec.DecisionId,
+                            dec.ControlEpoch,
+                            (ProtocolActionType)chosen.ActionType,
+                            optionId: chosen.OptionId,
+                            tileIds: chosen.TileIds.ToArray());
+                        var cmd = new ProtocolCommand(
+                            CommandKind.SubmitAction,
+                            payload,
+                            new RequestId(reqId),
+                            session.Binding!.Scope.ScopeId,
+                            new StateVersion(snap.StateVersion),
+                            new RoundId(snap.RoundId),
+                            decisionId: new DecisionId(dec.DecisionId),
+                            controlEpoch: new ControlEpoch(dec.ControlEpoch));
+                        await session.SubmitAsync(cmd, ct);
+                    }
+                }
+            }
+
+            RoundStateMachine finalState = room.AuthorityForTest!.ActorForTest.GetRoundStateForHost();
+            Assert.True(finalState.Phase == RoundPhase.RoundEnd,
+                $"Expected RoundEnd after WallRemaining==0, got phase={finalState.Phase} wall={finalState.Tiles.WallRemaining} driver={room.AuthorityForTest.DriverForTest.DescribeDriverForTest()}");
+            await session.CloseAsync("TEST_DONE", CancellationToken.None);
+        }
     }
 }

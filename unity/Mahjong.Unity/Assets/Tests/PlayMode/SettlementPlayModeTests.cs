@@ -761,5 +761,38 @@ namespace Mahjong.Unity.Tests.PlayMode
             }
             Assert.AreEqual(SceneId.Menu, root.Router.CurrentScene, "BackButton submit after resume must navigate to Menu scene");
         }
+
+        [UnityTest]
+        public IEnumerator SettlementScene_BackButton_RespondsToRealPointerClickLifecycle()
+        {
+            var root = AppRoot.EnsureInitialized(new AppConfig());
+            yield return LoadSceneAsync(root, SceneId.Settlement);
+
+            var presenter = UnityEngine.Object.FindFirstObjectByType<SettlementPresenter>();
+            Assert.IsNotNull(presenter, "SettlementPresenter must exist.");
+            Assert.IsNotNull(presenter!.BackButton, "BackButton must exist.");
+            Assert.IsNotNull(presenter.BackButton!.GetComponent<UiPointerLifecycleTrigger>(),
+                "Settlement BackButton must attach UiPointerLifecycleTrigger so real pointer clicks are not dropped.");
+
+            UiInputLifecycle.ResetForTest();
+            var ped = new PointerEventData(EventSystem.current)
+            {
+                pointerId = -1,
+                position = new Vector2(100f, 100f),
+                button = PointerEventData.InputButton.Left,
+                eligibleForClick = true
+            };
+            ExecuteEvents.Execute(presenter.BackButton.gameObject, ped, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.Execute(presenter.BackButton.gameObject, ped, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.Execute(presenter.BackButton.gameObject, ped, ExecuteEvents.pointerClickHandler);
+
+            float timeout = 3f;
+            while (root.Router.CurrentScene != SceneId.Menu && timeout > 0f)
+            {
+                timeout -= Time.deltaTime;
+                yield return null;
+            }
+            Assert.AreEqual(SceneId.Menu, root.Router.CurrentScene, "Real pointer click on Settlement BackButton must navigate to Menu.");
+        }
     }
 }

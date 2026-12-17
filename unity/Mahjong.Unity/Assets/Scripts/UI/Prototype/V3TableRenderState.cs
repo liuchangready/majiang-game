@@ -90,10 +90,66 @@ namespace Mahjong.Unity.UI.Prototype
         public int Honba;
         public int DealerSeat = -1;
         public int CurrentTurnSeat = -1;
+        public readonly List<int> DoraIndicators = new List<int>(5);
 
         public V3Appearance Skin = new V3Appearance();
 
         public int Wind(int screenSeat) => screenSeat >= 0 && screenSeat < 4 ? Public[screenSeat].Wind : -1;
         public long Score(int screenSeat) => screenSeat >= 0 && screenSeat < 4 ? Public[screenSeat].Score : 0L;
+    }
+
+    /// <summary>
+    /// Project Riichi Mahjong dora derivation and red-five helpers over V3 canonical face indices (0..36).
+    /// Face indices: 0..8=Man1..9, 9..17=Pin1..9, 18..26=Sou1..9, 27..30=Wind1..4,
+    /// 31..33=Dragon1..3, 34=Man5r, 35=Pin5r, 36=Sou5r.
+    /// </summary>
+    public static class V3DoraRules
+    {
+        public const int MaxDoraIndicators = 5;
+
+        public static bool IsRedFiveFace(int faceIndex)
+        {
+            return faceIndex == 34 || faceIndex == 35 || faceIndex == 36;
+        }
+
+        public static int ToBaseFaceIndex(int faceIndex)
+        {
+            return faceIndex switch
+            {
+                34 => 4,  // man5r -> man5
+                35 => 13, // pin5r -> pin5
+                36 => 22, // sou5r -> sou5
+                _ => faceIndex >= 0 && faceIndex < 34 ? faceIndex : -1
+            };
+        }
+
+        public static int DeriveDoraBaseFace(int indicatorFaceIndex)
+        {
+            int baseFace = ToBaseFaceIndex(indicatorFaceIndex);
+            if (baseFace < 0) return -1;
+
+            if (baseFace < 9) return (baseFace + 1) % 9;
+            if (baseFace < 18) return 9 + ((baseFace - 9 + 1) % 9);
+            if (baseFace < 27) return 18 + ((baseFace - 18 + 1) % 9);
+            if (baseFace < 31) return 27 + ((baseFace - 27 + 1) % 4);
+            return 31 + ((baseFace - 31 + 1) % 3);
+        }
+
+        public static bool IsDoraOrRedFive(int faceIndex, IReadOnlyList<int>? doraIndicators)
+        {
+            if (faceIndex < 0) return false;
+            if (IsRedFiveFace(faceIndex)) return true;
+            if (doraIndicators == null || doraIndicators.Count == 0) return false;
+
+            int baseFace = ToBaseFaceIndex(faceIndex);
+            if (baseFace < 0) return false;
+
+            for (int i = 0; i < doraIndicators.Count; i++)
+            {
+                int target = DeriveDoraBaseFace(doraIndicators[i]);
+                if (target >= 0 && target == baseFace) return true;
+            }
+            return false;
+        }
     }
 }

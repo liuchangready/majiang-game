@@ -327,7 +327,8 @@ namespace Mahjong.LocalHost
                 case RoundPhase.Draw:
                 case RoundPhase.KanDraw:
                     RoundStateMachine drawRound = _actor.GetRoundStateForHost();
-                    if (drawRound.Tiles.WallRemaining == 0 && (_aiSeats[seat] || drawRound.Spec.ConfirmsDraw(seat)))
+                    if (drawRound.Tiles.WallRemaining == 0 &&
+                        (drawRound.Phase == RoundPhase.Draw || _aiSeats[seat] || drawRound.Spec.ConfirmsDraw(seat)))
                     {
                         await SubmitDrawSettlementAsync(snapshot, seat).ConfigureAwait(false);
                     }
