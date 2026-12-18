@@ -356,6 +356,18 @@ namespace Mahjong.Unity.Table
                 !(EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null &&
                   EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null))
                 TryToggleV3Wall();
+            if (IsV3TableActive && _v3TableView != null && Keyboard.current != null &&
+                !(EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null &&
+                  EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null))
+            {
+                if (Keyboard.current.mKey.wasPressedThisFrame)
+                {
+                    V3MotionMode mode = (V3MotionMode)(((int)_v3TableView.MotionMode + 1) % 3);
+                    _v3TableView.SetMotionMode(mode);
+                    UpdateStatusText(mode == V3MotionMode.Normal ? "动画：正常" : mode == V3MotionMode.Reduced ? "动画：减少动态" : "动画：关闭");
+                }
+                if (Keyboard.current.fKey.wasPressedThisFrame) _v3TableView.FastForwardMotion();
+            }
             if (UiInputLifecycle.Instance.IsPaused || !UiInputLifecycle.Instance.AcceptingInput)
             {
                 if (_interactionState.Selection.HasSelection)
@@ -771,6 +783,7 @@ namespace Mahjong.Unity.Table
 
         private void SuspendAnimationsForLifecycle()
         {
+            _v3TableView?.FastForwardMotion();
             RecordLifecycleFence();
 
             if (_sessionView != null)
@@ -1087,6 +1100,8 @@ namespace Mahjong.Unity.Table
             // or below the accepted baseline watermark. Only the legacy Empty
             // sentinel (Kind=None) may use the snapshot-difference fallback.
             bool hasTypedIncremental = batch.Kind == TableVisibleEventBatchKind.Incremental;
+            bool acceptedNewVisualEvents = false;
+            bool acceptedNewDifference = false;
 
             bool duplicateConfirmedBaseline = _latestView != null &&
                 state.IsFullBaseline &&
@@ -1144,6 +1159,7 @@ namespace Mahjong.Unity.Table
                 }
 
                 _lastVisibleEventMapping = mapping;
+                acceptedNewVisualEvents = eventResult.Enqueued > 0;
             }
             else
             {
@@ -1158,6 +1174,7 @@ namespace Mahjong.Unity.Table
                     Debug.LogWarning($"[TablePresenter] AnimationQueue rejected difference: {diffResult.Code}");
                     return; // Dropped by animation diff fence (e.g. EventSeq regression)
                 }
+                acceptedNewDifference = diffResult.Enqueued > 0;
             }
 
             // 4. Model interaction fence: respect TableInteractionState evaluation
@@ -1167,6 +1184,61 @@ namespace Mahjong.Unity.Table
             {
                 Debug.LogWarning($"[TablePresenter] InteractionState rejected confirmed view: {applyOutcome.Code} {applyOutcome.Message}");
                 return; // Dropped by model fence
+            }
+
+            if (isBaselineTransition) _v3TableView?.ResetMotionContext();
+
+            if (_v3TableView?.ActiveMotionTileId is uint movingTile)
+            {
+                int movingIndex = _v3TableView.ActiveMotionRiverIndex;
+                PlayerSeatState? ownRiver = nextView.Seat(nextView.Identity.Seat);
+                if (isBaselineTransition || authorizationLost || nextView.Own?.Decision != null ||
+                    nextView.Paused || nextView.Own?.Control == null || nextView.Own.Control.ControlledByComputer ||
+                    prevView?.Identity.OwnerEpoch != nextView.Identity.OwnerEpoch ||
+                    prevView?.Identity.ConnectionEpoch != nextView.Identity.ConnectionEpoch ||
+                    prevView?.Own?.Control?.ControlEpoch != nextView.Own.Control.ControlEpoch ||
+                    ownRiver == null || movingIndex < 0 || movingIndex >= ownRiver.Discards.Count ||
+                    ownRiver.Discards[movingIndex].TileId != movingTile)
+                    _v3TableView.FastForwardMotion();
+                else
+                {
+                    for (int i = 1; i < _v3TableView.ActiveMotionCount; i++)
+                    {
+                        V3MotionPlan track = _v3TableView.GetActiveMotion(i);
+                        if (track.ScreenSeat != 0 || track.RiverIndex >= ownRiver.Discards.Count ||
+                            ownRiver.Discards[track.RiverIndex].TileId != track.TileId)
+                        {
+                            _v3TableView.FastForwardMotion();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            ConfirmedVisibleEvent? visualDiscard = null;
+            V3MotionPose visualStart = default;
+            bool visualMarked = false;
+            bool visualDisabled = false;
+            V3VisualSource visualSource = V3VisualDispatch.Select(applyOutcome.Accepted, isBaselineTransition,
+                hasTypedIncremental, acceptedNewVisualEvents, acceptedNewDifference);
+            if (visualSource == V3VisualSource.TypedEvents && prevView != null &&
+                nextView.Own?.Decision == null && !nextView.Paused && IsV3TableActive && !AnimationsSuspended &&
+                _lastVisibleEventMapping != null && _v3TableView != null)
+            {
+                visualDiscard = V3ConfirmedDiscard.Find(prevView, nextView, _lastVisibleEventMapping.AnimatedEvents);
+                if (visualDiscard != null && !_v3TableView.TryCaptureOwnDraw(out visualStart, out visualMarked, out visualDisabled))
+                    visualDiscard = null;
+            }
+            else if (visualSource == V3VisualSource.Difference && prevView?.Own?.DrawnTileId is uint drawn &&
+                     nextView.Identity.EventSeq > prevView.Identity.EventSeq && nextView.Own?.Decision == null && !nextView.Paused &&
+                     IsV3TableActive && !AnimationsSuspended && _v3TableView != null)
+            {
+                var difference = new ConfirmedVisibleEvent(nextView.Identity.EventSeq, 0,
+                    ConfirmedVisibleEventKind.TileDiscarded, ConfirmedEventVisibility.Public, -1,
+                    nextView.Identity.Seat, drawn);
+                visualDiscard = V3ConfirmedDiscard.Find(prevView, nextView, new[] { difference });
+                if (visualDiscard != null && !_v3TableView.TryCaptureOwnDraw(out visualStart, out visualMarked, out visualDisabled))
+                    visualDiscard = null;
             }
 
             UpdatePublicSeatSplitDrawHints(isBaselineTransition, prevView, nextView, _lastVisibleEventMapping);
@@ -1337,6 +1409,9 @@ namespace Mahjong.Unity.Table
             _latestSessionView = state;
             _latestViewAcceptanceSequence = state.AcceptanceSequence;
             RenderView(nextView);
+            if (visualDiscard != null && IsV3TableActive)
+                _v3TableView?.BeginConfirmedDiscard(visualDiscard.TileId!.Value, visualDiscard.EventSeq,
+                    visualDiscard.EventOrdinal, TileFaceMapper.ToV3FaceIndex(visualDiscard.TileId.Value), visualStart, visualMarked, visualDisabled);
         }
 
         private void ReconcilePendingCommands(SessionViewState state)

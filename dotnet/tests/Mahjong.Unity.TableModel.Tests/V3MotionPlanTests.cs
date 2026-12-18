@@ -1,0 +1,123 @@
+using System;
+using Mahjong.Unity.UI.Prototype;
+using Xunit;
+
+namespace Mahjong.Unity.TableModel.Tests
+{
+    public sealed class V3MotionPlanTests
+    {
+        [Fact]
+        public void RiverContourIncludesExposedLeftAndRightButNotInternalWalls()
+        {
+            var lowerLeft = new V3MotionPoint(650, 338);
+            var upperLeft = new V3MotionPoint(650, 328);
+            var lowerDepth = new V3MotionPoint(649.3f, 348);
+            Assert.True(V3MotionContour.ExposedRiverEdge(3, 30, 31));
+            Assert.True(V3MotionContour.Visible(lowerLeft, upperLeft, lowerDepth, true));
+            Assert.False(V3MotionContour.ExposedRiverEdge(3, 31, 32));
+            Assert.False(V3MotionContour.ExposedRiverEdge(1, 30, 32));
+            Assert.True(V3MotionContour.ExposedRiverEdge(1, 31, 32));
+            Assert.False(V3MotionContour.Visible(lowerLeft, upperLeft, lowerDepth, false));
+        }
+        private static V3MotionPose Pose(float x) => new V3MotionPose(
+            new V3MotionPoint(x, 1), new V3MotionPoint(x + 1, 2),
+            new V3MotionPoint(x + 2, 3), new V3MotionPoint(x + 3, 4));
+
+        [Fact]
+        public void SamplingIsRepeatableAndHandsOffAtExactEndpoint()
+        {
+            var plan = new V3MotionPlan(7, 0, 42, 2, Pose(0), Pose(100));
+            Assert.Equal(0, plan.Sample(-1).Progress);
+            Assert.True(plan.Sample(0).DynamicOwnsTile);
+            Assert.Equal(50, plan.Sample(90).Pose.A.X);
+            float first = plan.Sample(45).Pose.C.X;
+            plan.Sample(140);
+            Assert.Equal(first, plan.Sample(45).Pose.C.X);
+            Assert.True(plan.Sample(179).DynamicOwnsTile);
+            Assert.False(plan.Sample(180).DynamicOwnsTile);
+            Assert.Equal(100, plan.Sample(180).Pose.A.X);
+            Assert.Equal(103, plan.Sample(long.MaxValue).Pose.D.X);
+            Assert.Equal((uint)7, plan.TileId);
+            Assert.Equal((ulong)42, plan.EventSeq);
+            Assert.Equal((uint)2, plan.EventOrdinal);
+        }
+
+        [Fact]
+        public void InvalidCoordinatesAndDurationAreRejected()
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3MotionPlan(136, 0, 1, 0, Pose(0), Pose(1)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3MotionPlan(1, 4, 1, 0, Pose(0), Pose(1)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3MotionPlan(1, 0, 0, 0, Pose(0), Pose(1)));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3MotionPlan(1, 0, 1, 0, Pose(0), Pose(1), 0));
+        }
+
+        [Fact]
+        public void ConcurrentTracksKeepDistinctEntitiesAndSlotsUntilTheirOwnEndpoint()
+        {
+            var scheduler = new V3MotionScheduler(2);
+            var a = new V3MotionPlan(12, 0, 20, 0, Pose(0), Pose(20), 100, 5, 3);
+            var b = new V3MotionPlan(13, 0, 20, 1, Pose(0), Pose(40), 200, 6, 3);
+            Assert.True(scheduler.TryAdd(a, 1000));
+            Assert.False(scheduler.TryAdd(a, 1000));
+            Assert.True(scheduler.TryAdd(b, 1000));
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(14, 0, 21, 0, Pose(0), Pose(1)), 1000));
+            Assert.Equal(2, scheduler.Tracks.Count);
+            Assert.NotEqual(scheduler.Tracks[0].Plan.TileId, scheduler.Tracks[1].Plan.TileId);
+            Assert.True(scheduler.Tracks[0].Sample(1099).DynamicOwnsTile);
+            Assert.True(scheduler.Tracks[1].Sample(1099).DynamicOwnsTile);
+            Assert.True(scheduler.Advance(1100));
+            Assert.Single(scheduler.Tracks);
+            Assert.Equal((uint)13, scheduler.Tracks[0].Plan.TileId);
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(13, 0, 21, 0, Pose(0), Pose(1), riverIndex: 7), 1100));
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(14, 0, 21, 0, Pose(0), Pose(1), riverIndex: 6), 1100));
+            Assert.True(scheduler.Advance(1200));
+            Assert.Empty(scheduler.Tracks);
+            Assert.False(scheduler.TryAdd(a, 1200));
+            scheduler.Clear();
+            Assert.True(scheduler.TryAdd(a, 1200));
+        }
+
+        [Fact]
+        public void LateAdmissionRetiresExpiredTrackBeforeCapacityAndPreservesWatermark()
+        {
+            var s = new V3MotionScheduler(1);
+            var old = new V3MotionPlan(12, 0, 100, 0, Pose(0), Pose(1), 30, 0, 3);
+            var next = new V3MotionPlan(13, 0, 101, 0, Pose(0), Pose(1), 100, 1, 3);
+            Assert.True(s.TryAdd(old, 1000));
+            Assert.False(s.TryAdd(next, 1029));
+            Assert.True(s.TryAdd(next, 1030));
+            Assert.Single(s.Tracks);
+            Assert.True(s.Tracks[0].Sample(1030).DynamicOwnsTile);
+            s.Cancel();
+            Assert.False(s.TryAdd(old, 2000));
+            s.Clear();
+            Assert.True(s.TryAdd(old, 2000));
+            Assert.False(s.TryAdd(old, 5000));
+            Assert.Empty(s.Tracks);
+        }
+
+        [Fact]
+        public void MarkStylesRespectConfirmedEndpointAndUseDifferentTimings()
+        {
+            var removed = new V3MotionPlan(1, 0, 1, 0, Pose(0), Pose(1), marked: true, endMarked: false);
+            var added = new V3MotionPlan(2, 0, 2, 0, Pose(0), Pose(1), marked: false, endMarked: true);
+            var retained = new V3MotionPlan(3, 0, 3, 0, Pose(0), Pose(1), marked: true, endMarked: true);
+            Assert.Equal(0, removed.StartMarkOpacity(0));
+            Assert.Equal(0, removed.EndMarkOpacity(1));
+            Assert.Equal(0, added.StartMarkOpacity(0));
+            Assert.Equal(0, added.EndMarkOpacity(0));
+            Assert.Equal(1, added.EndMarkOpacity(1));
+            Assert.Equal(.75f, retained.StartMarkOpacity(.25f));
+            Assert.Equal(.25f, retained.EndMarkOpacity(.25f));
+        }
+
+        [Fact]
+        public void PlanRetainsTheActualDisabledStartStyle()
+        {
+            var plan = new V3MotionPlan(13, 0, 8, 0, Pose(0), Pose(1), startDisabled: true);
+            Assert.True(plan.StartDisabled);
+            Assert.True(plan.Sample(0).DynamicOwnsTile);
+            Assert.False(plan.Sample(180).DynamicOwnsTile);
+        }
+    }
+}

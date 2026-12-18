@@ -29,6 +29,219 @@ namespace Mahjong.Unity.Tests.PlayMode
     public sealed class V3TableIntegrationPlayModeTests
     {
         [UnityTest]
+        public IEnumerator ConfirmedMotionDoesNotWaitForBannerAndDecisionPreemptsIt()
+        {
+            string root = NewShortRoot("motion-confirm");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "motion-confirm");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = ConfirmedMotionBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "V3_MOTION_CONFIRM_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator ConfirmedMotionBody(AppRoot app)
+        {
+            Task<bool> task = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(task, 30f);
+            Assert.IsTrue(task.Result);
+            yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>()!;
+            var sink = new ConfigurableCommandSink();
+            var coordinator = new TestCoordinatorView();
+            presenter.ConfigureLocalLitePresentation(true);
+            presenter.Bind(sink, app.Router, coordinator);
+            presenter.SetUseV3Table(true);
+            var binding = new TableSessionBinding(new SessionId("s-motion"), new RoomId("room-motion"), "t-motion", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("sc-motion"), "p0", ProtocolRole.Player, new RoomId("room-motion"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var snapshot = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "s-motion", RoundId = "r-motion", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = new Mahjong.Contracts.Wire.PublicBoardView { Phase = Mahjong.Contracts.Wire.GamePhase.Discard, CurrentSeat = 0, DealerSeat = 0, WallRemaining = 60 }, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() },
+                PrivateView = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0, DrawnTileId = 60, Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 }, Decision = new Mahjong.Contracts.Wire.DecisionView { DecisionId = "first", ControlEpoch = 1, DeadlineRemainingMs = 20000 } } };
+            for (int s = 0; s < 4; s++) { snapshot.PublicView.Board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = s == 0 ? 14u : 13u }); snapshot.PublicView.Board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); }
+            for (uint i = 0; i < 13; i++) snapshot.PrivateView.ClosedTiles.Add(i * 4);
+            snapshot.PrivateView.Decision.Actions.Add(new Mahjong.Contracts.Wire.LegalActionView { ActionType = (uint)ProtocolActionType.DiscardTile, OptionId = "discard", TileIds = { 0u, 60u } });
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, isFullBaseline: true));
+            var v3 = presenter.V3TableView!;
+            // Allow the freshly loaded scene to register its graphics before starting the
+            // same-frame confirmation/decision sequence. Verify the actual input path.
+            yield return null;
+            Canvas canvas = presenter.GetComponentInParent<Canvas>();
+            Assert.IsTrue(v3.GetOwnSlotButton(0)!.interactable);
+            RaycastAndClick(canvas, v3.GetOwnSlotButton(0)!.gameObject, click: false);
+            var after = snapshot.Clone(); after.StateVersion = 2; after.EventSeq = 2; after.Cursor.StreamVersion = 2; after.Cursor.ProjectionSeq = 2;
+            after.PrivateView.ClearDrawnTileId(); after.PrivateView.Decision = null; after.PublicView.Board.Players[0].HandCount = 13;
+            after.PublicView.Board.Players[0].Discards.Add(new Mahjong.Contracts.Wire.DiscardView { TileId = 60, TurnNumber = 1 });
+            var timer = typeof(TablePresenter).GetField("_animationBannerTimer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            timer.SetValue(presenter, 1f);
+            int starts = v3.MotionStartedCount;
+            var confirmed = new SessionViewState(1, TableConnectionState.Ready, binding, after, null, null, null, null);
+            coordinator.Publish(confirmed);
+            Assert.Greater(v3.MotionStartedCount, starts);
+            Assert.IsTrue(v3.HasActiveMotion);
+            Assert.AreEqual(1f, (float)timer.GetValue(presenter));
+            Assert.Greater(presenter.AnimationQueue.PendingCount, 0, "The confirmed discard must remain queued for the banner.");
+            coordinator.Publish(confirmed);
+            Assert.AreEqual(starts + 1, v3.MotionStartedCount);
+            Assert.IsTrue(v3.HasActiveMotion, "A duplicate snapshot must not interrupt the active motion.");
+            var normalHand = presenter.LatestView!.Own!.ClosedTiles.ToArray();
+            var normalRiver = presenter.LatestView.Seat(0)!.Discards.Select(x => x.TileId).ToArray();
+            var decision = after.Clone(); decision.StateVersion = 3; decision.EventSeq = 3; decision.Cursor.StreamVersion = 3; decision.Cursor.ProjectionSeq = 3;
+            decision.PrivateView.DrawnTileId = 64;
+            decision.PublicView.Board.Players[0].HandCount = 14;
+            decision.PrivateView.Decision = new Mahjong.Contracts.Wire.DecisionView { DecisionId = "next", ControlEpoch = 1, DeadlineRemainingMs = 20000 };
+            decision.PrivateView.Decision.Actions.Add(new Mahjong.Contracts.Wire.LegalActionView { ActionType = (uint)ProtocolActionType.DiscardTile, OptionId = "next-discard", TileIds = { 0u } });
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, decision, null, null, null, null));
+            Assert.IsFalse(v3.HasActiveMotion);
+            var countdown = presenter.LatestView!.Own!.Decision!.Countdown!;
+            long observed = countdown.ObservedAtMonotonicMilliseconds;
+            long remaining = countdown.RemainingMilliseconds(observed + 500);
+            var button = v3.GetOwnSlotButton(0)!;
+            Assert.IsTrue(button.interactable);
+            Canvas.ForceUpdateCanvases();
+            RaycastAndClick(canvas, button.gameObject); RaycastAndClick(canvas, button.gameObject);
+            Assert.AreEqual(1, sink.Submitted.Count);
+            var afterClickClock = presenter.LatestView!.Own!.Decision!.Countdown!;
+            Assert.AreEqual(observed + countdown.ServerRemainingMilliseconds, afterClickClock.ObservedAtMonotonicMilliseconds + afterClickClock.ServerRemainingMilliseconds);
+            Assert.AreEqual(remaining, afterClickClock.RemainingMilliseconds(observed + 500));
+            Assert.IsFalse(afterClickClock.IsExpired(observed + 500));
+            sink.EmitReceipt(sink.Submitted[0], OutboxDisposition.Rejected, Mahjong.Contracts.ReceiptStatus.Rejected, "RESET_FOR_MODE_COMPARISON");
+            v3.SetMotionMode(V3MotionMode.Off);
+            var offBefore = snapshot.Clone(); offBefore.StateVersion = 4; offBefore.EventSeq = 4; offBefore.Cursor.StreamVersion = 4; offBefore.Cursor.ProjectionSeq = 4;
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, offBefore, null, null, null, null, isFullBaseline: true));
+            var offAfter = after.Clone(); offAfter.StateVersion = 5; offAfter.EventSeq = 5; offAfter.Cursor.StreamVersion = 5; offAfter.Cursor.ProjectionSeq = 5;
+            int beforeOff = v3.MotionStartedCount;
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, offAfter, null, null, null, null));
+            Assert.AreEqual(beforeOff, v3.MotionStartedCount);
+            Assert.IsFalse(v3.HasActiveMotion);
+            CollectionAssert.AreEqual(normalRiver, presenter.LatestView!.Seat(0)!.Discards.Select(x => x.TileId).ToArray());
+            CollectionAssert.AreEqual(normalHand, presenter.LatestView.Own!.ClosedTiles.ToArray());
+            var offDecision = decision.Clone(); offDecision.StateVersion = 6; offDecision.EventSeq = 6; offDecision.Cursor.StreamVersion = 6; offDecision.Cursor.ProjectionSeq = 6;
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, offDecision, null, null, null, null));
+            var offClock = presenter.LatestView!.Own!.Decision!.Countdown!;
+            long offObserved = offClock.ObservedAtMonotonicMilliseconds;
+            long offDeadline = offObserved + offClock.ServerRemainingMilliseconds;
+            Assert.AreEqual(remaining, offClock.RemainingMilliseconds(offObserved + 500));
+            Assert.IsFalse(offClock.IsExpired(offObserved + 500));
+            var offButton = v3.GetOwnSlotButton(0)!;
+            Canvas.ForceUpdateCanvases(); RaycastAndClick(canvas, offButton.gameObject); RaycastAndClick(canvas, offButton.gameObject);
+            Assert.AreEqual(2, sink.Submitted.Count);
+            var offAfterClickClock = presenter.LatestView!.Own!.Decision!.Countdown!;
+            Assert.AreEqual(offDeadline, offAfterClickClock.ObservedAtMonotonicMilliseconds + offAfterClickClock.ServerRemainingMilliseconds);
+            Assert.AreEqual(remaining, offAfterClickClock.RemainingMilliseconds(offObserved + 500));
+            Assert.IsFalse(offAfterClickClock.IsExpired(offObserved + 500));
+            Assert.AreEqual(sink.Submitted[0].Kind, sink.Submitted[1].Kind);
+            Assert.AreEqual(sink.Submitted[0].Payload, sink.Submitted[1].Payload);
+        }
+
+        [UnityTest]
+        public IEnumerator ConfirmedMotionCanBeFastForwardedOrDisabledWithoutChangingState()
+        {
+            var canvas = new GameObject("MotionCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("MotionView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>();
+            view.Initialize(V3TableThemeLoader.Load(), null);
+            var before = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, Drawn = 3 };
+            before.Hand.Add(0);
+            view.ApplyState(before);
+            Assert.IsTrue(view.TryCaptureOwnDraw(out var start, out var marked));
+            var after = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            after.Hand.Add(0);
+            after.Public[0].River.Add(3);
+            view.ApplyState(after);
+            Assert.IsTrue(view.BeginConfirmedDiscard(13, 106, 0, 3, start, marked));
+            Assert.IsTrue(view.HasActiveMotion);
+            Assert.IsFalse(view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>().raycastTarget);
+            view.ApplyState(after);
+            Assert.IsTrue(view.HasActiveMotion, "A repeated UI sync must neither restart nor cancel an unchanged motion.");
+            yield return null;
+            view.FastForwardMotion();
+            Assert.IsFalse(view.HasActiveMotion);
+            Assert.AreEqual(3, view.CurrentState!.Public[0].River[0]);
+            Assert.IsFalse(view.BeginConfirmedDiscard(13, 106, 0, 3, start, marked), "Fast-forward keeps the same-context watermark.");
+            view.ResetMotionContext();
+            Assert.IsTrue(view.BeginConfirmedDiscard(13, 1, 0, 3, start, marked), "A new context permits a lower sequence.");
+            view.FastForwardMotion();
+            view.SetMotionMode(V3MotionMode.Off);
+            Assert.IsFalse(view.BeginConfirmedDiscard(13, 106, 0, 3, start, marked));
+            Assert.AreEqual(3, view.CurrentState!.Public[0].River[0]);
+            view.SetMotionMode(V3MotionMode.Reduced);
+            Assert.IsTrue(view.BeginConfirmedDiscard(13, 107, 0, 3, start, marked));
+            var unauthorized = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false };
+            unauthorized.Public[0].River.Add(3);
+            view.ApplyState(unauthorized);
+            Assert.IsFalse(view.HasActiveMotion, "Loss of authorization must discard the private trajectory immediately.");
+            view.ApplyState(after);
+            after.Public[0].RiverMarked.Add(true);
+            Assert.IsTrue(view.BeginConfirmedDiscard(13, 108, 0, 3, start, false));
+            Assert.IsFalse(view.GetActiveMotion(0).Marked);
+            Assert.IsTrue(view.GetActiveMotion(0).EndMarked);
+            var withdrawn = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            withdrawn.Public[0].River.Add(3);
+            withdrawn.Public[0].RiverMarked.Add(false);
+            view.ApplyState(withdrawn);
+            Assert.IsFalse(view.HasActiveMotion, "Revoked marking must clear the private trajectory immediately.");
+            after.Public[0].RiverMarked.Clear();
+            view.ApplyState(after);
+            Assert.IsTrue(view.BeginConfirmedDiscard(13, 109, 0, 3, start, marked));
+            view.ClearOwnHand();
+            Assert.IsFalse(view.HasActiveMotion, "Explicit private-hand scrubbing must discard the trajectory.");
+            UnityEngine.Object.Destroy(canvas);
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator ConcurrentMotionKeepsDifferentSameFaceEntitiesAndSlots()
+        {
+            var canvas = new GameObject("ConcurrentMotionCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("ConcurrentMotionView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>();
+            view.Initialize(V3TableThemeLoader.Load(), null);
+            var before = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, Drawn = 3 };
+            before.Hand.Add(0);
+            view.ApplyState(before);
+            Assert.IsTrue(view.TryCaptureOwnDraw(out var start, out _));
+            var after = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            after.Public[0].River.Add(3);
+            after.Public[0].River.Add(3);
+            after.Public[0].River.Add(4);
+            view.ApplyState(after);
+            Assert.IsTrue(view.BeginConfirmedOwnRiverMotion(12, 100, 0, 3, 0, start, false, 30));
+            Assert.IsTrue(view.BeginConfirmedOwnRiverMotion(13, 100, 1, 3, 1, start, false, 5000));
+            Assert.AreEqual(2, view.ActiveMotionCount);
+            Assert.IsFalse(view.BeginConfirmedOwnRiverMotion(13, 100, 2, 3, 1, start, false));
+            Assert.AreEqual(2, view.ActiveMotionCount);
+            Canvas.ForceUpdateCanvases();
+            Assert.AreEqual(2, view.Graphic!.LastHiddenRiverSlotCount);
+            Assert.AreEqual(2, view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>().LastMotionTileCount);
+            yield return new WaitForSecondsRealtime(.1f);
+            Canvas.ForceUpdateCanvases();
+            Assert.AreEqual(1, view.ActiveMotionCount);
+            Assert.AreEqual((uint)13, view.GetActiveMotion(0).TileId);
+            Assert.AreEqual(1, view.Graphic.LastHiddenRiverSlotCount);
+            Assert.AreEqual(1, view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>().LastMotionTileCount);
+            view.FastForwardMotion();
+            Assert.AreEqual(0, view.ActiveMotionCount);
+            Assert.AreEqual(3, view.CurrentState!.Public[0].River.Count);
+            UnityEngine.Object.Destroy(canvas);
+            yield return null;
+        }
+
+        [UnityTest]
         public IEnumerator WallIndicatorRaycastsOpenAndCloseWithoutCoveringNeighborCells()
         {
             var canvasGo = new GameObject("WallRaycastCanvas", typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster));
@@ -1311,6 +1524,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                         uint expectedTileId = isTsumogiri ? view.Own.DrawnTileId!.Value : displayed[slot];
 
                         Button slotBtn = v3.GetOwnSlotButton(slot)!;
+                        int motionCountBefore = v3.MotionStartedCount;
                         Assert.IsNotNull(slotBtn);
                         RaycastAndClick(canvas, slotBtn.gameObject);
                         yield return null;
@@ -1334,6 +1548,10 @@ namespace Mahjong.Unity.Tests.PlayMode
                         }
                         Assert.IsTrue(discardEv != null && string.IsNullOrEmpty(discardFail),
                             $"Discard reconcile failed (step={stepIndex}, tile={expectedTileId}, tsumogiri={isTsumogiri}, dec={decision.DecisionId}, req={discardAttempt!.ExpectedRequestId}): {discardFail ?? "TIMEOUT"}");
+
+                        if (isTsumogiri)
+                            Assert.Greater(v3.MotionStartedCount, motionCountBefore,
+                                "A confirmed own drawn-tile discard must reach the motion layer.");
 
                         confirmedDiscards++;
                         if (isTsumogiri) confirmedTsumogiri++; else confirmedTedashi++;
@@ -2402,7 +2620,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             button.onClick.Invoke();
         }
 
-        private static void RaycastAndClick(Canvas canvas, GameObject target)
+        private static void RaycastAndClick(Canvas canvas, GameObject target, bool click = true)
         {
             UiInputLifecycle.Instance.OnResume();
             UiInputLifecycle.Instance.OnFocusGained();
@@ -2424,6 +2642,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             var dbgImg = target.GetComponent<Image>();
             Assert.IsTrue(hit == target || hit.transform.IsChildOf(target.transform),
                 $"Expected raycast hit on {target.name}, got {hit.name} (hits={results.Count}, active={target.activeInHierarchy}, rect={rt.rect}, anchored={rt.anchoredPosition}, screen={screenPos}, rtTarget={dbgImg?.raycastTarget}, alpha={dbgImg?.color.a})");
+            if (!click) return;
             ExecuteEvents.Execute(target, ped, ExecuteEvents.pointerDownHandler);
             ExecuteEvents.Execute(target, ped, ExecuteEvents.pointerUpHandler);
             ExecuteEvents.Execute(target, ped, ExecuteEvents.pointerClickHandler);
@@ -3001,8 +3220,11 @@ namespace Mahjong.Unity.Tests.PlayMode
                                 }
 
                                 var v3 = presenter.V3TableView!;
+                                Debug.Log($"[V3_MULTI_TRACE] before-first t={Time.realtimeSinceStartupAsDouble:F3} decision={dec.DecisionId} version={view.Identity.StateVersion} event={view.Identity.EventSeq} seat={view.Identity.Seat} current={view.Board.CurrentSeat} tile={expectedTile} slot={idx}");
                                 ClickV3SlotForTest(v3, idx);
                                 yield return null;
+                                var between = presenter.LatestView;
+                                Debug.Log($"[V3_MULTI_TRACE] before-second t={Time.realtimeSinceStartupAsDouble:F3} decision={between?.Own?.Decision?.DecisionId} version={between?.Identity.StateVersion} event={between?.Identity.EventSeq} current={between?.Board.CurrentSeat} pending={presenter.InteractionState.Pending != null}");
                                 ClickV3SlotForTest(v3, idx);
                                 Assert.IsTrue(multiReconciler.TryBeginAttempt(presenter, view, PlayerActionKind.DiscardTile, expectedTile, expectedTsumogiri, out var att, out var fail), fail);
                                 float w = Time.realtimeSinceStartup + 10f;
@@ -3014,6 +3236,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                                     if (!string.IsNullOrEmpty(rFail)) break;
                                     yield return null;
                                 }
+                                Debug.Log($"[V3_MULTI_TRACE] reconcile t={Time.realtimeSinceStartupAsDouble:F3} decision={presenter.LatestView?.Own?.Decision?.DecisionId} version={presenter.LatestView?.Identity.StateVersion} event={presenter.LatestView?.Identity.EventSeq} current={presenter.LatestView?.Board.CurrentSeat} result={rFail ?? (ev != null ? "accepted" : "timeout")}");
                                 Assert.IsNull(rFail, rFail);
                                 Assert.IsNotNull(ev, $"Round {roundsCompleted + 1} DiscardTile not reconciled.");
                                 lastAttemptDecisionId = dec.DecisionId;
