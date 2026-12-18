@@ -106,6 +106,12 @@ namespace Mahjong.LocalHost
         /// <summary>Cheat lifecycle mode for new rounds. Existing isolated hosts default to Legacy.</summary>
         public CheatLifecycleMode CheatLifecycleMode { get; set; } = CheatLifecycleMode.Legacy;
 
+        /// <summary>Opt-in to include authorized TileMark area/seat/riverPosition in owner projections.</summary>
+        public bool RevealMarkedTileLocations { get; set; }
+
+        /// <summary>Cross-round active TileMark groups carried from the previous match round.</summary>
+        internal Mahjong.Domain.Cheat.TileMarkState? CarriedTileMarks { get; set; }
+
         /// <summary>Test/controlled hosts may disable the autonomous AI ticker.</summary>
         internal bool AutoPlay { get; set; } = true;
 

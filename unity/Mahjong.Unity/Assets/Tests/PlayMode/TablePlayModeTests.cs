@@ -1000,7 +1000,18 @@ namespace Mahjong.Unity.Tests.PlayMode
         public IEnumerator R2FormalProbe01_RealAppliedReceipt_MustReleasePresenterPending()
         {
             yield return LoadAndBindTableSceneAsync();
-            _presenter!.OnHandTileClicked(0); _presenter.OnDiscardButtonClicked();
+            float deadline = Time.realtimeSinceStartup + 2.0f;
+            while (Time.realtimeSinceStartup < deadline &&
+                   (_presenter!.LatestView == null ||
+                    _presenter.LatestView.Own == null ||
+                    string.IsNullOrEmpty(_presenter.LatestView.Identity.ScopeId)))
+            {
+                _dispatcher?.Update();
+                yield return null;
+            }
+            Assert.IsNotNull(_presenter!.LatestView?.Own, "Baseline snapshot must arrive before input.");
+            Assert.IsFalse(string.IsNullOrEmpty(_presenter.LatestView!.Identity.ScopeId), "Baseline binding ScopeId must be bound.");
+            _presenter.OnHandTileClicked(0); _presenter.OnDiscardButtonClicked();
             for (int i = 0; i < 25; i++) yield return null;
             Assert.AreEqual(1, GetUnresolvedOutboxCount());
             Envelope? sent = null;

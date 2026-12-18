@@ -13,6 +13,13 @@ using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
 {
+    /// <summary>Opt-in deterministic multi-round match fixtures for automated verification.</summary>
+    public enum LocalMatchFixtureKind
+    {
+        None = 0,
+        TileMarkCrossRoundTrackingV1 = 1
+    }
+
     /// <summary>Match-level local host options. Each round still uses its own durable room.</summary>
     public sealed class LocalMatchHostOptions
     {
@@ -23,6 +30,10 @@ namespace Mahjong.LocalHost
         public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(10);
         public LocalHostEnvironment? Environment { get; set; }
         public CheatLifecycleMode CheatLifecycleMode { get; set; } = CheatLifecycleMode.RuntimeArming;
+
+        public bool RevealMarkedTileLocations { get; set; }
+
+        public LocalMatchFixtureKind FixtureKind { get; set; } = LocalMatchFixtureKind.None;
 
         public MatchRuleConfig? Rules { get; set; }
 
@@ -232,6 +243,7 @@ namespace Mahjong.LocalHost
         private string _nextCharacterId = "player";
         private bool _nextConfirmSeatZeroDraw;
         private IReadOnlyList<ShuffleSelection?>? _nextOpeningSelections;
+        private TileMarkState? _carriedTileMarks;
         private bool _disposed;
 
         /// <summary>Sets the fresh round's private opening choices before its host is opened.</summary>
@@ -271,6 +283,7 @@ namespace Mahjong.LocalHost
             _lockPath = lockPath;
             _lockStream = lockStream;
             _state = state;
+            _carriedTileMarks = state.CarriedTileMarks;
         }
 
         public static ValueTask<LocalMatchCoordinator> OpenAsync(
@@ -492,11 +505,15 @@ namespace Mahjong.LocalHost
                 ConfirmSeatZeroDraw = nextConfirmSeatZeroDraw,
                 OpeningSelections = nextOpeningSelections,
                 UseFourSecondTurns = true,
-                CheatLifecycleMode = _options.CheatLifecycleMode
+                CheatLifecycleMode = _options.CheatLifecycleMode,
+                RevealMarkedTileLocations = _options.RevealMarkedTileLocations,
+                CarriedTileMarks = _carriedTileMarks
             };
             RoundStateMachine initialRound = _options.RoundFactory != null
                 ? _options.RoundFactory(state, roundOptions)
-                : _facts.CreateRound(
+                : _options.FixtureKind == LocalMatchFixtureKind.TileMarkCrossRoundTrackingV1
+                    ? CreateCrossRoundTrackingRound(state, roundOptions)
+                    : _facts.CreateRound(
                     roundOptions,
                     state.CurrentRoundId,
                     state.DealerSeat,
@@ -576,6 +593,11 @@ namespace Mahjong.LocalHost
                 ?? throw new InvalidOperationException("The round channel is not open.");
             RoundResult result = runtime.CurrentRoundResult
                 ?? throw new InvalidOperationException("The round has not reached its authoritative terminal result.");
+            TileMarkState? settledTileMarks = runtime.GetSettledTileMarkState();
+
+            TileMarkState? carried = settledTileMarks != null && settledTileMarks.Groups.Count > 0
+                ? settledTileMarks
+                : null;
 
             LocalMatchState next;
             lock (_gate)
@@ -585,9 +607,15 @@ namespace Mahjong.LocalHost
                     throw new InvalidOperationException("The terminal round does not belong to the current match round.");
                 }
 
-                next = _state.ApplyResult(result, _options.MatchId, _options.Rules, _options.DeclareAgariYameAtFinalRound);
+                next = _state.ApplyResult(
+                    result,
+                    _options.MatchId,
+                    _options.Rules,
+                    _options.DeclareAgariYameAtFinalRound,
+                    carried);
                 LocalMatchStateCodec.Save(_statePath, next, _state.Version);
                 _state = next;
+                _carriedTileMarks = next.CarriedTileMarks;
                 _ticket = null;
                 _channel = null;
             }
@@ -650,6 +678,113 @@ namespace Mahjong.LocalHost
                 throw new LocalTableException(LocalTableErrorKind.ChannelClosed, "The match coordinator is disposed.");
             }
         }
+
+        private static RoundStateMachine CreateCrossRoundTrackingRound(LocalMatchState state, LocalTableHostOptions roundOptions)
+        {
+            int[] order;
+            if (state.Ordinal <= 1)
+            {
+                order = BuildWallOrder(
+                    dealerSeat: state.DealerSeat,
+                    seatHands: new[]
+                    {
+                        new[] { 0, 1, 2, 4, 8, 12, 19, 20, 24, 28, 108, 109, 110 },
+                        new[] { 36, 40, 44, 68, 72, 76, 80, 104, 112, 113, 116, 120, 128 },
+                        new[] { 37, 41, 45, 69, 73, 77, 81, 105, 114, 115, 117, 121, 129 },
+                        new[] { 38, 42, 46, 70, 74, 78, 82, 106, 118, 119, 92, 96, 130 }
+                    },
+                    dealerDraw: 32,
+                    liveWallPrefix: new[] { 131, 132, 133, 124, 16, 125 });
+            }
+            else
+            {
+                order = BuildWallOrder(
+                    dealerSeat: state.DealerSeat,
+                    seatHands: new[]
+                    {
+                        new[] { 4, 5, 6, 8, 12, 16, 20, 24, 28, 100, 101, 102, 104 },
+                        new[] { 32, 48, 52, 76, 77, 80, 84, 88, 113, 114, 115, 125, 126 },
+                        new[] { 19, 37, 41, 45, 69, 74, 78, 81, 94, 116, 117, 121, 64 },
+                        new[] { 0, 1, 36, 40, 44, 68, 75, 79, 82, 108, 112, 119, 120 }
+                    },
+                    dealerDraw: 123,
+                    liveWallPrefix: new[] { 56, 130, 131, 105 });
+            }
+
+            var tiles = new TileId[order.Length];
+            for (int i = 0; i < order.Length; i++)
+            {
+                tiles[i] = new TileId(order[i]);
+            }
+
+            var spec = new RoundSpec(
+                state.CurrentRoundId,
+                state.DealerSeat,
+                state.RoundWind,
+                state.RoundNumber,
+                state.Honba,
+                state.Scores,
+                state.RiichiSticks,
+                confirmSeatZeroDraw: roundOptions.ConfirmSeatZeroDraw,
+                automaticFourWinds: true,
+                automaticFourKans: true);
+            return RoundStateMachine.CreateDealt(
+                spec,
+                TilePositionMap.CreateDealt(
+                    RecordedRandomDraw.Create("tm-fixture-" + state.CurrentRoundId, tiles),
+                    state.DealerSeat),
+                RoundPhase.CheatWindow);
+        }
+
+        private static int[] BuildWallOrder(int dealerSeat, int[][] seatHands, int dealerDraw, int[] liveWallPrefix)
+        {
+            var wall = new int[TileId.Count];
+            Array.Fill(wall, -1);
+            var used = new HashSet<int>();
+
+            void Place(int slot, int tileId)
+            {
+                if (!used.Add(tileId))
+                {
+                    throw new InvalidOperationException("Duplicate tile in deterministic fixture wall: " + tileId);
+                }
+
+                wall[slot] = tileId;
+            }
+
+            for (int k = 0; k < 4; k++)
+            {
+                int seat = (dealerSeat + k) % 4;
+                int[] hand = seatHands[seat];
+                int idx = 0;
+                for (int round = 0; round < 3; round++)
+                {
+                    int baseSlot = round * 16 + 4 * k;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        Place(baseSlot + i, hand[idx++]);
+                    }
+                }
+
+                Place(48 + k, hand[idx]);
+            }
+
+            Place(52, dealerDraw);
+            for (int i = 0; i < liveWallPrefix.Length; i++)
+            {
+                Place(53 + i, liveWallPrefix[i]);
+            }
+
+            int nextUnused = 0;
+            for (int slot = 0; slot < wall.Length; slot++)
+            {
+                if (wall[slot] >= 0) continue;
+                while (!used.Add(nextUnused)) nextUnused++;
+                wall[slot] = nextUnused;
+            }
+
+            return wall;
+        }
     }
 
     internal sealed class LocalMatchState
@@ -670,6 +805,7 @@ namespace Mahjong.LocalHost
         public string FinishReason { get; private set; } = string.Empty;
         public List<RankingEntry> Rankings { get; private set; } = new List<RankingEntry>();
         public List<LocalMatchRoundRecord> Records { get; private set; } = new List<LocalMatchRoundRecord>();
+        public TileMarkState? CarriedTileMarks { get; private set; }
 
         public static LocalMatchState Create(string matchId)
         {
@@ -694,11 +830,20 @@ namespace Mahjong.LocalHost
             RoundResult result,
             string matchId,
             MatchRuleConfig? rules,
-            bool declareAgariYameAtFinalRound)
+            bool declareAgariYameAtFinalRound,
+            TileMarkState? carriedTileMarks = null)
         {
             if (Finished)
             {
                 throw new InvalidOperationException("The match is already finished.");
+            }
+
+            for (int i = 0; i < Records.Count; i++)
+            {
+                if (string.Equals(Records[i].RoundId, result.RoundId, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("The round result has already been applied to the match state.");
+                }
             }
 
             var records = new List<LocalMatchRoundRecord>(Records)
@@ -754,6 +899,9 @@ namespace Mahjong.LocalHost
                 state.Honba = nextRound.HonbaSticks;
                 state.CurrentRoomId = matchId + "-r" + state.Ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 state.CurrentRoundId = state.CurrentRoomId;
+                state.CarriedTileMarks = carriedTileMarks != null && carriedTileMarks.Groups.Count > 0
+                    ? carriedTileMarks
+                    : null;
                 return state;
             }
 
@@ -764,6 +912,7 @@ namespace Mahjong.LocalHost
             state.FinishReason = finished.Reason.ToString();
             state.CurrentRoomId = string.Empty;
             state.CurrentRoundId = string.Empty;
+            state.CarriedTileMarks = null;
             return state;
         }
 
@@ -802,7 +951,8 @@ namespace Mahjong.LocalHost
             bool finished,
             string finishReason,
             List<RankingEntry> rankings,
-            List<LocalMatchRoundRecord> records)
+            List<LocalMatchRoundRecord> records,
+            TileMarkState? carriedTileMarks = null)
         {
             MatchId = matchId;
             Version = version;
@@ -820,6 +970,9 @@ namespace Mahjong.LocalHost
             FinishReason = finishReason;
             Rankings = rankings;
             Records = records;
+            CarriedTileMarks = carriedTileMarks != null && carriedTileMarks.Groups.Count > 0 && !finished
+                ? carriedTileMarks
+                : null;
         }
 
         private static long[] Copy(IReadOnlyList<long> values)
@@ -838,6 +991,7 @@ namespace Mahjong.LocalHost
     {
         private const int Magic = 0x4D415443; // MATC
         private const int EnvelopeVersion = 1;
+        private const byte CarriedTileMarksTrailerTag = 0x54; // 'T'
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static LocalMatchState? Load(string path)
@@ -1054,6 +1208,12 @@ namespace Mahjong.LocalHost
                     writer.Write(record.RemainingRiichiSticks);
                 }
 
+                if (state.CarriedTileMarks != null && state.CarriedTileMarks.Groups.Count > 0 && !state.Finished)
+                {
+                    writer.Write(CarriedTileMarksTrailerTag);
+                    TableCheatLedgerCheckpointCodec.WriteTileMarks(writer, state.CarriedTileMarks);
+                }
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -1153,6 +1313,40 @@ namespace Mahjong.LocalHost
                         throw new InvalidDataException("The match state scores + riichi sticks violate zero-sum conservation.");
                     }
 
+                    TileMarkState? carriedTileMarks = null;
+                    if (body.Position < body.Length)
+                    {
+                        byte trailerTag = bodyReader.ReadByte();
+                        if (trailerTag != CarriedTileMarksTrailerTag)
+                        {
+                            throw new InvalidDataException("The match state carried-tile-mark trailer tag is invalid.");
+                        }
+
+                        try
+                        {
+                            carriedTileMarks = TableCheatLedgerCheckpointCodec.ReadTileMarks(bodyReader);
+                        }
+                        catch (Exception ex) when (ex is ArgumentException || ex is ArgumentOutOfRangeException)
+                        {
+                            throw new InvalidDataException("The match state carried-tile-mark payload is invalid.", ex);
+                        }
+
+                        if (body.Position != body.Length)
+                        {
+                            throw new InvalidDataException("The match state payload contains unexpected trailing bytes.");
+                        }
+
+                        if (finished && carriedTileMarks.Groups.Count > 0)
+                        {
+                            throw new InvalidDataException("A finished match must not persist active tile mark groups.");
+                        }
+
+                        if (carriedTileMarks.Groups.Count == 0)
+                        {
+                            carriedTileMarks = null;
+                        }
+                    }
+
                     var state = new LocalMatchState();
                     state.Restore(
                         matchId,
@@ -1170,7 +1364,8 @@ namespace Mahjong.LocalHost
                         finished,
                         reason,
                         rankings,
-                        records);
+                        records,
+                        carriedTileMarks);
                     return state;
                 }
             }

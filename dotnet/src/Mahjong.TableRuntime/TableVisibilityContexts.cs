@@ -378,6 +378,8 @@ namespace Mahjong.TableRuntime
 
         internal bool HideImmediateSleeveOffer { get; set; }
 
+        internal bool RevealMarkedTileLocations { get; set; }
+
         public IReadOnlyList<ClockView> Clocks => _clocks;
 
         public IReadOnlyList<TableSeatPublicFacts> PublicFacts => _publicFacts;

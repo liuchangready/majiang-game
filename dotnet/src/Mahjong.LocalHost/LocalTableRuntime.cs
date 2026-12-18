@@ -400,6 +400,7 @@ namespace Mahjong.LocalHost
                 DiscardEligibilityProvider = (discardRound, actingSeat, discardedTile) =>
                     LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
                         discardRound, actingSeat, discardedTile, temporaryFuriten, riichiFuriten),
+                RevealMarkedTileLocations = options.RevealMarkedTileLocations,
                 FuritenCommitted = snapshot =>
                 {
                     for (int seat = 0; seat < 4; seat++)
@@ -456,6 +457,7 @@ namespace Mahjong.LocalHost
         }
 
         internal Mahjong.Domain.RoundResult? CurrentRoundResult => _actor.GetRoundResult();
+        internal Mahjong.Domain.Cheat.TileMarkState? GetSettledTileMarkState() => _actor.GetSettledTileMarkState();
         internal TableActor ActorForTest => _actor;
 
         internal async Task<LocalRoundSummary> GetRoundSummaryAsync(CancellationToken cancellationToken)

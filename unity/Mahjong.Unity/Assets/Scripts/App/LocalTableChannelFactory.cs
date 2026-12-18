@@ -94,6 +94,7 @@ namespace Mahjong.Unity.App
         public const string ClientBuild = "unity-p42b-localhost";
 
         private static int _matchModeEnabled;
+        private static int _matchFixtureKindForTest;
         private static int _privacyRoomModeEnabled;
         private static string? _playerActionScenario;
 
@@ -200,7 +201,20 @@ namespace Mahjong.Unity.App
         public static void DisableMatchModeForTest()
         {
             Interlocked.Exchange(ref _matchModeEnabled, 0);
+            Interlocked.Exchange(ref _matchFixtureKindForTest, (int)LocalMatchFixtureKind.None);
         }
+
+        internal static void SetMatchFixtureForTest(LocalMatchFixtureKind kind)
+        {
+            Interlocked.Exchange(ref _matchFixtureKindForTest, (int)kind);
+        }
+
+        public void EnableTileMarkCrossRoundFixtureForTest()
+        {
+            LiteFixtureKindForTest = LocalMatchFixtureKind.TileMarkCrossRoundTrackingV1;
+        }
+
+        internal LocalMatchFixtureKind LiteFixtureKindForTest { get; set; } = LocalMatchFixtureKind.None;
 
         /// <summary>
         /// Explicit process-level test opt-in for one frozen C04 Player action.
@@ -378,13 +392,18 @@ namespace Mahjong.Unity.App
                 LocalMatchCoordinator? match = Volatile.Read(ref _match);
                 if (match == null)
                 {
+                    var fixtureKind = LiteFixtureKindForTest != LocalMatchFixtureKind.None
+                        ? LiteFixtureKindForTest
+                        : (LocalMatchFixtureKind)Volatile.Read(ref _matchFixtureKindForTest);
                     var options = new LocalMatchHostOptions
                     {
                         SaveDirectory = _saveDirectory,
                         MatchId = _roomId,
                         RulesetVersion = 1,
                         OwnerInstanceId = _ownerInstanceId,
-                        LeaseDuration = _leaseDuration
+                        LeaseDuration = _leaseDuration,
+                        RevealMarkedTileLocations = _localLiteMode,
+                        FixtureKind = fixtureKind
                     };
 #if UNITY_EDITOR
                     if (LiteDeterministicSeedForTest.HasValue)
@@ -404,7 +423,7 @@ namespace Mahjong.Unity.App
                         options.Rules = new MatchRuleConfig(_productMatchLength.Value,
                             allowWestExtension: false);
                         options.Ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
-                        options.RoundAiFactory = CreateProductRoundAi;
+                        options.RoundAiFactory = () => CreateProductRoundAi(fixtureKind);
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
                         options.AiDecisionObserver = new LiteModelDiagnostics();
 #endif
@@ -580,6 +599,7 @@ namespace Mahjong.Unity.App
                 {
                     options.UseFourSecondTurns = true;
                     options.CheatLifecycleMode = CheatLifecycleMode.RuntimeArming;
+                    options.RevealMarkedTileLocations = true;
                 }
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
                 // Normal local play uses the Domain's automatic normal/rinshan draw
@@ -629,13 +649,16 @@ namespace Mahjong.Unity.App
 
         private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
 
-        private LocalAiOptions CreateProductRoundAi()
+        private LocalAiOptions CreateProductRoundAi(LocalMatchFixtureKind fixtureKind = LocalMatchFixtureKind.None)
         {
             var ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
-            ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
-                Path.Combine(_localAiRoot, "python", "python.exe"),
-                Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+            if (fixtureKind == LocalMatchFixtureKind.None)
+            {
+                ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
+                    Path.Combine(_localAiRoot, "python", "python.exe"),
+                    Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+            }
 #endif
             return ai;
         }

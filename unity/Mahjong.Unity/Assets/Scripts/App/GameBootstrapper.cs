@@ -11,6 +11,7 @@ using UnityEngine.UI;
 using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Unity.Spectator;
+using Wire = Mahjong.Contracts.Wire;
 using Mahjong.Unity.Table;
 using Mahjong.Unity.UI;
 using Mahjong.Unity.UI.Prototype;
@@ -84,7 +85,7 @@ namespace Mahjong.Unity.App
             // real menu route instead of the window manager.
             for (int i = 0; i < args.Length; i++)
             {
-                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle" || args[i] == "-g2-local-lite-ai-smoke" || args[i] == "-g2-local-lite-v3-round-smoke" || args[i] == "-g2-local-lite-v3-phase3-smoke")
+                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle" || args[i] == "-g2-local-lite-ai-smoke" || args[i] == "-g2-local-lite-v3-round-smoke" || args[i] == "-g2-local-lite-v3-phase3-smoke" || args[i] == "-g2-local-lite-v3-phase4-smoke")
                 {
                     Application.runInBackground = true;
                     _smokeInputOverride = true;
@@ -152,6 +153,21 @@ namespace Mahjong.Unity.App
                     {
                         string dir = args[i + 1];
                         StartCoroutine(RunLocalLiteV3Phase3SmokeSequence(dir));
+                        break;
+                    }
+                    if (args[i] == "-g2-local-lite-v3-phase4-smoke" && i + 1 < args.Length)
+                    {
+                        string dir = args[i + 1];
+                        string? negMode = null;
+                        for (int j = 0; j + 1 < args.Length; j++)
+                        {
+                            if (args[j] == "-v3-phase4-neg")
+                            {
+                                negMode = args[j + 1];
+                                break;
+                            }
+                        }
+                        StartCoroutine(RunLocalLiteV3Phase4SmokeSequence(dir, negMode));
                         break;
                     }
 #endif
@@ -314,21 +330,12 @@ namespace Mahjong.Unity.App
                 }
                 else
                 {
-                    float dlgDeadline = Time.realtimeSinceStartup + 10f;
-                    GameObject? confirmBtn = null;
-                    while (Time.realtimeSinceStartup < dlgDeadline)
-                    {
-                        confirmBtn = GameObject.Find("OpeningChoiceConfirm");
-                        if (confirmBtn != null && confirmBtn.activeInHierarchy) break;
-                        yield return null;
-                    }
-                    yield return null;
-                    yield return new WaitForEndOfFrame();
-                    Canvas.ForceUpdateCanvases();
-                    if (confirmBtn == null || !TryRaycastAndClick(confirmBtn, out failure))
-                    {
-                        if (failure.Length == 0) failure = "OPENING_CONFIRM_MISSING";
-                    }
+                var r1ConfirmErr = new string[1];
+                yield return WaitAndClickOpeningConfirm(1, r1ConfirmErr);
+                if (r1ConfirmErr[0].Length > 0)
+                {
+                    failure = r1ConfirmErr[0];
+                }
                 }
             }
 
@@ -843,6 +850,872 @@ namespace Mahjong.Unity.App
             Application.Quit(result.status == "PASS" ? 0 : 1);
         }
 
+        [Serializable]
+        private sealed class V3Phase4SmokeResult
+        {
+            public string status = "FAIL";
+            public string failure = string.Empty;
+            public string negativeProbeMode = string.Empty;
+            public string round1Id = string.Empty;
+            public string round2Id = string.Empty;
+            public string round3Id = string.Empty;
+            public bool realTileMarkSubmitted;
+            public string tileMarkRequestId = string.Empty;
+            public bool realTileMarkReceiptApplied;
+            public int realTileMarkRiverTileId = -1;
+            public int realTileMarkRiverIndex = -1;
+            public bool realTileMarkRiverTracked;
+            public bool realSleeveTriggerPointReached;
+            public bool realSleeveBloomOffered;
+            public bool realSleeveCardClicked;
+            public string sleeveRequestId = string.Empty;
+            public bool realSleeveReceiptApplied;
+            public int realSleeveExpectedCost;
+            public int realSleeveActualCost;
+            public bool realSleeveCostVerified;
+            public int realSleeveExpectedEntityId = -1;
+            public int realSleeveActualEntityId = -1;
+            public bool realSleeveEntityVerified;
+            public string realSleevePostStateKind = string.Empty;
+            public bool realSleeveChoiceExactResultVerified;
+            public bool realOppLeftBubbleShown;
+            public bool realOppTopBubbleShown;
+            public bool realOppRightBubbleShown;
+            public bool realOppScreenHitsAndAntiPenetrationVerified;
+            public bool realOppDiscardAutoClosedBubble;
+            public bool realBubbleUiLayoutClear;
+            public bool roundChangeBubbleCleanupVerified;
+            public bool returnedToMenu;
+            public string[] screenshots = Array.Empty<string>();
+        }
+
+        private IEnumerator RunLocalLiteV3Phase4SmokeSequence(string evidenceDir, string? negMode = null)
+        {
+            Directory.CreateDirectory(evidenceDir);
+            var result = new V3Phase4SmokeResult { negativeProbeMode = negMode ?? string.Empty };
+            var shots = new List<string>();
+            AppRoot? app = AppRoot.Instance;
+            LocalTableChannelFactory? factory = app?.Composition.ChannelFactory as LocalTableChannelFactory;
+            string failure = app == null || factory == null || !app.Composition.Config.localLiteMode
+                ? "LITE_V3_PHASE4_CONTEXT_UNAVAILABLE"
+                : string.Empty;
+
+            if (failure.Length == 0)
+            {
+                LocalTableChannelFactory.SetMatchFixtureForTest(
+                    Mahjong.LocalHost.LocalMatchFixtureKind.TileMarkCrossRoundTrackingV1);
+                float menuDeadline = Time.realtimeSinceStartup + 20f;
+                while (app!.Router.CurrentScene != SceneId.Menu && Time.realtimeSinceStartup < menuDeadline)
+                    yield return null;
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+
+                GameObject? lenBtn = GameObject.Find("LocalLiteMatchLengthButton");
+                if (lenBtn != null)
+                {
+                    string lenLabel = ReadUiLabelText(lenBtn);
+                    if (lenLabel.Contains("Hanchan", StringComparison.OrdinalIgnoreCase) ||
+                        lenLabel.Contains("半庄", StringComparison.Ordinal))
+                    {
+                        TryRaycastAndClick(lenBtn, out _);
+                        yield return null;
+                    }
+                }
+
+                GameObject? playBtn = GameObject.Find("PlayButton");
+                if (playBtn == null || !TryRaycastAndClick(playBtn, out failure))
+                {
+                    if (failure.Length == 0) failure = "MENU_PLAY_BUTTON_MISSING";
+                }
+                else
+                {
+                var r1ConfirmErr = new string[1];
+                yield return WaitAndClickOpeningConfirm(1, r1ConfirmErr);
+                if (r1ConfirmErr[0].Length > 0)
+                {
+                    failure = r1ConfirmErr[0];
+                }
+                }
+            }
+
+            TablePresenter? presenter = null;
+            V3TableView? v3 = null;
+            if (failure.Length == 0)
+            {
+                float tableDeadline = Time.realtimeSinceStartup + 45f;
+                while (Time.realtimeSinceStartup < tableDeadline)
+                {
+                    if (app!.Router.CurrentScene == SceneId.Table)
+                    {
+                        presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                        if (presenter != null &&
+                            presenter.IsV3TableActive &&
+                            presenter.LatestView?.Own?.Cheat?.TileMark != null &&
+                            presenter.LatestView.Own.Decision != null)
+                        {
+                            break;
+                        }
+                    }
+                    yield return null;
+                }
+                yield return null;
+                Canvas.ForceUpdateCanvases();
+                v3 = presenter?.V3TableView;
+                if (presenter == null || !presenter.IsV3TableActive || v3 == null)
+                    failure = "V3_TABLE_NOT_READY";
+            }
+
+            SessionCoordinator? coordinator = app?.Composition.SessionCoordinator;
+            long ptsBeforeSleeveTrigger = 0;
+            var submittedByKind = new List<(string RequestId, CommandKind Kind)>();
+            var resolvedReceipts = new Dictionary<string, (CommandKind Kind, OutboxDisposition Disposition, Mahjong.Contracts.ReceiptStatus ReceiptStatus)>(StringComparer.Ordinal);
+            void OnP4Intent(TableCommandIntent intent)
+            {
+                if (intent?.Command != null)
+                {
+                    submittedByKind.Add((intent.Command.RequestId.Value, intent.Command.Kind));
+                }
+            }
+            void OnP4Receipt(object? sender, TableReceiptResolvedEventArgs e)
+            {
+                // Real negative input mutation: missing_receipt suppresses the authoritative
+                // SleeveBloom receipt resolution delivered to the verification collector.
+                if (string.Equals(negMode, "missing_receipt", StringComparison.OrdinalIgnoreCase) &&
+                    (e.Command.Kind == CommandKind.SubmitSleeveBloomChoice ||
+                     e.Command.Kind == CommandKind.SubmitSleeveBloomOffTurnChoice))
+                {
+                    return;
+                }
+                resolvedReceipts[e.Command.RequestId] = (e.Command.Kind, e.Resolution.Disposition, e.Resolution.ReceiptStatus);
+            }
+
+            if (coordinator == null && failure.Length == 0)
+            {
+                failure = "SESSION_COORDINATOR_MISSING";
+            }
+
+            TablePresenter? hookedPresenter = null;
+            if (failure.Length == 0)
+            {
+                coordinator!.ReceiptResolved += OnP4Receipt;
+                presenter!.IntentSubmitted += OnP4Intent;
+                hookedPresenter = presenter;
+            }
+
+            try
+            {
+                // Round 1: Real TileMark ({0u, 1u, 19u, 32u}) + SleeveBloom + River tracking
+                if (failure.Length == 0)
+                {
+                    var markView = presenter!.LatestView!;
+                    result.round1Id = markView.Identity.RoundId;
+                    long ptsBefore = markView.Own!.Cheat!.CheatPoints;
+                    GameObject? markBtn = GameObject.Find("TileMarkButton");
+                    if (markBtn == null || !TryRaycastAndClick(markBtn, out failure))
+                    {
+                        if (failure.Length == 0) failure = "TILE_MARK_BUTTON_CLICK_FAILED";
+                    }
+                    else
+                    {
+                        yield return null;
+                        Canvas.ForceUpdateCanvases();
+                        uint[] targetIds = { 0u, 1u, 19u, 32u };
+                        var closed = new List<uint>();
+                        PlayerTableV3Mapper.BuildDisplayedClosedTiles(markView.Own, presenter.IsHandSortEnabled, closed);
+                        var pickSlots = new List<int>(4);
+                        for (int t = 0; t < targetIds.Length; t++)
+                        {
+                            int sIdx = closed.IndexOf(targetIds[t]);
+                            if (sIdx < 0 && markView.Own.DrawnTileId == targetIds[t])
+                            {
+                                sIdx = closed.Count;
+                            }
+                            if (sIdx >= 0) pickSlots.Add(sIdx);
+                        }
+                        if (pickSlots.Count != 4)
+                        {
+                            failure = "FIXTURE_R1_TARGET_TILES_MISSING";
+                        }
+                        else
+                        {
+                            for (int i = 0; i < pickSlots.Count; i++)
+                            {
+                                TryRaycastAndClick(v3!.GetOwnSlotObject(pickSlots[i])!, out _);
+                                yield return null;
+                            }
+                            Canvas.ForceUpdateCanvases();
+                            yield return new WaitForEndOfFrame();
+                            string shot1 = Path.Combine(evidenceDir, "01-v3-real-tilemark-preselect.png");
+                            CaptureFrame(shot1);
+                            shots.Add(shot1);
+
+                            int intentsBeforeMark = submittedByKind.Count;
+                            GameObject? confirmMark = GameObject.Find("ConfirmTileMarkButton");
+                            if (confirmMark == null || !TryRaycastAndClick(confirmMark, out failure))
+                            {
+                                if (failure.Length == 0) failure = "CONFIRM_TILE_MARK_FAILED";
+                            }
+                            else
+                            {
+                                string? markReqId = null;
+                                float ackWait = Time.realtimeSinceStartup + 15f;
+                                while (Time.realtimeSinceStartup < ackWait)
+                                {
+                                    for (int idx = intentsBeforeMark; idx < submittedByKind.Count; idx++)
+                                    {
+                                        if (submittedByKind[idx].Kind == CommandKind.SubmitTileMark)
+                                        {
+                                            markReqId = submittedByKind[idx].RequestId;
+                                        }
+                                    }
+                                    bool receiptOk = markReqId != null &&
+                                                     resolvedReceipts.TryGetValue(markReqId, out var markRec) &&
+                                                     (markRec.Disposition == OutboxDisposition.Applied ||
+                                                      markRec.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied);
+                                    if (receiptOk &&
+                                        (presenter.LatestView?.Own?.Cheat?.CheatPoints ?? ptsBefore) == ptsBefore - 1 &&
+                                        presenter.InteractionState.Pending == null)
+                                    {
+                                        result.tileMarkRequestId = markReqId!;
+                                        result.realTileMarkReceiptApplied = true;
+                                        result.realTileMarkSubmitted = true;
+                                        break;
+                                    }
+                                    yield return null;
+                                }
+
+                                if (!result.realTileMarkSubmitted)
+                                {
+                                    failure = "TILE_MARK_NOT_CONFIRMED";
+                                }
+                                else
+                                {
+                                    // Arm SleeveBloom unless negative probe intentionally tests missing_offer
+                                    ptsBeforeSleeveTrigger = presenter.LatestView!.Own!.Cheat!.CheatPoints;
+                                    if (!string.Equals(negMode, "missing_offer", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        GameObject? sleeveBtn = GameObject.Find("SleeveBloomButton");
+                                        if (sleeveBtn != null &&
+                                            presenter.LatestView!.Own!.Cheat!.LifecycleMode == PlayerCheatLifecycleMode.RuntimeArming)
+                                        {
+                                            TryRaycastAndClick(sleeveBtn, out _);
+                                            float armWait = Time.realtimeSinceStartup + 10f;
+                                            while (Time.realtimeSinceStartup < armWait &&
+                                                   (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.SleeveBloom ||
+                                                    presenter.InteractionState.Pending != null))
+                                            {
+                                                yield return null;
+                                            }
+                                            if (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.SleeveBloom)
+                                            {
+                                                failure = "SLEEVE_BLOOM_ARM_NOT_CONFIRMED";
+                                            }
+                                        }
+                                    }
+
+                                    if (failure.Length == 0)
+                                    {
+                                        ulong riverStateVersion = 0;
+                                        var curClosed = new List<uint>();
+                                        PlayerTableV3Mapper.BuildDisplayedClosedTiles(presenter.LatestView!.Own!, presenter.IsHandSortEnabled, curClosed);
+                                        int dSlot = curClosed.IndexOf(32u);
+                                        if (dSlot < 0 && presenter.LatestView.Own.DrawnTileId == 32u) dSlot = curClosed.Count;
+                                        int ownAbsSeat = presenter.LatestView!.Identity.Seat;
+                                        int expectedRiverIdx = presenter.LatestView.Seat(ownAbsSeat)?.Discards.Count ?? 0;
+
+                                        GameObject dGo = v3!.GetOwnSlotObject(dSlot)!;
+                                        TryRaycastAndClick(dGo, out _);
+                                        yield return null;
+                                        if (presenter.InteractionState.Selection.HasSelection)
+                                            TryRaycastAndClick(dGo, out _);
+
+                                        float riverWait = Time.realtimeSinceStartup + 15f;
+                                        while (Time.realtimeSinceStartup < riverWait)
+                                        {
+                                            var discardsNow = presenter.LatestView?.Seat(ownAbsSeat)?.Discards;
+                                            var pub0 = v3.CurrentState?.Public[0];
+                                            bool metaOk = false;
+                                            if (presenter.LatestView?.Own?.Cheat?.TileMark != null)
+                                            {
+                                                foreach (var grp in presenter.LatestView.Own.Cheat.TileMark.Groups)
+                                                {
+                                                    foreach (var mt in grp.Tiles)
+                                                    {
+                                                        if (mt.TileId == 32u &&
+                                                            string.Equals(mt.Area, "DISCARD", StringComparison.Ordinal) &&
+                                                            mt.Seat == ownAbsSeat &&
+                                                            mt.RiverPosition == (uint)expectedRiverIdx)
+                                                        {
+                                                            metaOk = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (metaOk &&
+                                                discardsNow != null &&
+                                                discardsNow.Count > expectedRiverIdx &&
+                                                discardsNow[expectedRiverIdx].TileId == 32u &&
+                                                pub0 != null &&
+                                                pub0.RiverMarked.Count > expectedRiverIdx &&
+                                                pub0.RiverMarked[expectedRiverIdx])
+                                            {
+                                                result.realTileMarkRiverTileId = 32;
+                                                result.realTileMarkRiverIndex = expectedRiverIdx;
+                                                result.realTileMarkRiverTracked = true;
+                                                riverStateVersion = presenter.LatestView!.Identity.StateVersion;
+                                                break;
+                                            }
+                                            yield return null;
+                                        }
+                                        yield return null;
+                                        Canvas.ForceUpdateCanvases();
+                                        yield return new WaitForEndOfFrame();
+                                        string shot2 = Path.Combine(evidenceDir, "02-v3-real-tilemark-confirmed-river.png");
+                                        CaptureFrame(shot2);
+                                        shots.Add(shot2);
+
+                                        if (result.realTileMarkRiverTracked &&
+                                            string.Equals(negMode, "missing_offer", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            float drawTurnWait = Time.realtimeSinceStartup + 12f;
+                                            while (Time.realtimeSinceStartup < drawTurnWait)
+                                            {
+                                                var curDraw = presenter.LatestView;
+                                                if (curDraw != null &&
+                                                    curDraw.Identity.StateVersion > riverStateVersion &&
+                                                    curDraw.Board.CurrentSeat == ownAbsSeat &&
+                                                    curDraw.Own?.DrawnTileId.HasValue == true)
+                                                {
+                                                    result.realSleeveTriggerPointReached = true;
+                                                    break;
+                                                }
+                                                yield return null;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Wait for SleeveBloom offer & click preview card with RequestId + cost + post-state binding
+                if (failure.Length == 0)
+                {
+                    float sleeveWait = Time.realtimeSinceStartup + (string.Equals(negMode, "missing_offer", StringComparison.OrdinalIgnoreCase) ? 2f : 35f);
+                    uint expectedTargetTileId = 0;
+                    long ptsBeforeSleeve = 0;
+                    bool expectedWasOffTurn = false;
+                    int intentsBeforeSleeve = 0;
+                    while (Time.realtimeSinceStartup < sleeveWait)
+                    {
+                        var cur = presenter!.LatestView;
+                        var sl = cur?.Own?.Cheat?.ImmediateSleeveBloom ?? cur?.Own?.Cheat?.OffTurnSleeveBloom;
+                        if (sl != null && sl.SecondTileId.HasValue)
+                        {
+                            result.realSleeveTriggerPointReached = true;
+                            yield return null;
+                            Canvas.ForceUpdateCanvases();
+                            yield return new WaitForEndOfFrame();
+                            string shot3 = Path.Combine(evidenceDir, "03-v3-real-sleeve-offer.png");
+                            CaptureFrame(shot3);
+                            shots.Add(shot3);
+                            result.realSleeveBloomOffered = true;
+                            expectedTargetTileId = sl.SecondTileId.Value;
+                            result.realSleeveExpectedEntityId = (int)expectedTargetTileId;
+                            ptsBeforeSleeve = cur!.Own!.Cheat!.CheatPoints;
+                            result.realSleeveExpectedCost = 10;
+                            expectedWasOffTurn = sl.IsOffTurn;
+                            intentsBeforeSleeve = submittedByKind.Count;
+
+                            // Negative probe wrong_entity genuinely clicks First card instead of expected Second card
+                            string clickCardName = string.Equals(negMode, "wrong_entity", StringComparison.OrdinalIgnoreCase)
+                                ? "V3SleevePreviewCard_0"
+                                : "V3SleevePreviewCard_1";
+                            GameObject? cardGo = GameObject.Find(clickCardName);
+                            if (cardGo != null && cardGo.activeInHierarchy && TryRaycastAndClick(cardGo, out _))
+                            {
+                                result.realSleeveCardClicked = true;
+                            }
+                            break;
+                        }
+                        yield return null;
+                    }
+
+                    if (result.realSleeveBloomOffered && result.realSleeveCardClicked)
+                    {
+                        string? sleeveReqId = null;
+                        float swapDoneWait = Time.realtimeSinceStartup + (string.Equals(negMode, "missing_receipt", StringComparison.OrdinalIgnoreCase) ? 5f : 12f);
+                        while (Time.realtimeSinceStartup < swapDoneWait)
+                        {
+                            for (int idx = intentsBeforeSleeve; idx < submittedByKind.Count; idx++)
+                            {
+                                if (submittedByKind[idx].Kind == CommandKind.SubmitSleeveBloomChoice ||
+                                    submittedByKind[idx].Kind == CommandKind.SubmitSleeveBloomOffTurnChoice)
+                                {
+                                    sleeveReqId = submittedByKind[idx].RequestId;
+                                }
+                            }
+                            var curAfter = presenter!.LatestView;
+                            if (sleeveReqId != null)
+                            {
+                                result.sleeveRequestId = sleeveReqId;
+                                if (resolvedReceipts.TryGetValue(sleeveReqId, out var rec) &&
+                                    (rec.Disposition == OutboxDisposition.Applied ||
+                                     rec.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied))
+                                {
+                                    result.realSleeveReceiptApplied = true;
+                                }
+                            }
+                            bool offerCleared = curAfter?.Own?.Cheat?.ImmediateSleeveBloom == null &&
+                                                curAfter?.Own?.Cheat?.OffTurnSleeveBloom == null &&
+                                                presenter.InteractionState.Pending == null;
+                            if (offerCleared && curAfter?.Own != null)
+                            {
+                                int triggerCharge = (int)(ptsBeforeSleeveTrigger - ptsBeforeSleeve);
+                                bool noExtraCharge = curAfter.Own.Cheat!.CheatPoints == ptsBeforeSleeve;
+                                result.realSleeveActualCost = triggerCharge;
+                                bool costMatched = triggerCharge == result.realSleeveExpectedCost && noExtraCharge;
+                                result.realSleeveCostVerified = costMatched;
+                                bool postMatched;
+                                int actualEntity = -1;
+                                if (expectedWasOffTurn)
+                                {
+                                    result.realSleevePostStateKind = "OffTurnReservation";
+                                    if (curAfter.Own.Cheat.SleeveBloomReservation != null)
+                                    {
+                                        actualEntity = (int)curAfter.Own.Cheat.SleeveBloomReservation.TileId;
+                                    }
+                                    postMatched = curAfter.Own.Cheat.SleeveBloomReservation?.TileId == expectedTargetTileId;
+                                }
+                                else
+                                {
+                                    result.realSleevePostStateKind = "ImmediateDraw";
+                                    if (curAfter.Own.DrawnTileId.HasValue)
+                                    {
+                                        actualEntity = (int)curAfter.Own.DrawnTileId.Value;
+                                    }
+                                    postMatched = curAfter.Own.DrawnTileId == expectedTargetTileId &&
+                                                  curAfter.Own.Cheat.SleeveBloomReservation == null;
+                                }
+                                result.realSleeveActualEntityId = actualEntity;
+                                result.realSleeveEntityVerified = actualEntity >= 0 && actualEntity == result.realSleeveExpectedEntityId;
+                                result.realSleeveChoiceExactResultVerified = costMatched && postMatched;
+                                if (result.realSleeveReceiptApplied && result.realSleeveChoiceExactResultVerified)
+                                {
+                                    break;
+                                }
+                                if (string.Equals(negMode, "wrong_entity", StringComparison.OrdinalIgnoreCase) &&
+                                    result.realSleeveReceiptApplied &&
+                                    result.realSleeveCostVerified &&
+                                    !result.realSleeveEntityVerified)
+                                {
+                                    break;
+                                }
+                            }
+                            yield return null;
+                        }
+                        if (result.realSleeveChoiceExactResultVerified)
+                        {
+                            yield return null;
+                            Canvas.ForceUpdateCanvases();
+                            yield return new WaitForEndOfFrame();
+                            string shot4 = Path.Combine(evidenceDir, "04-v3-real-sleeve-resolved.png");
+                            CaptureFrame(shot4);
+                            shots.Add(shot4);
+                        }
+                    }
+                }
+
+                // Only continue into Round 2/3 when positive path succeeded cleanly so far.
+                if (failure.Length == 0 &&
+                    string.IsNullOrEmpty(negMode) &&
+                    result.realSleeveReceiptApplied &&
+                    result.realSleeveChoiceExactResultVerified)
+                {
+                    GameObject? r1Tsumo = null;
+                    float r1TsumoWait = Time.realtimeSinceStartup + 15f;
+                    while (Time.realtimeSinceStartup < r1TsumoWait)
+                    {
+                        r1Tsumo = GameObject.Find("TsumoButton");
+                        if (r1Tsumo != null && r1Tsumo.activeInHierarchy && r1Tsumo.GetComponent<Button>().interactable)
+                            break;
+                        yield return null;
+                    }
+                    if (r1Tsumo != null) yield return null;
+                    if (r1Tsumo == null || !r1Tsumo.activeInHierarchy || !TryRaycastAndClick(r1Tsumo, out failure))
+                    {
+                        if (failure.Length == 0) failure = "R1_TSUMO_BUTTON_FAILED";
+                    }
+                    else
+                    {
+                        float s1Wait = Time.realtimeSinceStartup + 20f;
+                        while (Time.realtimeSinceStartup < s1Wait && app!.Router.CurrentScene != SceneId.Settlement)
+                            yield return null;
+                        if (app!.Router.CurrentScene != SceneId.Settlement)
+                        {
+                            failure = "R1_SETTLEMENT_NOT_OPENED";
+                        }
+                        else
+                        {
+                            if (hookedPresenter != null)
+                            {
+                                hookedPresenter.IntentSubmitted -= OnP4Intent;
+                                hookedPresenter = null;
+                            }
+
+                            float s1Ready = Time.realtimeSinceStartup + 15f;
+                            GameObject? contGo = null;
+                            while (Time.realtimeSinceStartup < s1Ready)
+                            {
+                                var sp = UnityEngine.Object.FindFirstObjectByType<SettlementPresenter>();
+                                contGo = GameObject.Find("LocalLiteRestartButton");
+                                if (sp != null && !string.IsNullOrEmpty(sp.CurrentRoundInfoSummary) &&
+                                    contGo != null && contGo.activeInHierarchy && contGo.GetComponent<Button>().interactable)
+                                {
+                                    break;
+                                }
+                                yield return null;
+                            }
+                            yield return null;
+                            yield return new WaitForEndOfFrame();
+                            Canvas.ForceUpdateCanvases();
+                            if (contGo == null || !TryRaycastAndClick(contGo, out failure))
+                            {
+                                if (failure.Length == 0) failure = "R1_CONTINUE_FAILED";
+                            }
+                            else
+                            {
+                                var r2ConfirmErr = new string[1];
+                                yield return WaitAndClickOpeningConfirm(2, r2ConfirmErr);
+                                if (r2ConfirmErr[0].Length > 0)
+                                {
+                                    failure = r2ConfirmErr[0];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Real Round 2: Authoritative OPPONENT_HAND Left {0u,1u}, Top {19u}, Right {32u} -> screen clicks -> AI discard 32u -> Tsumo -> Round 3 cleanup
+                if (failure.Length == 0 && string.IsNullOrEmpty(negMode) && result.realSleeveChoiceExactResultVerified)
+                {
+                    TablePresenter? r2Presenter = null;
+                    float r2Deadline = Time.realtimeSinceStartup + 30f;
+                    while (Time.realtimeSinceStartup < r2Deadline)
+                    {
+                        if (app!.Router.CurrentScene == SceneId.Table)
+                        {
+                            r2Presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                            if (r2Presenter != null &&
+                                r2Presenter.IsV3TableActive &&
+                                r2Presenter.LatestView?.Own?.Cheat?.TileMark != null &&
+                                r2Presenter.LatestView.Identity.RoundId != result.round1Id &&
+                                r2Presenter.LatestView.Own.Decision != null)
+                            {
+                                break;
+                            }
+                        }
+                        yield return null;
+                    }
+                    V3TableView? r2V3 = r2Presenter?.V3TableView;
+                    if (r2Presenter == null || r2V3 == null)
+                    {
+                        failure = "R2_TABLE_NOT_READY";
+                    }
+                    else
+                    {
+                        yield return null;
+                        Canvas.ForceUpdateCanvases();
+                        result.round2Id = r2Presenter.LatestView!.Identity.RoundId;
+
+                        bool TryClickRealOppSeatScreenPoint(int targetRelSeat)
+                        {
+                            if (r2V3.Graphic == null || !r2V3.Graphic.TryGetOpponentHandTableRect(targetRelSeat, out Rect r, padding: 0f))
+                                return false;
+                            Canvas? cv = r2V3.GetComponentInParent<Canvas>();
+                            Camera? cam = cv != null && cv.renderMode != RenderMode.ScreenSpaceOverlay ? cv.worldCamera : null;
+                            Vector2 uv = new Vector2(Mathf.Clamp01(r.center.x / 1080f), Mathf.Clamp01(1f - r.center.y / 600f));
+                            Rect gr = r2V3.Graphic.rectTransform.rect;
+                            Vector2 lp = new Vector2(Mathf.Lerp(gr.xMin, gr.xMax, uv.x), Mathf.Lerp(gr.yMin, gr.yMax, uv.y));
+                            Vector2 sp = RectTransformUtility.WorldToScreenPoint(cam, r2V3.Graphic.rectTransform.TransformPoint(lp));
+                            var pd = new PointerEventData(EventSystem.current) { position = sp };
+                            var list = new List<RaycastResult>();
+                            EventSystem.current.RaycastAll(pd, list);
+                            if (list.Count == 0 || list[0].gameObject.name != $"V3OpponentAnchor_{targetRelSeat}") return false;
+                            ExecuteEvents.ExecuteHierarchy(list[0].gameObject, pd, ExecuteEvents.pointerClickHandler);
+                            return true;
+                        }
+
+                        bool leftHit = TryClickRealOppSeatScreenPoint(1);
+                        yield return null;
+                        Canvas.ForceUpdateCanvases();
+                        yield return new WaitForEndOfFrame();
+                        result.realOppLeftBubbleShown = leftHit && r2V3.IsOpponentBubbleOpen && r2V3.OpenOpponentBubbleSeat == 1 && r2V3.VisibleOpponentBubbleTileCount == 2;
+                        string shot5 = Path.Combine(evidenceDir, "05-v3-real-opp-left-flipped-bubble.png");
+                        CaptureFrame(shot5);
+                        shots.Add(shot5);
+
+                        bool antiPen = false;
+                        bool layoutOk = false;
+                        if (r2V3.OpponentBubbleRect != null)
+                        {
+                            Canvas? cv = r2V3.GetComponentInParent<Canvas>();
+                            Camera? cam = cv != null && cv.renderMode != RenderMode.ScreenSpaceOverlay ? cv.worldCamera : null;
+                            Vector2 bCenter = RectTransformUtility.WorldToScreenPoint(cam, r2V3.OpponentBubbleRect.TransformPoint(r2V3.OpponentBubbleRect.rect.center));
+                            var bHits = new List<RaycastResult>();
+                            EventSystem.current.RaycastAll(new PointerEventData(EventSystem.current) { position = bCenter }, bHits);
+                            antiPen = bHits.Count > 0 && (bHits[0].gameObject == r2V3.GetOpponentBubbleObject() || bHits[0].gameObject.transform.IsChildOf(r2V3.OpponentBubbleRect));
+                            var tRt = r2V3.GetOpponentBubbleObject()?.transform.Find("Title") as RectTransform;
+                            var cRt = r2V3.GetOpponentBubbleObject()?.transform.Find("V3OpponentBubbleCloseButton") as RectTransform;
+                            if (tRt != null && cRt != null)
+                            {
+                                float bTop = r2V3.OpponentBubbleRect.anchoredPosition.y + r2V3.OpponentBubbleRect.rect.yMax;
+                                layoutOk = bTop <= 182f && (tRt.anchoredPosition.x + tRt.rect.xMax) < (r2V3.OpponentBubbleRect.rect.width + cRt.anchoredPosition.x - cRt.rect.width + 1f);
+                            }
+                        }
+                        result.realBubbleUiLayoutClear = layoutOk;
+
+                        bool topHit = TryClickRealOppSeatScreenPoint(2);
+                        yield return null;
+                        Canvas.ForceUpdateCanvases();
+                        yield return new WaitForEndOfFrame();
+                        result.realOppTopBubbleShown = topHit && r2V3.IsOpponentBubbleOpen && r2V3.OpenOpponentBubbleSeat == 2 && r2V3.VisibleOpponentBubbleTileCount == 1;
+                        string shot6 = Path.Combine(evidenceDir, "06-v3-real-opp-top-flipped-bubble.png");
+                        CaptureFrame(shot6);
+                        shots.Add(shot6);
+
+                        bool rightHit = TryClickRealOppSeatScreenPoint(3);
+                        yield return null;
+                        Canvas.ForceUpdateCanvases();
+                        yield return new WaitForEndOfFrame();
+                        result.realOppRightBubbleShown = rightHit && r2V3.IsOpponentBubbleOpen && r2V3.OpenOpponentBubbleSeat == 3 && r2V3.VisibleOpponentBubbleTileCount == 1;
+                        string shot7 = Path.Combine(evidenceDir, "07-v3-real-opp-right-flipped-bubble.png");
+                        CaptureFrame(shot7);
+                        shots.Add(shot7);
+                        result.realOppScreenHitsAndAntiPenetrationVerified = leftHit && topHit && rightHit && antiPen;
+
+                        // Discard safe 123u -> Seat 1 discards 32u -> Right bubble auto-closes & Right RiverMarked[0] marks
+                        GameObject safeSlotGo = r2V3.GetOwnSlotObject(r2V3.ActiveOwnSlotCount - 1)!;
+                        TryRaycastAndClick(safeSlotGo, out _);
+                        yield return null;
+                        if (r2Presenter.InteractionState.Selection.HasSelection)
+                            TryRaycastAndClick(safeSlotGo, out _);
+
+                        float r2DiscWait = Time.realtimeSinceStartup + 20f;
+                        while (Time.realtimeSinceStartup < r2DiscWait)
+                        {
+                            var rightDisc = r2Presenter.LatestView?.Seat(1)?.Discards;
+                            var rightPub = r2V3.CurrentState?.Public[3];
+                            if (rightDisc != null && rightDisc.Count > 0 && rightDisc[0].TileId == 32u &&
+                                rightPub != null && rightPub.RiverMarked.Count > 0 && rightPub.RiverMarked[0] &&
+                                !r2V3.IsOpponentBubbleOpen)
+                            {
+                                result.realOppDiscardAutoClosedBubble = true;
+                                break;
+                            }
+                            yield return null;
+                        }
+                        yield return null;
+                        Canvas.ForceUpdateCanvases();
+                        yield return new WaitForEndOfFrame();
+                        string shot8 = Path.Combine(evidenceDir, "08-v3-real-opp-right-discard-autoclose.png");
+                        CaptureFrame(shot8);
+                        shots.Add(shot8);
+
+                        // Re-open Left bubble -> verify open -> Tsumo Round 2 -> Settlement -> Real Round 3 auto-closes Left bubble!
+                        if (result.realOppDiscardAutoClosedBubble)
+                        {
+                            if (!TryClickRealOppSeatScreenPoint(1))
+                            {
+                                failure = "R2_REOPEN_LEFT_BUBBLE_CLICK_FAILED";
+                            }
+                            else
+                            {
+                                yield return null;
+                                Canvas.ForceUpdateCanvases();
+                                if (!r2V3.IsOpponentBubbleOpen || r2V3.OpenOpponentBubbleSeat != 1)
+                                {
+                                    failure = $"R2_REOPEN_LEFT_BUBBLE_NOT_OPEN:open={r2V3.IsOpponentBubbleOpen}:seat={r2V3.OpenOpponentBubbleSeat}";
+                                }
+                            }
+                        }
+                        if (failure.Length == 0 && result.realOppDiscardAutoClosedBubble)
+                        {
+                            float t2Wait = Time.realtimeSinceStartup + 15f;
+                            GameObject? t2Go = null;
+                            while (Time.realtimeSinceStartup < t2Wait)
+                            {
+                                t2Go = GameObject.Find("TsumoButton");
+                                if (t2Go != null && t2Go.activeInHierarchy && t2Go.GetComponent<Button>().interactable)
+                                    break;
+                                yield return null;
+                            }
+                            if (t2Go != null) yield return null;
+                            if (t2Go == null || !TryRaycastAndClick(t2Go, out failure))
+                            {
+                                if (failure.Length == 0) failure = "R2_TSUMO_BUTTON_FAILED";
+                            }
+                            else
+                            {
+                                float s2Wait = Time.realtimeSinceStartup + 20f;
+                                while (Time.realtimeSinceStartup < s2Wait && app!.Router.CurrentScene != SceneId.Settlement)
+                                    yield return null;
+                                if (app!.Router.CurrentScene != SceneId.Settlement)
+                                {
+                                    failure = "R2_SETTLEMENT_NOT_OPENED";
+                                }
+                                else
+                                {
+                                    float s2Ready = Time.realtimeSinceStartup + 15f;
+                                    GameObject? cont2 = null;
+                                    while (Time.realtimeSinceStartup < s2Ready)
+                                    {
+                                        var sp = UnityEngine.Object.FindFirstObjectByType<SettlementPresenter>();
+                                        cont2 = GameObject.Find("LocalLiteRestartButton");
+                                        if (sp != null && !string.IsNullOrEmpty(sp.CurrentRoundInfoSummary) &&
+                                            cont2 != null && cont2.activeInHierarchy && cont2.GetComponent<Button>().interactable)
+                                        {
+                                            break;
+                                        }
+                                        yield return null;
+                                    }
+                                    yield return null;
+                                    Canvas.ForceUpdateCanvases();
+                                    if (cont2 == null || !TryRaycastAndClick(cont2, out failure))
+                                    {
+                                        if (failure.Length == 0) failure = "R2_CONTINUE_FAILED";
+                                    }
+                                    else
+                                    {
+                                        var r3ConfirmErr = new string[1];
+                                        yield return WaitAndClickOpeningConfirm(3, r3ConfirmErr);
+                                        if (r3ConfirmErr[0].Length > 0)
+                                        {
+                                            failure = r3ConfirmErr[0];
+                                        }
+                                        else
+                                        {
+                                            TablePresenter? r3Presenter = null;
+                                            float r3Deadline = Time.realtimeSinceStartup + 30f;
+                                            while (Time.realtimeSinceStartup < r3Deadline)
+                                            {
+                                                if (app.Router.CurrentScene == SceneId.Table)
+                                                {
+                                                    r3Presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                                                    if (r3Presenter != null &&
+                                                        r3Presenter.IsV3TableActive &&
+                                                        r3Presenter.LatestView?.Identity.RoundId != result.round2Id &&
+                                                        r3Presenter.LatestView?.Own?.Cheat?.TileMark != null)
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                yield return null;
+                                            }
+                                            if (r3Presenter == null || r3Presenter.V3TableView == null)
+                                            {
+                                                failure = "R3_TABLE_NOT_READY";
+                                            }
+                                            else
+                                            {
+                                                yield return null;
+                                                Canvas.ForceUpdateCanvases();
+                                                yield return new WaitForEndOfFrame();
+                                                result.round3Id = r3Presenter.LatestView!.Identity.RoundId;
+                                                result.roundChangeBubbleCleanupVerified = !r3Presenter.V3TableView.IsOpponentBubbleOpen;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (hookedPresenter != null) hookedPresenter.IntentSubmitted -= OnP4Intent;
+                if (coordinator != null) coordinator.ReceiptResolved -= OnP4Receipt;
+                LocalTableChannelFactory.DisableMatchModeForTest();
+            }
+
+            if (failure.Length == 0 && app != null && app.Router.CurrentScene == SceneId.Table)
+            {
+                GameObject? backGo = GameObject.Find("BackButton");
+                if (backGo == null)
+                {
+                    failure = "R3_BACK_BUTTON_MISSING";
+                }
+                else if (TryRaycastAndClick(backGo, out failure))
+                {
+                    float menuWait = Time.realtimeSinceStartup + 15f;
+                    while (Time.realtimeSinceStartup < menuWait && app.Router.CurrentScene != SceneId.Menu)
+                        yield return null;
+                    result.returnedToMenu = app.Router.CurrentScene == SceneId.Menu;
+                }
+            }
+
+            if (failure.Length == 0)
+            {
+                EvaluateV3Phase4SmokeGate(result, out failure);
+            }
+
+            result.status = failure.Length == 0 ? "PASS" : "FAIL";
+            result.failure = failure;
+            result.screenshots = shots.ToArray();
+            try
+            {
+                File.WriteAllText(Path.Combine(evidenceDir, "v3-phase4-smoke-result.json"),
+                    JsonUtility.ToJson(result, true) + "\n");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("LOCAL_LITE_V3_PHASE4_SMOKE_JSON_WRITE_FAILED: " + ex.Message);
+            }
+
+            if (app != null)
+            {
+                Task<ShutdownResult> shutdown = app.Composition.ShutdownAsync("V3_PHASE4_SMOKE_DONE");
+                float sdDeadline = Time.realtimeSinceStartup + 10f;
+                while (!shutdown.IsCompleted && Time.realtimeSinceStartup < sdDeadline) yield return null;
+            }
+            if (result.status == "PASS")
+                Debug.Log($"LOCAL_LITE_V3_PHASE4_SMOKE_PASS shots={shots.Count} sleeve={result.realSleeveBloomOffered}");
+            else
+                Debug.LogError("LOCAL_LITE_V3_PHASE4_SMOKE_FAILED: " + failure);
+            Application.Quit(result.status == "PASS" ? 0 : 1);
+        }
+
+        private static void EvaluateV3Phase4SmokeGate(V3Phase4SmokeResult result, out string failure)
+        {
+            failure = string.Empty;
+            if (!result.realTileMarkSubmitted ||
+                !result.realTileMarkReceiptApplied ||
+                !result.realTileMarkRiverTracked ||
+                result.realTileMarkRiverTileId < 0 ||
+                result.realTileMarkRiverIndex < 0 ||
+                !result.realSleeveTriggerPointReached ||
+                !result.realSleeveBloomOffered ||
+                !result.realSleeveCardClicked ||
+                !result.realSleeveReceiptApplied ||
+                !result.realSleeveCostVerified ||
+                !result.realSleeveEntityVerified ||
+                !result.realSleeveChoiceExactResultVerified ||
+                !result.realOppLeftBubbleShown ||
+                !result.realOppTopBubbleShown ||
+                !result.realOppRightBubbleShown ||
+                !result.realOppScreenHitsAndAntiPenetrationVerified ||
+                !result.realOppDiscardAutoClosedBubble ||
+                !result.realBubbleUiLayoutClear ||
+                !result.roundChangeBubbleCleanupVerified ||
+                !result.returnedToMenu)
+            {
+                failure = $"INCOMPLETE_PHASE4_SMOKE:tm={result.realTileMarkSubmitted}:tmRcpt={result.realTileMarkReceiptApplied}:river={result.realTileMarkRiverTracked}({result.realTileMarkRiverTileId}@{result.realTileMarkRiverIndex}):triggerReached={result.realSleeveTriggerPointReached}:sleeveOffer={result.realSleeveBloomOffered}:card={result.realSleeveCardClicked}:sleeveRcpt={result.realSleeveReceiptApplied}:sleeveCost={result.realSleeveCostVerified}({result.realSleeveActualCost}/{result.realSleeveExpectedCost}):sleeveEnt={result.realSleeveEntityVerified}({result.realSleeveActualEntityId}/{result.realSleeveExpectedEntityId}):sleeveResult={result.realSleeveChoiceExactResultVerified}:oppL={result.realOppLeftBubbleShown}:oppT={result.realOppTopBubbleShown}:oppR={result.realOppRightBubbleShown}:hits={result.realOppScreenHitsAndAntiPenetrationVerified}:oppDiscClose={result.realOppDiscardAutoClosedBubble}:layout={result.realBubbleUiLayoutClear}:cleanup={result.roundChangeBubbleCleanupVerified}:menu={result.returnedToMenu}";
+            }
+        }
+
         private static string ReadUiLabelText(GameObject go)
         {
             var uiText = go.GetComponentInChildren<UnityEngine.UI.Text>(true);
@@ -1023,6 +1896,102 @@ namespace Mahjong.Unity.App
             return true;
         }
 
+        private IEnumerator WaitAndClickOpeningConfirm(int roundNumber, string[] errorOut)
+        {
+            errorOut[0] = string.Empty;
+            float deadline = Time.realtimeSinceStartup + 10f;
+            LocalLiteOpeningPreparationDialog? dialog = null;
+            GameObject? confirmGo = null;
+            GraphicRaycaster? dialogRaycaster = null;
+
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                dialog = UnityEngine.Object.FindFirstObjectByType<LocalLiteOpeningPreparationDialog>();
+                if (dialog != null && dialog.gameObject.activeInHierarchy)
+                {
+                    Transform? t = dialog.transform.Find("OpeningChoiceConfirm");
+                    if (t != null && t.gameObject.activeInHierarchy)
+                    {
+                        var btn = t.GetComponent<Button>();
+                        var overlay = dialog.GetComponent<Canvas>();
+                        dialogRaycaster = dialog.GetComponent<GraphicRaycaster>();
+                        if (btn != null && btn.interactable &&
+                            overlay != null && overlay.enabled && overlay.overrideSorting && overlay.sortingOrder >= 1000 &&
+                            dialogRaycaster != null && dialogRaycaster.enabled)
+                        {
+                            confirmGo = t.gameObject;
+                            break;
+                        }
+                    }
+                }
+                yield return null;
+            }
+
+            if (dialog == null || confirmGo == null || dialogRaycaster == null)
+            {
+                errorOut[0] = $"R{roundNumber}_OPENING_CONFIRM_MISSING";
+                yield break;
+            }
+
+            // Wait for at least one full frame render pass after dialog creation so nested
+            // overrideSorting Canvas graphics receive non -1 raycast depths before RaycastAll.
+            string lastError = string.Empty;
+            for (int renderAttempt = 0; renderAttempt < 8; renderAttempt++)
+            {
+                yield return null;
+                yield return new WaitForEndOfFrame();
+                Canvas.ForceUpdateCanvases();
+
+                if (dialog == null || !dialog.gameObject.activeInHierarchy ||
+                    confirmGo == null || !confirmGo.activeInHierarchy)
+                {
+                    errorOut[0] = $"R{roundNumber}_OPENING_CONFIRM_CLOSED_BEFORE_CLICK";
+                    yield break;
+                }
+
+                Canvas? canvas = confirmGo.GetComponentInParent<Canvas>();
+                Camera? cam = canvas != null && canvas.renderMode != RenderMode.ScreenSpaceOverlay ? canvas.worldCamera : null;
+                var rt = confirmGo.GetComponent<RectTransform>();
+                if (rt == null)
+                {
+                    errorOut[0] = $"TARGET_NO_RECT:{confirmGo.name}";
+                    yield break;
+                }
+
+                Vector2 screenPos = RectTransformUtility.WorldToScreenPoint(cam, rt.TransformPoint(rt.rect.center));
+                if (_smokeInputOverride)
+                {
+                    UiInputLifecycle.Instance.OnResume();
+                    UiInputLifecycle.Instance.OnFocusGained();
+                }
+                var ped = new PointerEventData(EventSystem.current)
+                {
+                    position = screenPos,
+                    pointerId = -1,
+                    button = PointerEventData.InputButton.Left,
+                    eligibleForClick = true
+                };
+                var results = new List<RaycastResult>();
+                EventSystem.current.RaycastAll(ped, results);
+                bool hitTarget = results.Count > 0 &&
+                    results[0].module == dialogRaycaster &&
+                    (results[0].gameObject == confirmGo || results[0].gameObject.transform.IsChildOf(confirmGo.transform));
+                if (hitTarget)
+                {
+                    if (!TryRaycastAndClick(confirmGo, out string clickError))
+                    {
+                        errorOut[0] = clickError;
+                    }
+                    yield break;
+                }
+
+                string hitName = results.Count > 0 ? results[0].gameObject.name : "none";
+                lastError = $"RAYCAST_BLOCKED:{confirmGo.name}:hit={hitName}:pos={screenPos}";
+            }
+
+            errorOut[0] = lastError.Length > 0 ? lastError : $"R{roundNumber}_OPENING_CONFIRM_NOT_HITTABLE";
+        }
+
         private IEnumerator RunLocalLiteV3RoundSmokeSequence(string evidenceDir)
         {
             Directory.CreateDirectory(evidenceDir);
@@ -1049,21 +2018,12 @@ namespace Mahjong.Unity.App
                 }
                 else
                 {
-                    float dlgDeadline = Time.realtimeSinceStartup + 10f;
-                    GameObject? confirmBtn = null;
-                    while (Time.realtimeSinceStartup < dlgDeadline)
-                    {
-                        confirmBtn = GameObject.Find("OpeningChoiceConfirm");
-                        if (confirmBtn != null && confirmBtn.activeInHierarchy) break;
-                        yield return null;
-                    }
-                    yield return null;
-                    yield return new WaitForEndOfFrame();
-                    Canvas.ForceUpdateCanvases();
-                    if (confirmBtn == null || !TryRaycastAndClick(confirmBtn, out failure))
-                    {
-                        if (failure.Length == 0) failure = "OPENING_CONFIRM_MISSING";
-                    }
+                var r1ConfirmErr = new string[1];
+                yield return WaitAndClickOpeningConfirm(1, r1ConfirmErr);
+                if (r1ConfirmErr[0].Length > 0)
+                {
+                    failure = r1ConfirmErr[0];
+                }
                 }
             }
 
@@ -1589,8 +2549,8 @@ namespace Mahjong.Unity.App
 
         private void CaptureFrame(string path)
         {
-            int w = Screen.width;
-            int h = Screen.height;
+            int w = Mathf.Max(1, Screen.width);
+            int h = Mathf.Max(1, Screen.height);
             var tex = new Texture2D(w, h, TextureFormat.RGB24, false);
             tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
             tex.Apply();
