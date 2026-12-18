@@ -1726,6 +1726,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                 Assert.AreEqual(4, v3.CurrentState!.Selected);
 
                 // Double-click Drawn slot 13 (55u, tsumogiri) -> commits once; repeated click while pending must NOT resubmit
+                int motionBeforePending = v3.MotionStartedCount;
                 Button drawnSlot = v3.GetOwnSlotButton(13)!;
                 RaycastAndClickButton(_canvas!, drawnSlot);
                 Assert.AreEqual(55u, _presenter.InteractionState.Selection.Action!.TileIds[0]);
@@ -1736,6 +1737,10 @@ namespace Mahjong.Unity.Tests.PlayMode
                 Assert.AreEqual(CommandKind.SubmitAction, _presenter.InteractionState.Pending!.Intent.Kind);
                 Assert.AreEqual(-1, v3.CurrentState!.Selected, "Pending submit must clear lifted selection immediately.");
                 Assert.IsTrue(v3.CurrentState.DrawnDisabled, "Pending submit must disable V3 drawn slot immediately.");
+                Assert.AreEqual(motionBeforePending, v3.MotionStartedCount, "An unconfirmed command must not start motion.");
+                Assert.AreEqual(0, v3.ActiveMotionCount);
+                Canvas.ForceUpdateCanvases();
+                Assert.AreEqual(0, v3.Graphic!.LastHiddenRiverSlotCount);
                 Assert.IsFalse(drawnSlot.interactable, "Pending submit must disable Button.interactable immediately.");
                 for (int d = 0; d < 13; d++)
                 {
@@ -1770,6 +1775,10 @@ namespace Mahjong.Unity.Tests.PlayMode
                 for (int i = 0; i < 25; i++) { _dispatcher!.Update(); yield return null; }
                 Assert.AreEqual(0, GetUnresolvedOutboxCount(), "Rejected receipt must release outbox.");
                 Assert.IsNull(_presenter.InteractionState.Pending, "Rejected receipt must clear Pending.");
+                Assert.AreEqual(motionBeforePending, v3.MotionStartedCount, "A rejected command must not start motion.");
+                Assert.AreEqual(0, v3.ActiveMotionCount);
+                Canvas.ForceUpdateCanvases();
+                Assert.AreEqual(0, v3.Graphic!.LastHiddenRiverSlotCount);
                 Assert.IsFalse(v3.CurrentState.HandDisabled[0], "Legal slot 0 must re-enable after Rejected receipt.");
                 Assert.IsTrue(v3.GetOwnSlotButton(0)!.interactable, "Legal slot 0 Button.interactable must recover after rejection.");
 

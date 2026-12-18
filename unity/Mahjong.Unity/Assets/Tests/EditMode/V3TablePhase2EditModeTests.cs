@@ -14,6 +14,437 @@ namespace Mahjong.Unity.Tests.EditMode
     [TestFixture]
     public sealed class V3TablePhase2EditModeTests
     {
+        private static List<UIVertex[]> ExtractGlyphQuads(VertexHelper mesh, int face, int style)
+        {
+            Rect uv = V3FaceSheet.UV(face, style); var found = new List<UIVertex[]>(); var vertex = new UIVertex();
+            for (int i = 0; i + 3 < mesh.currentVertCount; i++)
+            {
+                mesh.PopulateUIVertex(ref vertex, i);
+                if (Mathf.Abs(vertex.uv0.x - uv.xMin) > .000001f || Mathf.Abs(vertex.uv0.y - uv.yMax) > .000001f) continue;
+                var quad = new UIVertex[4];
+                for (int j = 0; j < 4; j++) mesh.PopulateUIVertex(ref quad[j], i + j);
+                found.Add(quad); i += 3;
+            }
+            return found;
+        }
+
+        private static List<UIVertex[]> MeshQuads(VertexHelper mesh)
+        {
+            var result = new List<UIVertex[]>();
+            for (int i = 0; i + 3 < mesh.currentVertCount; i += 4)
+            {
+                var quad = new UIVertex[4];
+                for (int j = 0; j < 4; j++) mesh.PopulateUIVertex(ref quad[j], i + j);
+                result.Add(quad);
+            }
+            return result;
+        }
+
+        private static bool SameQuad(UIVertex[] a, UIVertex[] b, float tolerance = 1f, int colorTolerance = 2)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                if (Vector2.Distance(a[i].position, b[i].position) > tolerance ||
+                    Vector2.Distance(a[i].uv0, b[i].uv0) > .00001f ||
+                    Vector2.Distance(a[i].uv1, b[i].uv1) > .00001f ||
+                    Vector2.Distance(a[i].uv2, b[i].uv2) > .00001f ||
+                    Math.Abs(a[i].color.r - b[i].color.r) > colorTolerance || Math.Abs(a[i].color.g - b[i].color.g) > colorTolerance ||
+                    Math.Abs(a[i].color.b - b[i].color.b) > colorTolerance || Math.Abs(a[i].color.a - b[i].color.a) > colorTolerance) return false;
+            }
+            return true;
+        }
+
+        private static List<UIVertex[]> MeshDifference(VertexHelper withTile, VertexHelper withoutTile)
+        {
+            var rest = MeshQuads(withoutTile); var difference = new List<UIVertex[]>();
+            foreach (var quad in MeshQuads(withTile))
+            {
+                int index = rest.FindIndex(candidate => SameQuad(quad, candidate, .001f, 0));
+                if (index >= 0) rest.RemoveAt(index); else difference.Add(quad);
+            }
+            return difference;
+        }
+
+        [Test]
+        public void ConcurrentSameFaceTracksOccupyDifferentSlotsAcrossTheRowBoundary()
+        {
+            var staticGo = new GameObject("StaticConcurrent", typeof(RectTransform), typeof(CanvasRenderer));
+            var dynamicGo = new GameObject("DynamicConcurrent", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var table = staticGo.AddComponent<V3TableGraphic>(); var moving = dynamicGo.AddComponent<V3TableGraphic>();
+                table.rectTransform.sizeDelta = moving.rectTransform.sizeDelta = new Vector2(1080, 600);
+                table.InitTextureForTest(texture); moving.InitTextureForTest(texture);
+                for (int i = 0; i < 7; i++) table.Model.Public[0].River.Add(i >= 5 ? 3 : 0);
+                Assert.IsTrue(table.TryOwnRiverFace(5, out var endA)); Assert.IsTrue(table.TryOwnRiverFace(6, out var endB));
+                table.Model.Hand.Add(0); table.Model.Drawn = 3;
+                Assert.IsTrue(table.TryOwnDrawFace(out var startA));
+                table.Model.Hand.Add(0); Assert.IsTrue(table.TryOwnDrawFace(out var startB)); table.Model.Drawn = -1;
+                var scheduler = new V3MotionScheduler();
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(12, 0, 1, 0, startA, endA, 100, 5, 3), 0));
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(13, 0, 1, 1, startB, endB, 200, 6, 3), 0));
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(table, scheduler);
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                typeof(V3TableGraphic).GetField("MotionLayer", flags)!.SetValue(moving, true); moving.Model = table.Model;
+                Vector2[] Expected(V3MotionPose p)
+                {
+                    var center = new Vector2((p.A.X + p.B.X + p.C.X + p.D.X) / 4f, (p.A.Y + p.B.Y + p.C.Y + p.D.Y) / 4f);
+                    var points = new[] { p.A, p.B, p.C, p.D }; var result = new Vector2[4];
+                    for (int i = 0; i < 4; i++) { var point = Vector2.Lerp(center, new Vector2(points[i].X, points[i].Y), .89f); result[i] = new Vector2(table.rectTransform.rect.xMin + point.x, table.rectTransform.rect.yMax - point.y); }
+                    return result;
+                }
+                foreach (long time in new long[] { 0, 50, 100, 200 })
+                {
+                    scheduler.Advance(time); typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, time);
+                    using var s = new VertexHelper(); using var m = new VertexHelper();
+                    PopulateMethod.Invoke(table, new object[] { s }); PopulateMethod.Invoke(moving, new object[] { m });
+                    var staticQuads = ExtractGlyphQuads(s, 3, table.Model.Skin.face); var dynamicQuads = ExtractGlyphQuads(m, 3, table.Model.Skin.face);
+                    Assert.AreEqual(time < 100 ? 0 : time < 200 ? 1 : 2, staticQuads.Count);
+                    Assert.AreEqual(time < 100 ? 2 : time < 200 ? 1 : 0, dynamicQuads.Count);
+                    var expectedA = Expected(time < 100 ? new V3MotionPlan(12, 0, 1, 0, startA, endA, 100).Sample(time).Pose : endA);
+                    var expectedB = Expected(time < 200 ? new V3MotionPlan(13, 0, 1, 1, startB, endB, 200).Sample(time).Pose : endB);
+                    bool Matches(UIVertex[] q, Vector2[] expected)
+                    {
+                        Rect uv = V3FaceSheet.UV(3, table.Model.Skin.face);
+                        var corners = new[] { new Vector2(uv.xMin, uv.yMax), uv.max, new Vector2(uv.xMax, uv.yMin), uv.min };
+                        for (int j = 0; j < 4; j++) if (Vector2.Distance(q[j].position, expected[j]) > 1f || Vector2.Distance(q[j].uv0, corners[j]) > .000001f) return false;
+                        return true;
+                    }
+                    var a = time < 100 ? dynamicQuads[0] : staticQuads[0];
+                    var b = time < 100 ? dynamicQuads[1] : time < 200 ? dynamicQuads[0] : staticQuads[1];
+                    Assert.IsTrue(Matches(a, expectedA)); Assert.IsTrue(Matches(b, expectedB));
+                    if (Vector2.Distance(expectedA[0], expectedB[0]) > 2f) Assert.IsFalse(Matches(a, expectedB));
+                    var corrupted = (UIVertex[])a.Clone(); corrupted[1].position += new Vector3(5, 0, 0);
+                    Assert.IsFalse(Matches(corrupted, expectedA), "A correct first corner must not conceal a damaged quad.");
+                }
+            }
+            finally { UnityEngine.Object.DestroyImmediate(staticGo); UnityEngine.Object.DestroyImmediate(dynamicGo); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+
+        [TestCase(.6f, 1)]
+        [TestCase(1.5f, 7)]
+        [TestCase(1.5f, 31)]
+        public void DrawToRiverSamplesActualDynamicMeshAndReturnsSlot(float scale, int count)
+        {
+            var sourceGo = new GameObject("MotionSource", typeof(RectTransform), typeof(CanvasRenderer));
+            var movingGo = new GameObject("MotionDynamic", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var source = sourceGo.AddComponent<V3TableGraphic>(); var moving = movingGo.AddComponent<V3TableGraphic>();
+                source.rectTransform.sizeDelta = moving.rectTransform.sizeDelta = new Vector2(1080, 600);
+                source.InitTextureForTest(texture); moving.InitTextureForTest(texture);
+                source.Model.Skin.scales[0] = scale; source.Model.Skin.scales[4] = scale;
+                source.Model.Drawn = 3; source.Model.DrawnDisabled = true; source.Model.DrawnMarked = true;
+                source.Model.Hand.Add(0); source.Model.DoraIndicators.Add(2);
+                Assert.IsTrue(source.TryOwnDrawFace(out var start));
+                Assert.IsTrue(V3DoraRules.IsDoraOrRedFive(3, source.Model.DoraIndicators));
+                using var beforeMesh = new VertexHelper();
+                PopulateMethod.Invoke(source, new object[] { beforeMesh });
+                source.Model.DrawnMarked = false;
+                using var beforeUnmarked = new VertexHelper(); PopulateMethod.Invoke(source, new object[] { beforeUnmarked });
+                var startMarks = MeshDifference(beforeMesh, beforeUnmarked);
+                Assert.IsNotEmpty(startMarks, "The source marking must produce actual geometry.");
+                source.Model.DrawnMarked = true;
+                source.Model.Drawn = -1;
+                using var beforeAbsent = new VertexHelper(); PopulateMethod.Invoke(source, new object[] { beforeAbsent });
+                var startTileQuads = MeshDifference(beforeMesh, beforeAbsent);
+                bool IsShadow(UIVertex[] q) => q[0].color.r == 8 && q[0].color.g == 19 && q[0].color.b == 38 && q[0].color.a > 0;
+                var startShadows = startTileQuads.FindAll(IsShadow);
+                Assert.IsNotEmpty(startShadows, "The source tile shadow must be isolated from the rest of the table.");
+                for (int i = 0; i < count; i++) { source.Model.Public[0].River.Add(i == count - 1 ? 3 : 0); source.Model.Public[0].RiverMarked.Add(i == count - 1); }
+                Assert.IsTrue(source.TryOwnRiverFace(count - 1, out var end));
+                var scheduler = new V3MotionScheduler();
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(13, 0, 10, 0, start, end, 180, count - 1, 3, true, endMarked: true, startDisabled: true), 0));
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(source, scheduler);
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                typeof(V3TableGraphic).GetField("MotionLayer", flags)!.SetValue(moving, true);
+                moving.Model = source.Model;
+                int GlyphCount(VertexHelper mesh)
+                {
+                    return ExtractGlyphQuads(mesh, 3, source.Model.Skin.face).Count;
+                }
+                UIVertex GlyphFirst(VertexHelper mesh)
+                {
+                    var quads = ExtractGlyphQuads(mesh, 3, source.Model.Skin.face);
+                    Assert.AreEqual(1, quads.Count); return quads[0][0];
+                }
+                UIVertex[] GlyphQuad(VertexHelper mesh)
+                {
+                    var quads = ExtractGlyphQuads(mesh, 3, source.Model.Skin.face);
+                    Assert.AreEqual(1, quads.Count); return quads[0];
+                }
+                UIVertex[] SweepQuad(VertexHelper mesh)
+                {
+                    var v = new UIVertex();
+                    for (int i = 0; i + 3 < mesh.currentVertCount; i++)
+                    {
+                        mesh.PopulateUIVertex(ref v, i);
+                        if (v.uv2.x < .5f || Mathf.Abs(v.uv1.x) > .000001f || Mathf.Abs(v.uv1.y - 1f) > .000001f) continue;
+                        var q = new UIVertex[4]; for (int j = 0; j < 4; j++) mesh.PopulateUIVertex(ref q[j], i + j); return q;
+                    }
+                    Assert.Fail("Target sweep quad missing"); return Array.Empty<UIVertex>();
+                }
+                Assert.AreEqual(1, GlyphCount(beforeMesh));
+                UIVertex beforeGlyph = GlyphFirst(beforeMesh);
+                UIVertex[]? beforeHandoff = null;
+                UIVertex[]? sweepHandoff = null;
+                List<UIVertex[]>? handoffQuads = null;
+                foreach (long at in new long[] { 0, 90, 179 })
+                {
+                    typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, at);
+                    using var staticMesh = new VertexHelper(); using var motionMesh = new VertexHelper();
+                    PopulateMethod.Invoke(source, new object[] { staticMesh }); PopulateMethod.Invoke(moving, new object[] { motionMesh });
+                    Assert.AreEqual(1, source.LastHiddenRiverSlotCount);
+                    Assert.AreEqual(1, moving.LastMotionTileCount);
+                    Assert.Greater(motionMesh.currentVertCount, 0);
+                    Assert.AreEqual(1, GlyphCount(staticMesh) + GlyphCount(motionMesh), "The entity must appear in exactly one layer.");
+                    Assert.Greater(moving.LastSweepQuadCount, 0, "The chosen face must exercise sweep rendering.");
+                    UIVertex glyph = GlyphFirst(motionMesh);
+                    if (at == 0)
+                    {
+                        Assert.LessOrEqual(Vector2.Distance(glyph.position, beforeGlyph.position), 1f);
+                        Assert.AreEqual(beforeGlyph.color, glyph.color, "Disabled starting glyph tint must match the static source.");
+                        Assert.AreEqual(beforeGlyph.uv0, glyph.uv0);
+                        var expectedQuad = GlyphQuad(beforeMesh); var actualQuad = GlyphQuad(motionMesh);
+                        for (int j = 0; j < 4; j++)
+                        {
+                            Assert.LessOrEqual(Vector2.Distance(expectedQuad[j].position, actualQuad[j].position), 1f);
+                            Assert.AreEqual(expectedQuad[j].color, actualQuad[j].color);
+                            Assert.AreEqual(expectedQuad[j].uv0, actualQuad[j].uv0);
+                            Assert.AreEqual(expectedQuad[j].uv1, actualQuad[j].uv1);
+                            Assert.AreEqual(expectedQuad[j].uv2, actualQuad[j].uv2);
+                        }
+                        var expectedSweep = SweepQuad(beforeMesh); var actualSweep = SweepQuad(motionMesh);
+                        for (int j = 0; j < 4; j++)
+                        {
+                            Assert.LessOrEqual(Vector2.Distance(expectedSweep[j].position, actualSweep[j].position), 1f);
+                            Assert.AreEqual(expectedSweep[j].uv1, actualSweep[j].uv1);
+                            Assert.AreEqual(expectedSweep[j].uv2, actualSweep[j].uv2);
+                            Assert.AreEqual(expectedSweep[j].color, actualSweep[j].color);
+                        }
+                        var dynamicQuads = MeshQuads(motionMesh);
+                        foreach (var q in startMarks) Assert.IsTrue(dynamicQuads.Exists(actual => SameQuad(q, actual)), "A source marking quad is missing or misaligned.");
+                        foreach (var q in startShadows) Assert.IsTrue(dynamicQuads.Exists(actual => SameQuad(q, actual)), "A source shadow quad is missing or misaligned.");
+                        var unmarkedScheduler = new V3MotionScheduler();
+                        Assert.IsTrue(unmarkedScheduler.TryAdd(new V3MotionPlan(13, 0, 10, 0, start, end, 180, count - 1, 3, false, endMarked: false, startDisabled: true), 0));
+                        typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, unmarkedScheduler);
+                        using var unmarkedMotion = new VertexHelper(); PopulateMethod.Invoke(moving, new object[] { unmarkedMotion });
+                        var negativeQuads = MeshQuads(unmarkedMotion);
+                        Assert.IsFalse(startMarks.TrueForAll(q => negativeQuads.Exists(actual => SameQuad(q, actual))), "An unmarked dynamic tile must not pass the marked comparison.");
+                        typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                    }
+                    if (at == 179)
+                    {
+                        beforeHandoff = GlyphQuad(motionMesh);
+                        sweepHandoff = SweepQuad(motionMesh);
+                        handoffQuads = MeshQuads(motionMesh);
+                        Vector2 center = new Vector2((end.A.X + end.B.X + end.C.X + end.D.X) / 4f,
+                            (end.A.Y + end.B.Y + end.C.Y + end.D.Y) / 4f);
+                        Vector2 corner = Vector2.Lerp(center, new Vector2(end.A.X, end.A.Y), .89f);
+                        Vector2 expectedCorner = new Vector2(source.rectTransform.rect.xMin + corner.x, source.rectTransform.rect.yMax - corner.y);
+                        Assert.LessOrEqual(Vector2.Distance(glyph.position, expectedCorner), 1f, "Moving glyph must approach the target slot.");
+                    }
+                    var sweep = new UIVertex(); bool hasSweep = false;
+                    for (int i = 0; i < motionMesh.currentVertCount; i++)
+                    { motionMesh.PopulateUIVertex(ref sweep, i); if (sweep.uv2.x > .5f) { hasSweep = true; break; } }
+                    Assert.IsTrue(hasSweep, "Sweep vertices must carry the shader flag.");
+                    Assert.That(sweep.uv1.x, Is.InRange(0f, 1f));
+                    Assert.IsTrue(scheduler.Tracks[0].Sample(at).DynamicOwnsTile);
+                }
+                source.Model.Drawn = 3;
+                using (var badStatic = new VertexHelper()) using (var badMotion = new VertexHelper())
+                {
+                    PopulateMethod.Invoke(source, new object[] { badStatic }); PopulateMethod.Invoke(moving, new object[] { badMotion });
+                    Assert.AreEqual(2, GlyphCount(badStatic) + GlyphCount(badMotion), "Negative control must detect a retained source tile.");
+                }
+                source.Model.Drawn = -1;
+                Assert.IsTrue(scheduler.Advance(180));
+                using var afterStatic = new VertexHelper(); using var afterMotion = new VertexHelper();
+                PopulateMethod.Invoke(source, new object[] { afterStatic }); PopulateMethod.Invoke(moving, new object[] { afterMotion });
+                Assert.AreEqual(0, source.LastHiddenRiverSlotCount);
+                Assert.AreEqual(0, moving.LastMotionTileCount);
+                Assert.AreEqual(0, afterMotion.currentVertCount);
+                Assert.AreEqual(1, GlyphCount(afterStatic));
+                Assert.IsTrue(source.Model.Public[0].RiverMarked[count - 1]);
+                source.Model.Public[0].RiverMarked[count - 1] = false;
+                using var afterUnmarked = new VertexHelper(); PopulateMethod.Invoke(source, new object[] { afterUnmarked });
+                var endMarks = MeshDifference(afterStatic, afterUnmarked);
+                Assert.IsNotEmpty(endMarks, "The river marking must produce actual geometry.");
+                source.Model.Public[0].River.RemoveAt(count - 1);
+                source.Model.Public[0].RiverMarked.RemoveAt(count - 1);
+                using var afterAbsent = new VertexHelper(); PopulateMethod.Invoke(source, new object[] { afterAbsent });
+                var endTile = MeshDifference(afterStatic, afterAbsent);
+                var endShadows = endTile.FindAll(IsShadow);
+                Assert.IsNotEmpty(endShadows, "The target river side must cast its projected shadow.");
+                var endSideLayers = new List<UIVertex[]>();
+                for (int i = 0; i + 2 < endTile.Count; i++)
+                {
+                    if (!IsShadow(endTile[i])) continue;
+                    endSideLayers.Add(endTile[i + 1]); endSideLayers.Add(endTile[i + 2]);
+                }
+                Assert.IsNotEmpty(endSideLayers, "The target river side must include its layered edge.");
+                Assert.IsNotNull(handoffQuads);
+                foreach (var q in endMarks) Assert.IsTrue(handoffQuads!.Exists(actual => SameQuad(q, actual)), "River marking missing before handoff.");
+                foreach (var q in endShadows) Assert.IsTrue(handoffQuads!.Exists(actual => SameQuad(q, actual)), "Projected side shadow missing before handoff.");
+                foreach (var q in endSideLayers) Assert.IsTrue(handoffQuads!.Exists(actual => SameQuad(q, actual)), "Projected side layer missing before handoff.");
+                var unmarkedEndPlan = new V3MotionScheduler();
+                Assert.IsTrue(unmarkedEndPlan.TryAdd(new V3MotionPlan(13, 0, 10, 0, start, end, 180, count - 1, 3, false, endMarked: false, startDisabled: true), 0));
+                source.Model.Public[0].River.Add(3); source.Model.Public[0].RiverMarked.Add(false);
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, unmarkedEndPlan);
+                typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, 179L);
+                using var unmarkedEnd = new VertexHelper(); PopulateMethod.Invoke(moving, new object[] { unmarkedEnd });
+                var unmarkedEndQuads = MeshQuads(unmarkedEnd);
+                Assert.IsFalse(endMarks.TrueForAll(q => unmarkedEndQuads.Exists(actual => SameQuad(q, actual))), "An unmarked landing must fail the marked mesh comparison.");
+                source.Model.Public[0].RiverMarked[count - 1] = true;
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                UIVertex landed = GlyphFirst(afterStatic);
+                var landedQuad = GlyphQuad(afterStatic);
+                var landedSweep = SweepQuad(afterStatic);
+                Assert.IsNotNull(sweepHandoff);
+                bool SweepDirectionMatches(UIVertex[] first, UIVertex[] second)
+                {
+                    for (int j = 0; j < 4; j++) if (first[j].uv1 != second[j].uv1 || first[j].uv2 != second[j].uv2) return false;
+                    return true;
+                }
+                Assert.IsTrue(SweepDirectionMatches(sweepHandoff!, landedSweep));
+                var flipped = (UIVertex[])sweepHandoff!.Clone(); var savedUv = flipped[1].uv1; flipped[1].uv1 = flipped[2].uv1; flipped[2].uv1 = savedUv;
+                Assert.IsFalse(SweepDirectionMatches(flipped, landedSweep), "A flipped sweep must fail the direction check.");
+                for (int j = 0; j < 4; j++)
+                {
+                    Assert.LessOrEqual(Vector2.Distance(sweepHandoff![j].position, landedSweep[j].position), 1f);
+                    Assert.AreEqual(landedSweep[j].uv1, sweepHandoff[j].uv1);
+                    Assert.AreEqual(landedSweep[j].uv2, sweepHandoff[j].uv2);
+                    Assert.LessOrEqual(Math.Abs(landedSweep[j].color.a - sweepHandoff[j].color.a), 2);
+                }
+                Assert.IsNotNull(beforeHandoff);
+                for (int j = 0; j < 4; j++)
+                {
+                    Assert.LessOrEqual(Vector2.Distance(beforeHandoff![j].position, landedQuad[j].position), 1f);
+                    Assert.AreEqual(landedQuad[j].uv0, beforeHandoff[j].uv0);
+                }
+                Vector2 faceCenter = new Vector2((end.A.X + end.B.X + end.C.X + end.D.X) / 4f,
+                    (end.A.Y + end.B.Y + end.C.Y + end.D.Y) / 4f);
+                Vector2 landedCorner = Vector2.Lerp(faceCenter, new Vector2(end.A.X, end.A.Y), .89f);
+                Vector2 expected = new Vector2(source.rectTransform.rect.xMin + landedCorner.x,
+                    source.rectTransform.rect.yMax - landedCorner.y);
+                Assert.LessOrEqual(Vector2.Distance(landed.position, expected), 1f, "The restored glyph must be in the intended river slot.");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(sourceGo); UnityEngine.Object.DestroyImmediate(movingGo); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+
+        [TestCase(1, -36f)]
+        [TestCase(31, 70f)]
+        public void MotionRiverSideContainsProjectedDepthVertex(int count, float projectedU)
+        {
+            var staticGo = new GameObject("StaticRiver", typeof(RectTransform), typeof(CanvasRenderer));
+            var movingGo = new GameObject("MovingRiver", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var original = staticGo.AddComponent<V3TableGraphic>();
+                var moving = movingGo.AddComponent<V3TableGraphic>();
+                original.rectTransform.sizeDelta = moving.rectTransform.sizeDelta = new Vector2(1080, 600);
+                original.InitTextureForTest(texture); moving.InitTextureForTest(texture);
+                for (int i = 0; i < count; i++) original.Model.Public[0].River.Add(3);
+                original.Model.Skin.riverDepth = 200;
+                moving.Model = original.Model;
+                Assert.IsTrue(original.TryOwnRiverFace(count - 1, out var end));
+                var scheduler = new V3MotionScheduler();
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(13, 0, 1, 0, end, end, 180, count - 1, 3), 0));
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("MotionLayer", flags)!.SetValue(moving, true);
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, 179L);
+                using var staticMesh = new VertexHelper();
+                using var motionMesh = new VertexHelper();
+                PopulateMethod.Invoke(original, new object[] { staticMesh });
+                PopulateMethod.Invoke(moving, new object[] { motionMesh });
+                Vector2 projected = V3TableGraphic.MapPoint(4, V3TableGraphic.Project(0, projectedU, 55, 5.2f, true, original.Perspective), original.Model.Skin);
+                Vector2 expected = new Vector2(original.rectTransform.rect.xMin + projected.x,
+                    original.rectTransform.rect.yMax - projected.y);
+                float Distance(VertexHelper mesh)
+                {
+                    var vertex = new UIVertex(); float best = float.MaxValue;
+                    for (int i = 0; i < mesh.currentVertCount; i++)
+                    { mesh.PopulateUIVertex(ref vertex, i); best = Mathf.Min(best, Vector2.Distance(expected, vertex.position)); }
+                    return best;
+                }
+                Assert.LessOrEqual(Distance(staticMesh), 1f);
+                Assert.LessOrEqual(Distance(motionMesh), 1f, "Projected upper depth must be drawn by the moving tile.");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(staticGo); UnityEngine.Object.DestroyImmediate(movingGo); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+
+        [Test]
+        public void MotionStartUsesTheStaticDrawSlotCapAndFace()
+        {
+            var go = new GameObject("MotionStart", typeof(RectTransform), typeof(CanvasRenderer));
+            try
+            {
+                var graphic = go.AddComponent<V3TableGraphic>();
+                graphic.Model.Hand.Add(0);
+                graphic.Model.Drawn = 3;
+                graphic.Model.Selected = 1;
+                graphic.Model.Skin.scales[0] = .92f;
+                graphic.Model.Skin.offsets[0] = new Vector2(4, -7);
+                var outline = new Vector2[6];
+                Assert.IsTrue(graphic.TryGetOwnTileOutlinePoints(1, outline));
+                Assert.IsTrue(graphic.TryOwnDrawFace(out var pose));
+                Assert.LessOrEqual(Vector2.Distance(outline[0], new Vector2(pose.TopA.X, pose.TopA.Y)), 1f);
+                Assert.LessOrEqual(Vector2.Distance(outline[1], new Vector2(pose.TopB.X, pose.TopB.Y)), 1f);
+                Assert.LessOrEqual(Vector2.Distance(outline[5], new Vector2(pose.A.X, pose.A.Y)), 1f);
+                Assert.LessOrEqual(Vector2.Distance(outline[2], new Vector2(pose.B.X, pose.B.Y)), 1f);
+                Assert.LessOrEqual(Vector2.Distance(outline[3], new Vector2(pose.C.X, pose.C.Y)), 1f);
+                Assert.LessOrEqual(Vector2.Distance(outline[4], new Vector2(pose.D.X, pose.D.Y)), 1f);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); }
+        }
+
+        [Test]
+        public void MotionRiverEndpointMatchesStaticMeshAcrossRowsAndSizes()
+        {
+            var go = new GameObject("MotionGeometry", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var graphic = go.AddComponent<V3TableGraphic>();
+                graphic.InitTextureForTest(texture);
+                graphic.Model.HasBoardData = true;
+                graphic.Model.Skin.scales[4] = .93f;
+                graphic.Model.Skin.offsets[4] = new Vector2(7, -3);
+                foreach (Vector2 size in new[] { new Vector2(1080, 600), new Vector2(1280, 720), new Vector2(1024, 768) })
+                foreach (int count in new[] { 1, 6, 7, 13, 19, 25, 31 })
+                {
+                    graphic.rectTransform.sizeDelta = size;
+                    graphic.Model.Public[0].River.Clear();
+                    for (int i = 0; i < count; i++) graphic.Model.Public[0].River.Add(i % 34);
+                    graphic.Model.Public[0].Marker = count > 2 ? 2 : 0;
+                    Assert.IsTrue(graphic.TryOwnRiverFace(count - 1, out var pose));
+                    using var mesh = new VertexHelper();
+                    PopulateMethod.Invoke(graphic, new object[] { mesh });
+                    var rect = graphic.rectTransform.rect;
+                    foreach (var point in new[] { pose.A, pose.B, pose.C, pose.D })
+                    {
+                        var expected = new Vector2(rect.xMin + point.X * rect.width / 1080f,
+                            rect.yMax - point.Y * rect.height / 600f);
+                        float best = float.MaxValue;
+                        var vertex = new UIVertex();
+                        for (int i = 0; i < mesh.currentVertCount; i++)
+                        {
+                            mesh.PopulateUIVertex(ref vertex, i);
+                            best = Mathf.Min(best, Vector2.Distance(expected, vertex.position));
+                        }
+                        Assert.LessOrEqual(best, 1f, $"size={size} count={count}");
+                    }
+                }
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+
         private static readonly MethodInfo PopulateMethod = typeof(V3TableGraphic).GetMethod(
             "OnPopulateMesh",
             BindingFlags.NonPublic | BindingFlags.Instance,

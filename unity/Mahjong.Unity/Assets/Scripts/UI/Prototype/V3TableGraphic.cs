@@ -13,6 +13,9 @@ namespace Mahjong.Unity.UI.Prototype
         public V3TableRenderState Model = new V3TableRenderState();
         public bool Perspective = true;
         public bool RenderOwnHand = true;
+        internal V3MotionScheduler? Motions;
+        internal long MotionNow;
+        internal bool MotionLayer;
 
         private Texture2D? sheet;
         private bool ownsSheet;
@@ -25,6 +28,8 @@ namespace Mahjong.Unity.UI.Prototype
 
         public int LastSweepQuadCount { get; private set; }
         public int LastDoraSlotCount { get; private set; }
+        public int LastMotionTileCount { get; private set; }
+        public int LastHiddenRiverSlotCount { get; private set; }
         public bool HasSweepMaterial => tileMaterial != null;
 
         protected override void Awake()
@@ -119,6 +124,50 @@ namespace Mahjong.Unity.UI.Prototype
             EnsureCanvasShaderChannels();
             SetAllDirty();
         }
+
+        internal void ShareFaceSheet(V3TableGraphic source)
+        {
+            if (ownsSheet && sheet != null) DestroyOwnedTexture(sheet);
+            sheet = source.sheet;
+            ownsSheet = false;
+            SetAllDirty();
+        }
+
+        public bool TryOwnDrawFace(out V3MotionPose pose)
+        {
+            pose = default;
+            Span<Vector2> points = stackalloc Vector2[6];
+            if (Model.Drawn < 0 || !TryGetOwnTileOutlinePoints(Model.Hand.Count, points)) return false;
+            pose = Pose(points[5], points[2], points[3], points[4], points[0], points[1], points[3], points[4]);
+            return true;
+        }
+
+        public bool TryOwnRiverFace(int index, out V3MotionPose pose)
+        {
+            pose = default;
+            V3PublicSeat seat = Model.Public[0];
+            if (index < 0 || index >= seat.River.Count || index == seat.Marker - 1) return false;
+            int row = index / 6, first = row * 6;
+            RiverRowLayout(0, row, out int visualRow, out float offset);
+            offset = RiverRunOffset(offset, first, index - first, seat.Marker);
+            RiverPileOrigin(0, visualRow, offset, out float u, out float y);
+            Vector2 P(float x, float v, float z = 0) => MapPoint(4, Project(0, x, v, z, true, Perspective), Skin);
+            Vector2 a = P(u, y - 26f), b = P(u + 18f, y - 26f);
+            float depth = 2.6f * Skin.riverDepth / 100f;
+            Vector2 c = P(u + 18f, y), d = P(u, y), bc = P(u + 18f, y, depth), bd = P(u, y, depth);
+            Vector2 da = P(u, y - 26f, depth), db = P(u + 18f, y - 26f, depth);
+            V3MotionPoint M(Vector2 v) => new V3MotionPoint(v.x, v.y);
+            pose = new V3MotionPose(M(a), M(b), M(c), M(d), M(a), M(b), M(bc), M(bd), M(da), M(db));
+            return true;
+        }
+
+        private static V3MotionPose Pose(Vector2 a, Vector2 b, Vector2 c, Vector2 d,
+            Vector2 topA, Vector2 topB, Vector2 bottomC, Vector2 bottomD) =>
+            new V3MotionPose(new V3MotionPoint(a.x, a.y),
+                new V3MotionPoint(b.x, b.y), new V3MotionPoint(c.x, c.y),
+                new V3MotionPoint(d.x, d.y), new V3MotionPoint(topA.x, topA.y),
+                new V3MotionPoint(topB.x, topB.y), new V3MotionPoint(bottomC.x, bottomC.y),
+                new V3MotionPoint(bottomD.x, bottomD.y));
 
         protected override void OnDestroy()
         {
@@ -652,6 +701,7 @@ namespace Mahjong.Unity.UI.Prototype
         private void Box(float x, float y, float w, float h, Color color, Color? lower = null) =>
             Quad(new Vector2(x, y), new Vector2(x + w, y), new Vector2(x + w, y + h), new Vector2(x, y + h), color, lower);
 
+        private float _lineFeatherScale = 1f;
         private void Line(Vector2 a, Vector2 b, Color color, float width = 1)
         {
             Vector2 normal = Vector2.Perpendicular(b - a).normalized;
@@ -659,7 +709,7 @@ namespace Mahjong.Unity.UI.Prototype
             Quad(a - n, b - n, b + n, a + n, color);
             // Feather both sides, including the outer contour of diagonal strips.
             var fade = new Color(color.r, color.g, color.b, 0);
-            var m = n + normal * .65f;
+            var m = n + normal * (.65f * _lineFeatherScale);
             Quad(a + n, b + n, b + m, a + m, color, fade);
             Quad(a - n, b - n, b - m, a - m, color, fade);
         }
@@ -732,7 +782,8 @@ namespace Mahjong.Unity.UI.Prototype
             Vector2 Face(float u) => new Vector2(u, y + cap);
             Vector2 Base(float u) => new Vector2(u, y + h);
 
-            Box(x + 1, y + 4, end - x, h, Shadow);
+            DrawStandingShadow(new Vector2(x + 1, y + 4), new Vector2(end + 1, y + 4),
+                new Vector2(end + 1, y + 4 + h), new Vector2(x + 1, y + 4 + h), 1f);
             if (hidden)
             {
                 Quad(Top(x), Top(end), Face(end), Face(x), Color.Lerp(Edge, Color.white, .84f), Edge);
@@ -818,10 +869,7 @@ namespace Mahjong.Unity.UI.Prototype
                     }
                     else if (isMarked)
                     {
-                        Vector2 barC = Vector2.Lerp(fb, fc, 0.09f);
-                        Vector2 barD = Vector2.Lerp(fa, fd, 0.09f);
-                        Quad(fa, fb, barC, barD, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.88f));
-                        Outline(fa + new Vector2(1.5f, 1.5f), fb + new Vector2(-1.5f, 1.5f), fc + new Vector2(-1.5f, -1.5f), fd + new Vector2(1.5f, -1.5f), MarkAmber, 1.4f);
+                        DrawHandMarkOverlay(fa, fb, fc, fd, 1f);
                     }
                 }
 
@@ -1004,6 +1052,24 @@ namespace Mahjong.Unity.UI.Prototype
 
         private const float SideRiverStart = 77, SideRiverGap = 11, HalfRow = 54;
 
+        private static void RiverRowLayout(int seat, int row, out int visualRow, out float offset)
+        {
+            visualRow = seat == 0 && row >= 5 ? (row - 5) % 4 : row;
+            offset = seat == 0 && row >= 5 ? 124f + ((row - 5) / 4) * 116f : 0f;
+        }
+
+        private static float RiverRunOffset(float offset, int first, int start, int marker)
+        {
+            return offset + start * 18f + (marker - 1 >= first && marker - 1 < first + start ? 8f : 0f);
+        }
+
+        private static void RiverPileOrigin(int seat, int row, float offset, out float u, out float y)
+        {
+            bool side = seat == 1 || seat == 3;
+            u = -HalfRow + offset;
+            y = (side ? SideRiverStart : seat == 2 ? 69 : 55) + (row + 1) * 26f;
+        }
+
         private static Vector2 SideRiverPoint(int seat, float along, float outward, float z, bool usePerspective)
         {
             // Map the ends of a normal six-tile row to the corners of the compass.
@@ -1066,6 +1132,7 @@ namespace Mahjong.Unity.UI.Prototype
             bool sideRiver = river && (seat == 1 || seat == 3);
             float y = river ? ((sideRiver ? SideRiverStart : seat == 2 ? 69 : 55) + (row + 1) * h) : 0;
             float u = river ? (-HalfRow + uOffset) : right - count * w - (turn < 0 ? 0 : h - w);
+            if (river) RiverPileOrigin(seat, row, uOffset, out u, out y);
             Vector2 P(Vector2 p, float z = 0) => Project(seat, p.x, p.y, z, river, Perspective);
             contour.Clear();
             baseline.Clear();
@@ -1119,21 +1186,8 @@ namespace Mahjong.Unity.UI.Prototype
                 var b = P(q);
                 var c = P(q, thickness);
                 var d = P(p, thickness);
-                if ((b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) >= 0) continue;
-                // Vertical flanks are shaded more than the edge facing the viewer.
-                bool flank = Mathf.Abs(b.y - a.y) > Mathf.Abs(b.x - a.x);
-                var high = Color.Lerp(Edge, Color.white, flank ? .35f : .74f);
-                var low = flank ? Color.Lerp(Edge, Seam, .32f) : Color.Lerp(Edge, Color.white, .27f);
-                var rim = Color.Lerp(Back, Color.black, flank ? .29f : .09f);
-                float join = inverted ? .24f : .76f;
-                var l = Vector2.Lerp(a, d, join);
-                var r = Vector2.Lerp(b, c, join);
-                var shade = (d - a).normalized * 2;
-                Quad(d, c, c + shade, d + shade, Shadow, Color.clear);
-                Quad(a, b, r, l, inverted ? Back : high, inverted ? rim : low);
-                Quad(l, r, c, d, inverted ? high : rim, inverted ? low : Color.Lerp(rim, Color.black, .27f));
-                Line(c, d, Seam, .55f);
-                Line(a, d, Seam, .48f);
+                if (!V3MotionContour.Visible(new V3MotionPoint(a.x, a.y), new V3MotionPoint(b.x, b.y), new V3MotionPoint(d.x, d.y), true)) continue;
+                DrawPileEdge(a, b, c, d, inverted);
                 var next = P(contour[(i + 2) % contour.Count].point);
                 if ((next.x - b.x) * (c.y - b.y) - (next.y - b.y) * (c.x - b.x) >= 0) Line(b, c, Seam, .48f);
             }
@@ -1147,14 +1201,8 @@ namespace Mahjong.Unity.UI.Prototype
                 Color fill = t.tile < 0 ? Back : (shiny ? Color.Lerp(Paper, new Color(0.82f, 0.86f, 0.92f, 1f), 0.36f) : Paper);
                 Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .05f));
                 Glyph(a, b, c, d, t.tile, t.rotated);
-                if (shiny)
-                {
-                    SweepQuad(a, b, c, d, rotated: t.rotated);
-                }
-                if (t.marked)
-                {
-                    DrawTileMarkOverlay(a, b, c, d);
-                }
+                if (shiny) SweepQuad(a, b, c, d, rotated: t.rotated);
+                if (t.marked) DrawTileMarkOverlay(a, b, c, d);
                 Outline(a, b, c, d, Seam, .65f);
                 if (hasStackedAdded && t.rotated)
                 {
@@ -1164,15 +1212,47 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
-        private void DrawTileMarkOverlay(Vector2 a, Vector2 b, Vector2 c, Vector2 d)
+        private void DrawPileEdge(Vector2 a, Vector2 b, Vector2 c, Vector2 d, bool inverted, float detailScale = 1f)
+        {
+                // Vertical flanks are shaded more than the edge facing the viewer.
+                bool flank = Mathf.Abs(b.y - a.y) > Mathf.Abs(b.x - a.x);
+                var high = Color.Lerp(Edge, Color.white, flank ? .35f : .74f);
+                var low = flank ? Color.Lerp(Edge, Seam, .32f) : Color.Lerp(Edge, Color.white, .27f);
+                var rim = Color.Lerp(Back, Color.black, flank ? .29f : .09f);
+                float join = inverted ? .24f : .76f;
+                var l = Vector2.Lerp(a, d, join);
+                var r = Vector2.Lerp(b, c, join);
+                var shade = (d - a).normalized * (2 * detailScale);
+                Quad(d, c, c + shade, d + shade, Shadow, Color.clear);
+                Quad(a, b, r, l, inverted ? Back : high, inverted ? rim : low);
+                Quad(l, r, c, d, inverted ? high : rim, inverted ? low : Color.Lerp(rim, Color.black, .27f));
+                Line(c, d, Seam, .55f * detailScale);
+                Line(a, d, Seam, .48f * detailScale);
+        }
+
+        private void DrawStandingShadow(Vector2 a, Vector2 b, Vector2 c, Vector2 d, float opacity)
+        {
+            Quad(a, b, c, d, new Color(Shadow.r, Shadow.g, Shadow.b, Shadow.a * opacity));
+        }
+
+        private void DrawHandMarkOverlay(Vector2 a, Vector2 b, Vector2 c, Vector2 d, float opacity, float detailScale = 1f)
+        {
+            Vector2 barC = Vector2.Lerp(b, c, .09f), barD = Vector2.Lerp(a, d, .09f);
+            Quad(a, b, barC, barD, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, .88f * opacity));
+            float inset = 1.5f * detailScale;
+            Outline(a + new Vector2(inset, inset), b + new Vector2(-inset, inset), c + new Vector2(-inset, -inset), d + new Vector2(inset, -inset),
+                new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkAmber.a * opacity), 1.4f * detailScale);
+        }
+
+        private void DrawTileMarkOverlay(Vector2 a, Vector2 b, Vector2 c, Vector2 d, float opacity = 1f, float detailScale = 1f)
         {
             Vector2 center = (a + b + c + d) * 0.25f;
             Vector2 ia = Vector2.Lerp(center, a, 0.88f);
             Vector2 ib = Vector2.Lerp(center, b, 0.88f);
             Vector2 ic = Vector2.Lerp(center, c, 0.88f);
             Vector2 id = Vector2.Lerp(center, d, 0.88f);
-            Quad(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.22f));
-            Outline(ia, ib, ic, id, MarkAmber, 1.35f);
+            Quad(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.22f * opacity));
+            Outline(ia, ib, ic, id, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkAmber.a * opacity), 1.35f * detailScale);
         }
 
         private void DrawStackedAddedKanTile(int seat, float x, float y, float w, float h, float thickness, int tile, bool marked = false)
@@ -1248,10 +1328,26 @@ namespace Mahjong.Unity.UI.Prototype
                 int r = s == 0 ? j : rows - 1 - j;
                 int first = r * 6;
                 int rowCount = Math.Min(6, count - first);
-                int visualRow = (s == 0 && r >= 5) ? ((r - 5) % 4) : r;
-                float uOffset = (s == 0 && r >= 5) ? (124f + ((r - 5) / 4) * 116f) : 0f;
-                Pile(s, seat.River, first, rowCount, seat.Marker - first - 1, false, 0, visualRow, -1, uOffset, seat.RiverMarked);
+                RiverRowLayout(s, r, out int visualRow, out float uOffset);
+                int local = 0;
+                while (local < rowCount)
+                {
+                    if (IsRiverSlotHidden(s, first + local)) { LastHiddenRiverSlotCount++; local++; continue; }
+                    int start = local;
+                    while (local < rowCount && !IsRiverSlotHidden(s, first + local)) local++;
+                    float runOffset = RiverRunOffset(uOffset, first, start, seat.Marker);
+                    Pile(s, seat.River, first + start, local - start, seat.Marker - first - start - 1,
+                        false, 0, visualRow, -1, runOffset, seat.RiverMarked);
+                }
             }
+        }
+
+        private bool IsRiverSlotHidden(int seat, int index)
+        {
+            if (Motions == null) return false;
+            foreach (V3MotionTrack track in Motions.Tracks)
+                if (track.Plan.ScreenSeat == seat && track.Plan.RiverIndex == index) return true;
+            return false;
         }
 
         private void Melds(int s, V3PublicSeat seat)
@@ -1354,10 +1450,78 @@ namespace Mahjong.Unity.UI.Prototype
             mesh = vh;
             screen = rectTransform.rect;
             group = -1;
+            _lineFeatherScale = 1f;
             LastSweepQuadCount = 0;
             LastDoraSlotCount = 0;
+            LastMotionTileCount = 0;
+            LastHiddenRiverSlotCount = 0;
             EnsureCanvasShaderChannels();
             if (sheet == null) return;
+            if (MotionLayer)
+            {
+                if (Motions != null) foreach (V3MotionTrack track in Motions.Tracks)
+                {
+                    V3MotionSample sample = track.Sample(MotionNow);
+                    if (!sample.DynamicOwnsTile) continue;
+                    LastMotionTileCount++;
+                    var pose = sample.Pose;
+                    Vector2 a = new Vector2(pose.A.X, pose.A.Y), b = new Vector2(pose.B.X, pose.B.Y);
+                    Vector2 c = new Vector2(pose.C.X, pose.C.Y), d = new Vector2(pose.D.X, pose.D.Y);
+                    Vector2 ta = new Vector2(pose.TopA.X, pose.TopA.Y), tb = new Vector2(pose.TopB.X, pose.TopB.Y);
+                    Vector2 bc = new Vector2(pose.BottomC.X, pose.BottomC.Y), bd = new Vector2(pose.BottomD.X, pose.BottomD.Y);
+                    Vector2 ma = Vector2.Lerp(ta, a, .4f), mb = Vector2.Lerp(tb, b, .4f);
+                    float standing = 1f - sample.Progress;
+                    Color startSeam = new Color(Seam.r, Seam.g, Seam.b, Seam.a * standing);
+                    Color cap = Color.Lerp(Edge, Color.white, .86f);
+                    float disabledWeight = track.Plan.StartDisabled ? standing : 0f;
+                    Color surface = Color.Lerp(Paper, Color.Lerp(Paper, new Color(.50f, .54f, .60f, 1f), .45f), disabledWeight);
+                    cap = Color.Lerp(cap, new Color(.55f, .58f, .62f, 1f), .35f * disabledWeight);
+                    Color backCap = Color.Lerp(Back, new Color(.45f, .45f, .45f, 1f), .30f * disabledWeight);
+                    float scale = Vector2.Distance(a, b) / OwnTileWidth;
+                    Vector2 shadowOffset = new Vector2(scale, 4f * scale);
+                    Vector2 shadowTopLeft = new Vector2(a.x, ta.y) + shadowOffset;
+                    Vector2 shadowTopRight = new Vector2(b.x, tb.y) + shadowOffset;
+                    DrawStandingShadow(shadowTopLeft, shadowTopRight, c + shadowOffset, d + shadowOffset, standing);
+                    Quad(ta, tb, mb, ma, backCap, Color.Lerp(backCap, Seam, .22f));
+                    Quad(ma, mb, b, a, cap, surface);
+                    Vector2 da = new Vector2(pose.DepthA.X, pose.DepthA.Y), db = new Vector2(pose.DepthB.X, pose.DepthB.Y);
+                    Vector2 TopAt(int i) => i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
+                    Vector2 DepthAt(int i) => i == 0 ? da : i == 1 ? db : i == 2 ? bc : bd;
+                    float detailScale = Mathf.Lerp(Skin.scales[0], Skin.scales[track.Plan.ScreenSeat + 4], sample.Progress);
+                    _lineFeatherScale = detailScale;
+                    for (int edge = 0; edge < 4; edge++)
+                    {
+                        int next = (edge + 1) % 4;
+                        Vector2 x = TopAt(edge), y = TopAt(next), z = DepthAt(edge);
+                        bool exposed = V3MotionContour.ExposedRiverEdge(edge, track.Plan.RiverIndex, Model.Public[track.Plan.ScreenSeat].River.Count);
+                        if (V3MotionContour.Visible(new V3MotionPoint(x.x, x.y), new V3MotionPoint(y.x, y.y), new V3MotionPoint(z.x, z.y), exposed))
+                        {
+                            DrawPileEdge(x, y, DepthAt(next), z, false, detailScale);
+                            Vector2 following = TopAt((next + 1) % 4), lower = DepthAt(next);
+                            if ((following.x - y.x) * (lower.y - y.y) - (following.y - y.y) * (lower.x - y.x) >= 0f)
+                                Line(y, lower, Seam, .48f * detailScale);
+                        }
+                    }
+                    Color fill = IsShinyTile(track.Plan.Face) ? Color.Lerp(surface, new Color(.82f, .86f, .92f, 1f), .36f) : surface;
+                    Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, Mathf.Lerp(.065f, .05f, sample.Progress)));
+                    Glyph(a, b, c, d, track.Plan.Face, tint: Color.Lerp(Color.white, new Color(.62f, .65f, .70f, 1f), disabledWeight));
+                    if (IsShinyTile(track.Plan.Face)) SweepQuad(a, b, c, d, intensity: Mathf.Lerp(1f, .55f, disabledWeight));
+                    float handMark = track.Plan.StartMarkOpacity(sample.Progress);
+                    float riverMark = track.Plan.EndMarkOpacity(sample.Progress);
+                    if (handMark > 0f) DrawHandMarkOverlay(a, b, c, d, handMark, detailScale);
+                    if (riverMark > 0f) DrawTileMarkOverlay(a, b, c, d, riverMark, detailScale);
+                    if (sample.Progress > 0f)
+                        Outline(a, b, c, d, new Color(Seam.r, Seam.g, Seam.b, Seam.a * sample.Progress), .65f * detailScale);
+                    Line(ta, tb, Color.Lerp(backCap, Seam, .35f) * new Color(1f, 1f, 1f, standing), .8f * detailScale);
+                    Line(a, b, new Color(1f, 1f, 1f, .6f * standing), detailScale);
+                    Line(d, c, startSeam, detailScale);
+                    Line(ta, a, startSeam, .64f * detailScale);
+                    Line(a, d, startSeam, 1.12f * detailScale);
+                    Line(tb, b, startSeam, .64f * detailScale);
+                    Line(b, c, startSeam, 1.12f * detailScale);
+                }
+                return;
+            }
             Center();
             DoraSlots();
             for (int s = 0; s < 4; s++)
