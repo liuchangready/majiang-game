@@ -488,6 +488,11 @@ namespace Mahjong.Unity.Table
                 throw Unavailable("STALE_ROUND", "The beam-swap offer belongs to another round.");
             }
 
+            if (offer.HasDeadline && offer.Countdown == null)
+            {
+                throw Unavailable("OFFER_EXPIRED", "The beam-swap deadline is unavailable.");
+            }
+
             if (offer.Countdown != null)
             {
                 RequireNotExpired(offer.Countdown, "OFFER_EXPIRED");
@@ -498,7 +503,9 @@ namespace Mahjong.Unity.Table
             uint? targetSlotKind = null;
             if (choice == BeamSwapChoice.Swap)
             {
-                if (!handTileId.HasValue || !Contains(offer.SelectableHandTileIds, handTileId.Value))
+                if (!handTileId.HasValue || !Contains(offer.SelectableHandTileIds, handTileId.Value) ||
+                    offer.DrawnTileId == handTileId || view.Own.DrawnTileId == handTileId ||
+                    !Contains(view.Own.ClosedTiles, handTileId.Value))
                 {
                     throw Unavailable("HAND_TILE_REQUIRED", "A selectable hand tile is required for a beam swap.");
                 }
@@ -952,9 +959,7 @@ namespace Mahjong.Unity.Table
             for (int i = 0; i < offer.Candidates.Count; i++)
             {
                 PlayerBeamSwapCandidateState current = offer.Candidates[i];
-                bool candidateIdMatch = string.IsNullOrEmpty(candidate.CandidateId) ||
-                                        string.IsNullOrEmpty(current.CandidateId) ||
-                                        string.Equals(current.CandidateId, candidate.CandidateId, StringComparison.Ordinal);
+                bool candidateIdMatch = string.Equals(current.CandidateId, candidate.CandidateId, StringComparison.Ordinal);
                 if (candidateIdMatch &&
                     current.Slot == candidate.Slot &&
                     current.SlotIndex == candidate.SlotIndex &&

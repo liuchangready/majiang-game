@@ -403,6 +403,7 @@ namespace Mahjong.Unity.App
                         OwnerInstanceId = _ownerInstanceId,
                         LeaseDuration = _leaseDuration,
                         RevealMarkedTileLocations = _localLiteMode,
+                        RevealLocalWallPositions = _localLiteMode,
                         FixtureKind = fixtureKind
                     };
 #if UNITY_EDITOR
@@ -600,6 +601,7 @@ namespace Mahjong.Unity.App
                     options.UseFourSecondTurns = true;
                     options.CheatLifecycleMode = CheatLifecycleMode.RuntimeArming;
                     options.RevealMarkedTileLocations = true;
+                    options.RevealLocalWallPositions = true;
                 }
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
                 // Normal local play uses the Domain's automatic normal/rinshan draw
@@ -690,7 +692,7 @@ namespace Mahjong.Unity.App
         }
 #endif
 
-        private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource
+        private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource, ILocalWallPositionSource
         {
             private readonly ITableChannel _inner;
 
@@ -703,6 +705,14 @@ namespace Mahjong.Unity.App
             public string SessionTicket { get; }
 
             public bool IsOpen => _inner.IsOpen;
+
+            public bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+                ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out Mahjong.Contracts.LocalWallPositionView? positions)
+            {
+                positions = null;
+                return _inner is ILocalWallPositionSource source && source.TryGetLocalWallPositions(sessionId, roundId,
+                    seat, bindingEpoch, stateVersion, eventSeq, streamVersion, projectionSeq, out positions);
+            }
 
             public Task OpenAsync(TableChannelConnectRequest request, CancellationToken cancellationToken) =>
                 _inner.OpenAsync(request, cancellationToken);

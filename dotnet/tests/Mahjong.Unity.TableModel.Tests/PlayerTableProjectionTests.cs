@@ -51,6 +51,26 @@ namespace Mahjong.Unity.TableModel.Tests
         }
 
         [Fact]
+        public void LocalWallPositionsPreserveAbsoluteHolesAndRejectMalformedInput()
+        {
+            PlayerSnapshot snapshot = P43TestData.PlayerSnapshot();
+            var positions = new Mahjong.Contracts.LocalWallPositionView(60, 66, new uint[] { 60, 61, 63, 65 }, 2, 2);
+            var sidecarView = new SessionViewState(1, TableConnectionState.Ready, P43TestData.Binding(),
+                snapshot, null, null, null, null, localWallPositions: positions);
+            PlayerLocalWallPositions wall = Project(snapshot, view: sidecarView).Own!.LocalWallPositions!;
+            Assert.Equal(60U, wall.Start);
+            Assert.Equal(new uint[] { 60, 61, 63, 65 }, wall.OccupiedSlots);
+            Assert.Equal(2U, wall.RinshanPointer);
+            Assert.Throws<ArgumentException>(() => new Mahjong.Contracts.LocalWallPositionView(60, 66,
+                new uint[] { 60, 63, 63 }, 2, 2));
+            Assert.Null(Project(snapshot).Own!.LocalWallPositions);
+            var spectatorSidecar = new SessionViewState(1, TableConnectionState.Ready,
+                P43TestData.Binding(-1, ProtocolRole.Spectator), snapshot, null, null, null, null,
+                localWallPositions: positions);
+            Assert.Null(Project(snapshot, view: spectatorSidecar).Own);
+        }
+
+        [Fact]
         public void SpectatorProjectionHasNoPrivateCheatOrCandidates()
         {
             PublicSnapshot publicSnapshot = P43TestData.PublicSnapshot();

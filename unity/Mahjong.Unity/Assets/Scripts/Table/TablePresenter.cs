@@ -1,12 +1,15 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
 using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Contracts.Wire;
@@ -140,6 +143,7 @@ namespace Mahjong.Unity.Table
         private ulong? _armedV3ControlEpoch;
         private bool _armedV3TileMarkOpen;
         private bool _armedV3BeamSwapOpen;
+        private string _armedV3BeamBinding = string.Empty;
 
         [Header("Action Candidates")]
         [SerializeField] private GameObject? _actionPanelRoot;
@@ -246,6 +250,24 @@ namespace Mahjong.Unity.Table
         private string? _currentSleeveOfferId;
         private bool _sleeveBeforeDraw;
         private string? _currentBeamOfferId;
+        private string? _v3OpenedBeamOfferId;
+        private float _nextLocalWallRefresh;
+        private string _v3BeamBindingKey = string.Empty;
+        private bool _v3BeamActive;
+        private bool _wallTextSuppressed;
+        private bool _wallStatusWasEnabled, _wallAnimationWasEnabled, _wallDiscardWasEnabled;
+        public bool WallStatusOverlaysSuppressed => _wallTextSuppressed &&
+            _statusBannerText != null && !_statusBannerText.enabled && _animationBannerText != null && !_animationBannerText.enabled &&
+            _lastDiscardText != null && !_lastDiscardText.enabled && _turnCountdownText != null && _turnCountdownText.enabled &&
+            _turnCountdownText.gameObject.activeInHierarchy;
+
+        private bool IsBeamChoiceOpen => IsV3TableActive ? _v3BeamActive : _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+
+        private bool CanUseV3Beam(PlayerTableViewState? view, string? expectedOffer = null) =>
+            IsV3TableActive && BeamSwapPresentationPolicy.IsUsable(view, _clientClock.MonotonicMilliseconds,
+                AnimationsSuspended || _sessionViewDetachedForLifecycle || UiInputLifecycle.Instance.IsPaused ||
+                !UiInputLifecycle.Instance.AcceptingInput || HasPendingControl(), _interactionState.Pending != null, expectedOffer) &&
+            (!_v3BeamActive || (view != null && string.Equals(_v3BeamBindingKey, BeamSwapPresentationPolicy.BindingKey(view), StringComparison.Ordinal)));
 
         // Context tracking for decision & cheat invalidation
         private string? _lastRoundId;
@@ -323,6 +345,17 @@ namespace Mahjong.Unity.Table
 
         private void Update()
         {
+            if (CanUseV3Beam(_latestView) && _latestView?.Own?.Cheat?.BeamSwap != null &&
+                _latestView.Own.LocalWallPositions == null && Time.unscaledTime >= _nextLocalWallRefresh &&
+                !AnimationsSuspended && _sessionView is ILocalWallPositionRefresh localRefresh)
+            {
+                _nextLocalWallRefresh = Time.unscaledTime + .25f;
+                localRefresh.TryRefreshLocalWallPositions();
+            }
+            if (IsV3TableActive && Keyboard.current != null && Keyboard.current.wKey.wasPressedThisFrame &&
+                !(EventSystem.current != null && EventSystem.current.currentSelectedGameObject != null &&
+                  EventSystem.current.currentSelectedGameObject.GetComponent<TMP_InputField>() != null))
+                TryToggleV3Wall();
             if (UiInputLifecycle.Instance.IsPaused || !UiInputLifecycle.Instance.AcceptingInput)
             {
                 if (_interactionState.Selection.HasSelection)
@@ -340,6 +373,37 @@ namespace Mahjong.Unity.Table
             UpdateCheatOfferExpirations();
             UpdateAnimationBanner();
             TryOpenLocalSettlement();
+        }
+
+        public bool TryHandleV3Back()
+        {
+            if (!IsV3TableActive) return false;
+            if (_candidateSelectionPanel != null && _candidateSelectionPanel.activeInHierarchy)
+            {
+                CloseCandidateSelectionPanel();
+                return true;
+            }
+            if (_v3TableView != null && _v3TableView.IsWallOpen)
+            {
+                _v3TableView.CloseWall();
+                return true;
+            }
+            if (_v3TableView != null && _v3TableView.IsOpponentBubbleOpen)
+            {
+                _v3TableView.CloseOpponentBubble();
+                return true;
+            }
+            if (_v3BeamActive)
+            {
+                _selectedBeamHandTile = null;
+                _selectedBeamCandidate = null;
+                _v3BeamActive = false;
+                _interactionState.ClearSelection();
+                _v3TableView?.SetWallOfferStatus(false, string.Empty, false, false);
+                if (_latestView != null) RenderOwnHand(_latestView);
+                return true;
+            }
+            return false;
         }
 
         private bool IsCurrentDecisionExpired(PlayerTableViewState? view)
@@ -410,6 +474,19 @@ namespace Mahjong.Unity.Table
 
         private void UpdateCheatOfferExpirations()
         {
+            if (IsV3TableActive)
+            {
+                bool usable = _v3BeamActive && CanUseV3Beam(_latestView, _currentBeamOfferId);
+                if (_v3BeamActive && !usable)
+                {
+                    _v3BeamActive = false;
+                    _selectedBeamHandTile = null;
+                    _selectedBeamCandidate = null;
+                    _v3TableView?.SetWallOfferStatus(false, string.Empty, false, false);
+                    if (_latestView != null) SyncV3TableState(_latestView);
+                }
+                if (usable) UpdateBeamSwapStatus();
+            }
             if (_latestView?.Own?.Cheat == null) return;
 
             var cheat = _latestView.Own.Cheat;
@@ -430,6 +507,7 @@ namespace Mahjong.Unity.Table
                 var beam = cheat.BeamSwap;
                 if (beam != null && beam.HasDeadline && (beam.Countdown == null || beam.Countdown.IsExpired(now)))
                 {
+                    _v3TableView?.CloseWall();
                     _selectedBeamHandTile = null;
                     _selectedBeamCandidate = null;
                     CloseBeamSwapDialog();
@@ -454,6 +532,18 @@ namespace Mahjong.Unity.Table
 
         public void SetUseV3Table(bool useV3)
         {
+            bool changing = LocalLiteRunContext.UseLegacyTableUi == useV3;
+            if (changing)
+            {
+                _v3BeamActive = false;
+                _v3OpenedBeamOfferId = null;
+                _currentBeamOfferId = null;
+                _selectedBeamHandTile = null;
+                _selectedBeamCandidate = null;
+                _v3TableView?.CloseWall();
+                _v3TableView?.SetWallOfferStatus(false, string.Empty, false, false);
+                if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
+            }
             LocalLiteRunContext.UseLegacyTableUi = !useV3;
             if (useV3 && (LocalLiteRunContext.Enabled || _localLitePresentationRequested))
             {
@@ -586,6 +676,11 @@ namespace Mahjong.Unity.Table
             {
                 _v3TableView.OwnTileSlotClicked -= OnV3OwnTileSlotClicked;
                 _v3TableView.OwnTileSlotPointerDown -= OnV3OwnTileSlotPointerDown;
+                _v3TableView.WallSlotClicked -= OnV3WallSlotClicked;
+                _v3TableView.WallToggleRequested -= TryToggleV3Wall;
+                _v3TableView.WallConfirmRequested -= OnV3WallConfirmRequested;
+                _v3TableView.WallKeepRequested -= OnV3WallKeepRequested;
+                _v3TableView.WallVisibilityChanged -= OnV3WallVisibilityChanged;
             }
             if (_sleeveThirdButton != null) Destroy(_sleeveThirdButton.gameObject);
             if (_specialActionButton != null) Destroy(_specialActionButton.gameObject);
@@ -632,6 +727,7 @@ namespace Mahjong.Unity.Table
             _focusLostForAnimations = !hasFocus;
             if (!hasFocus)
             {
+                _v3TableView?.CloseWall();
                 _interactionState?.OnFocusLost();
                 _interactionState?.ClearSelection();
                 CloseAllCheatDialogs();
@@ -1106,6 +1202,7 @@ namespace Mahjong.Unity.Table
 
                 if (isBaselineTransition || identityChanged || roundChanged)
                 {
+                    _v3TableView?.CloseWall();
                     _v3TableView?.CloseOpponentBubble();
                 }
 
@@ -1217,9 +1314,11 @@ namespace Mahjong.Unity.Table
 
             if (beamOfferInvalidated)
             {
+                if (authorizationLost || roundContextChanged || identityChanged || controlEpochChanged || ownerEpochChanged || currentBeam == null)
+                    _v3OpenedBeamOfferId = null;
                 _selectedBeamHandTile = null;
                 _selectedBeamCandidate = null;
-                if (_beamSwapDialog != null && _beamSwapDialog.activeInHierarchy)
+                if (IsBeamChoiceOpen)
                 {
                     CloseBeamSwapDialog();
                 }
@@ -1406,18 +1505,56 @@ namespace Mahjong.Unity.Table
         private void SyncV3TableState(PlayerTableViewState view)
         {
             if (_v3TableView == null) return;
+            if (_v3BeamActive && !string.Equals(_v3BeamBindingKey, BeamSwapPresentationPolicy.BindingKey(view), StringComparison.Ordinal))
+            {
+                _v3BeamActive = false;
+                _v3OpenedBeamOfferId = null;
+                _selectedBeamHandTile = null;
+                _selectedBeamCandidate = null;
+                _v3TableView.CloseWall();
+                _v3TableView.SetWallOfferStatus(false, string.Empty, false, false);
+            }
+            PlayerBeamSwapState? currentOffer = view.Own?.Cheat?.BeamSwap;
+            if (_selectedBeamCandidate != null && !PlayerTableV3Mapper.IsBeamCandidateSelectable(view.Own, view.Board, _selectedBeamCandidate))
+                _selectedBeamCandidate = null;
+            if (_selectedBeamHandTile.HasValue && (currentOffer == null ||
+                !currentOffer.SelectableHandTileIds.Contains(_selectedBeamHandTile.Value)))
+                _selectedBeamHandTile = null;
             V3TableRenderState state = PlayerTableV3Mapper.Map(
                 view,
                 _v3Resources?.DefaultAppearance,
                 IsHandSortEnabled,
                 _publicSeatSplitDrawHints,
-                _v3OpponentSlotTracker);
+                _v3OpponentSlotTracker,
+                _v3BeamActive && CanUseV3Beam(view, _currentBeamOfferId),
+                _clientClock.MonotonicMilliseconds);
+
+            bool beamVisible = _v3BeamActive && CanUseV3Beam(view, _currentBeamOfferId);
+            state.HasWallOffer = beamVisible;
+            if (beamVisible) state.WallOfferId = currentOffer?.OfferId ?? string.Empty;
+            state.WallSelectionKey = (_selectedBeamHandTile.HasValue ? _selectedBeamHandTile.Value.ToString() : "-") + "|" +
+                (_selectedBeamCandidate == null ? "-" : _selectedBeamCandidate.SlotKind + "/" + _selectedBeamCandidate.SlotIndex + "/" +
+                 _selectedBeamCandidate.CandidateId + "/" + (_selectedBeamCandidate.TileId.HasValue ? _selectedBeamCandidate.TileId.Value.ToString() : "?"));
+
+            foreach (V3WallSlot slot in state.WallSlots)
+            {
+                if (_selectedBeamCandidate != null && (int)_selectedBeamCandidate.SlotKind == slot.Kind &&
+                    _selectedBeamCandidate.SlotIndex == (uint)slot.Index &&
+                    string.Equals(_selectedBeamCandidate.CandidateId, slot.CandidateId, StringComparison.Ordinal) && slot.Selectable)
+                    slot.Selected = true;
+            }
+
+            if (AnimationsSuspended || _sessionViewDetachedForLifecycle)
+            {
+                state.HasLocalWallPositions = false;
+                state.WallSlots.Clear();
+            }
 
             if (view.Identity.IsPrivateAuthorized && view.Own != null)
             {
                 PlayerOwnState own = view.Own;
                 bool tileMarkOpen = _tileMarkDialog != null && _tileMarkDialog.activeSelf;
-                bool beamSwapOpen = _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+                bool beamSwapOpen = IsBeamChoiceOpen;
                 bool decisionExpired = IsCurrentDecisionExpired(view);
 
                 bool humanControl = own.Control != null && !own.Control.ControlledByComputer;
@@ -1448,7 +1585,9 @@ namespace Mahjong.Unity.Table
                     }
                     if (beamSwapOpen)
                     {
-                        return own.Cheat?.BeamSwap != null;
+                        var beam = own.Cheat?.BeamSwap;
+                        return (!IsV3TableActive || own.LocalWallPositions != null) && beam != null && tileId != own.DrawnTileId && tileId != beam.DrawnTileId &&
+                               beam.SelectableHandTileIds.Contains(tileId);
                     }
                     if (_riichiDeclarationMode)
                     {
@@ -2063,7 +2202,21 @@ namespace Mahjong.Unity.Table
                     _currentBeamOfferId = beam.OfferId;
                     _selectedBeamHandTile = null;
                     _selectedBeamCandidate = null;
-                    if (_beamSwapDialog != null) _beamSwapDialog.SetActive(true);
+                    if (!IsV3TableActive && _beamSwapDialog != null) _beamSwapDialog.SetActive(true);
+                }
+                if (IsV3TableActive && beam != null && CanUseV3Beam(view) &&
+                    !string.Equals(_v3OpenedBeamOfferId, beam.OfferId, StringComparison.Ordinal))
+                {
+                    _currentBeamOfferId = beam.OfferId;
+                    _v3BeamActive = true;
+                    _v3BeamBindingKey = BeamSwapPresentationPolicy.BindingKey(view);
+                    _selectedBeamHandTile = null;
+                    _selectedBeamCandidate = null;
+                    if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
+                    SyncV3TableState(view);
+                    bool positioned = _v3TableView?.OpenWallAt(beam.Candidates.Count > 0 ? (int)beam.Candidates[0].SlotKind : 0,
+                        beam.Candidates.Count > 0 ? (int)beam.Candidates[0].SlotIndex : 0) == true;
+                    if (positioned) _v3OpenedBeamOfferId = beam.OfferId;
                 }
             }
             else
@@ -2475,6 +2628,7 @@ namespace Mahjong.Unity.Table
             _armedV3ControlEpoch = null;
             _armedV3TileMarkOpen = false;
             _armedV3BeamSwapOpen = false;
+            _armedV3BeamBinding = string.Empty;
         }
 
         private bool TryResolveV3SlotTileId(int slotIndex, out uint tileId)
@@ -2507,7 +2661,8 @@ namespace Mahjong.Unity.Table
             _armedV3DecisionId = _latestView.Own.Decision?.DecisionId;
             _armedV3ControlEpoch = _latestView.Own.Control?.ControlEpoch;
             _armedV3TileMarkOpen = _tileMarkDialog != null && _tileMarkDialog.activeSelf;
-            _armedV3BeamSwapOpen = _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+            _armedV3BeamSwapOpen = IsBeamChoiceOpen;
+            _armedV3BeamBinding = BeamSwapPresentationPolicy.BindingKey(_latestView);
         }
 
         private void InvalidateArmedV3SlotIfContextChanged(PlayerTableViewState nextView)
@@ -2517,7 +2672,8 @@ namespace Mahjong.Unity.Table
                 !nextView.Identity.IsPrivateAuthorized ||
                 !string.Equals(_armedV3RoundId, nextView.Identity.RoundId, StringComparison.Ordinal) ||
                 !string.Equals(_armedV3DecisionId, nextView.Own.Decision?.DecisionId, StringComparison.Ordinal) ||
-                _armedV3ControlEpoch != nextView.Own.Control?.ControlEpoch)
+                _armedV3ControlEpoch != nextView.Own.Control?.ControlEpoch ||
+                !string.Equals(_armedV3BeamBinding, BeamSwapPresentationPolicy.BindingKey(nextView), StringComparison.Ordinal))
             {
                 ClearArmedV3Slot();
                 UiInputLifecycle.Instance.CancelArm();
@@ -2561,12 +2717,13 @@ namespace Mahjong.Unity.Table
             if (_armedV3SlotIndex >= 0)
             {
                 bool tileMarkOpen = _tileMarkDialog != null && _tileMarkDialog.activeSelf;
-                bool beamSwapOpen = _beamSwapDialog != null && _beamSwapDialog.activeSelf;
+                bool beamSwapOpen = IsBeamChoiceOpen;
                 bool samePress = _armedV3SlotIndex == slotIndex &&
                                  _armedV3SlotTileId == tileId &&
                                  string.Equals(_armedV3RoundId, _latestView.Identity.RoundId, StringComparison.Ordinal) &&
                                  string.Equals(_armedV3DecisionId, _latestView.Own.Decision?.DecisionId, StringComparison.Ordinal) &&
                                  _armedV3ControlEpoch == _latestView.Own.Control?.ControlEpoch &&
+                                 string.Equals(_armedV3BeamBinding, BeamSwapPresentationPolicy.BindingKey(_latestView), StringComparison.Ordinal) &&
                                  _armedV3TileMarkOpen == tileMarkOpen &&
                                  _armedV3BeamSwapOpen == beamSwapOpen;
                 ClearArmedV3Slot();
@@ -2625,14 +2782,20 @@ namespace Mahjong.Unity.Table
                 return;
             }
 
-            if (_beamSwapDialog != null && _beamSwapDialog.activeSelf)
+            if (IsBeamChoiceOpen)
             {
                 ResetLiteDoubleClick();
-                _selectedBeamHandTile = tileId;
+                if (IsV3TableActive && _latestView.Own.LocalWallPositions == null) return;
+                var beam = _latestView.Own.Cheat?.BeamSwap;
+                if (beam == null || tileId == _latestView.Own.DrawnTileId || tileId == beam.DrawnTileId ||
+                    !beam.SelectableHandTileIds.Contains(tileId)) return;
+                _selectedBeamHandTile = _selectedBeamHandTile == tileId ? null : tileId;
                 UpdateBeamSwapStatus();
                 RenderOwnHand(_latestView);
                 return;
             }
+
+            if (IsV3TableActive && _latestView.Own.Cheat?.BeamSwap != null) return;
 
             if (_riichiDeclarationMode)
             {
@@ -2956,6 +3119,7 @@ namespace Mahjong.Unity.Table
 
         private void OpenCandidateSelectionPanel(List<PlayerLegalActionState> options)
         {
+            _v3TableView?.CloseWall();
             _presentedActionOptions.Clear();
             _presentedActionOptions.AddRange(options);
             _candidatePageIndex = 0;
@@ -4213,9 +4377,23 @@ namespace Mahjong.Unity.Table
             }
 
             _currentBeamOfferId = beam.OfferId;
+            if (IsV3TableActive)
+            {
+                if (!CanUseV3Beam(_latestView, beam.OfferId)) return;
+                _v3BeamActive = true;
+                _v3BeamBindingKey = BeamSwapPresentationPolicy.BindingKey(_latestView!);
+                if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
+                SyncV3TableState(_latestView!);
+                PlayerBeamSwapCandidateState? pageTarget = _selectedBeamCandidate ??
+                    (beam.Candidates.Count > 0 ? beam.Candidates[0] : null);
+                bool positioned = _v3TableView?.OpenWallAt(pageTarget != null ? (int)pageTarget.SlotKind : 0,
+                    pageTarget != null ? (int)pageTarget.SlotIndex : 0) == true;
+                if (positioned) _v3OpenedBeamOfferId = beam.OfferId;
+                UpdateBeamSwapStatus();
+                return;
+            }
             _selectedBeamHandTile = null;
             _selectedBeamCandidate = null;
-
             if (_beamSwapDialog != null) _beamSwapDialog.SetActive(true);
             UpdateBeamSwapDialog(beam);
             if (_latestView != null) RenderOwnHand(_latestView);
@@ -4223,7 +4401,11 @@ namespace Mahjong.Unity.Table
 
         public void CloseBeamSwapDialog()
         {
+            bool wasV3BeamActive = _v3BeamActive;
             if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
+            _v3BeamActive = false;
+            _v3TableView?.SetWallOfferStatus(false, string.Empty, false, false);
+            if (wasV3BeamActive) _v3TableView?.CloseWall();
             _currentBeamOfferId = null;
             _selectedBeamHandTile = null;
             _selectedBeamCandidate = null;
@@ -4235,6 +4417,13 @@ namespace Mahjong.Unity.Table
             if (beam == null)
             {
                 CloseBeamSwapDialog();
+                return;
+            }
+
+            if (IsV3TableActive)
+            {
+                if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
+                UpdateBeamSwapStatus();
                 return;
             }
 
@@ -4308,13 +4497,76 @@ namespace Mahjong.Unity.Table
             var candidates = _latestView.Own.Cheat.BeamSwap.Candidates;
             if (index < candidates.Count)
             {
-                _selectedBeamCandidate = candidates[index];
+                var next = candidates[index];
+                _selectedBeamCandidate = BeamSwapPresentationPolicy.SameCandidate(_selectedBeamCandidate, next) ? null : next;
                 UpdateBeamSwapStatus();
+            }
+        }
+
+        private void OnV3WallSlotClicked(int kind, int index, string candidateId)
+        {
+            if (!_v3BeamActive || !CanUseV3Beam(_latestView, _currentBeamOfferId) || !ConsumeInputLifecycle(null)) return;
+            var offer = _latestView!.Own!.Cheat!.BeamSwap!;
+            foreach (var candidate in offer.Candidates)
+            {
+                if ((int)candidate.SlotKind != kind || candidate.SlotIndex != (uint)index ||
+                    !string.Equals(candidate.CandidateId, candidateId, StringComparison.Ordinal) ||
+                    !PlayerTableV3Mapper.IsBeamCandidateSelectable(_latestView.Own, _latestView.Board, candidate)) continue;
+                _selectedBeamCandidate = BeamSwapPresentationPolicy.SameCandidate(_selectedBeamCandidate, candidate) ? null : candidate;
+                SyncV3TableState(_latestView);
+                UpdateBeamSwapStatus();
+                return;
+            }
+        }
+
+        private void TryToggleV3Wall()
+        {
+            var modal = UnityEngine.Object.FindFirstObjectByType<ModalPresenter>();
+            if (!IsV3TableActive || _v3TableView == null || AnimationsSuspended ||
+                (modal != null && modal.IsOpen) ||
+                !UiInputLifecycle.Instance.AcceptingInput || UiInputLifecycle.Instance.IsPaused ||
+                (_candidateSelectionPanel != null && _candidateSelectionPanel.activeInHierarchy) ||
+                (_tileMarkDialog != null && _tileMarkDialog.activeInHierarchy) ||
+                (_sleeveBloomDialog != null && _sleeveBloomDialog.activeInHierarchy) ||
+                (_preparationDialog != null && _preparationDialog.activeInHierarchy)) return;
+            _v3TableView.ToggleWall();
+        }
+
+        private void OnV3WallConfirmRequested() => ConfirmBeamSwap(null);
+        private void OnV3WallKeepRequested() => KeepBeamOriginal(null);
+
+        private void OnV3WallVisibilityChanged(bool open)
+        {
+            if (open == _wallTextSuppressed) return;
+            _wallTextSuppressed = open;
+            if (open)
+            {
+                if (_statusBannerText != null) { _wallStatusWasEnabled = _statusBannerText.enabled; _statusBannerText.enabled = false; }
+                if (_animationBannerText != null) { _wallAnimationWasEnabled = _animationBannerText.enabled; _animationBannerText.enabled = false; }
+                if (_lastDiscardText != null) { _wallDiscardWasEnabled = _lastDiscardText.enabled; _lastDiscardText.enabled = false; }
+            }
+            else
+            {
+                if (_statusBannerText != null) _statusBannerText.enabled = _wallStatusWasEnabled;
+                if (_animationBannerText != null) _animationBannerText.enabled = _wallAnimationWasEnabled;
+                if (_lastDiscardText != null) _lastDiscardText.enabled = _wallDiscardWasEnabled;
             }
         }
 
         private void UpdateBeamSwapStatus()
         {
+            string handText = _selectedBeamHandTile.HasValue ? TileTextHelper.FormatTile(_selectedBeamHandTile.Value) : "未选";
+            string targetText = _selectedBeamCandidate != null
+                ? TileTextHelper.FormatBeamSwapSlotKind(_selectedBeamCandidate.SlotKind, _selectedBeamCandidate.SlotIndex) : "未选";
+            var offer = _latestView?.Own?.Cheat?.BeamSwap;
+            bool usable = _v3BeamActive && CanUseV3Beam(_latestView, _currentBeamOfferId);
+            long seconds = offer?.Countdown != null ? (offer.Countdown.RemainingMilliseconds(_clientClock.MonotonicMilliseconds) + 999) / 1000 : 0;
+            string timeText = offer?.HasDeadline == true ? $"剩余 {seconds} 秒" : "不限时";
+            string locationText = _latestView?.Own?.LocalWallPositions == null ? "定位同步中；可保持原状" : $"来源 {handText}   目标 {targetText}";
+            _v3TableView?.SetWallOfferStatus(usable,
+                $"{locationText}   已扣 10 点  余额 {_latestView?.Own?.Cheat?.CheatPoints ?? 0}  {timeText}",
+                usable && _selectedBeamHandTile.HasValue && _latestView != null &&
+                    PlayerTableV3Mapper.IsBeamCandidateSelectable(_latestView.Own, _latestView.Board, _selectedBeamCandidate), usable);
             if (_beamSwapStatusText != null)
             {
                 string handStr = _selectedBeamHandTile.HasValue ? TileTextHelper.FormatTile(_selectedBeamHandTile.Value) : "未选";
@@ -4332,8 +4584,16 @@ namespace Mahjong.Unity.Table
 
         public void OnConfirmBeamSwapClicked()
         {
-            if (!ConsumeInputLifecycle(_confirmBeamSwapButton?.gameObject)) return;
-            if (_latestView == null || !_selectedBeamHandTile.HasValue || _selectedBeamCandidate == null) return;
+            ConfirmBeamSwap(_confirmBeamSwapButton?.gameObject);
+        }
+
+        private void ConfirmBeamSwap(GameObject? source)
+        {
+            if (!ConsumeInputLifecycle(source) || (IsV3TableActive &&
+                (!_v3BeamActive || _v3TableView?.IsWallOpen != true || _latestView?.Own?.LocalWallPositions == null ||
+                 !CanUseV3Beam(_latestView, _currentBeamOfferId)))) return;
+            if (_latestView == null || !_selectedBeamHandTile.HasValue || _selectedBeamCandidate == null ||
+                (IsV3TableActive && !PlayerTableV3Mapper.IsBeamCandidateSelectable(_latestView.Own, _latestView.Board, _selectedBeamCandidate))) return;
 
             var currentBeam = _latestView.Own?.Cheat?.BeamSwap;
             if (currentBeam == null || !string.Equals(currentBeam.OfferId, _currentBeamOfferId, StringComparison.Ordinal) ||
@@ -4370,7 +4630,13 @@ namespace Mahjong.Unity.Table
 
         public void OnKeepBeamOriginalClicked()
         {
-            if (!ConsumeInputLifecycle(_keepBeamOriginalButton?.gameObject)) return;
+            KeepBeamOriginal(_keepBeamOriginalButton?.gameObject);
+        }
+
+        private void KeepBeamOriginal(GameObject? source)
+        {
+            if (!ConsumeInputLifecycle(source) || (IsV3TableActive &&
+                (!_v3BeamActive || _v3TableView?.IsWallOpen != true || !CanUseV3Beam(_latestView, _currentBeamOfferId)))) return;
             if (_latestView == null) return;
 
             var currentBeam = _latestView.Own?.Cheat?.BeamSwap;
@@ -4956,6 +5222,10 @@ namespace Mahjong.Unity.Table
         public void CloseAllCheatDialogs()
         {
             ClearSubmittedSleeveLatch();
+            _v3BeamActive = false;
+            _v3OpenedBeamOfferId = null;
+            _v3TableView?.SetWallOfferStatus(false, string.Empty, false, false);
+            _v3TableView?.CloseWall();
             if (_tileMarkDialog != null) _tileMarkDialog.SetActive(false);
             if (_sleeveBloomDialog != null) _sleeveBloomDialog.SetActive(false);
             if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
@@ -5181,6 +5451,11 @@ namespace Mahjong.Unity.Table
                 _v3TableView.Initialize(_v3Resources, font, renderOwnHand: true);
                 _v3TableView.OwnTileSlotClicked += OnV3OwnTileSlotClicked;
                 _v3TableView.OwnTileSlotPointerDown += OnV3OwnTileSlotPointerDown;
+                _v3TableView.WallSlotClicked += OnV3WallSlotClicked;
+                _v3TableView.WallToggleRequested += TryToggleV3Wall;
+                _v3TableView.WallConfirmRequested += OnV3WallConfirmRequested;
+                _v3TableView.WallKeepRequested += OnV3WallKeepRequested;
+                _v3TableView.WallVisibilityChanged += OnV3WallVisibilityChanged;
             }
             EnsureHandSortButton();
 

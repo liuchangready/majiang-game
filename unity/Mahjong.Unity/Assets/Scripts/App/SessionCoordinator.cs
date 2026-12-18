@@ -45,7 +45,7 @@ namespace Mahjong.Unity.App
             new ShutdownResult(ShutdownOutcome.AlreadyIncomplete, quarantined, false, prior);
     }
 
-    public sealed class SessionCoordinator : ISessionView, ISessionViewLifecycleFence, ITableCommandSink
+    public sealed class SessionCoordinator : ISessionView, ISessionViewLifecycleFence, ITableCommandSink, ILocalWallPositionRefresh
     {
         private readonly IGameSession? _session;
         private readonly TableSessionOperationQueue? _operationQueue;
@@ -243,7 +243,8 @@ namespace Mahjong.Unity.App
                     e.IsFullBaseline,
                     e.Cursor,
                     batch,
-                    acceptedSequence);
+                    acceptedSequence,
+                    CaptureLocalWall(binding, player, _session?.State ?? TableConnectionState.Ready));
 
                 Publish(gen, viewState);
             }
@@ -289,7 +290,8 @@ namespace Mahjong.Unity.App
                     isFullBaseline,
                     cursor,
                     batch,
-                    acceptedSequence);
+                    acceptedSequence,
+                    CaptureLocalWall(binding, player, capture?.State ?? _operationQueue.State));
 
                 Publish(gen, viewState);
             }
@@ -354,6 +356,53 @@ namespace Mahjong.Unity.App
             }
 
             return true;
+        }
+
+        private LocalWallPositionView? CaptureLocalWall(TableSessionBinding? binding, PlayerSnapshot? player, TableConnectionState state)
+        {
+            if (!_config.localLiteMode || state != TableConnectionState.Ready || binding == null || binding.Role != ProtocolRole.Player || player?.PrivateView == null ||
+                player.Cursor == null || player.PrivateView.Control == null || player.PrivateView.Control.ControlledByComputer ||
+                player.PrivateView.Seat != binding.SeatId || !string.Equals(player.SessionId, binding.SessionId.Value, StringComparison.Ordinal) ||
+                _channel is not ILocalWallPositionSource source) return null;
+            return source.TryGetLocalWallPositions(player.SessionId, player.RoundId, binding.SeatId, binding.BindingEpoch.Value,
+                player.StateVersion, player.EventSeq, player.Cursor.StreamVersion, player.Cursor.ProjectionSeq, out var positions)
+                ? positions : null;
+        }
+
+        public void TryRefreshLocalWallPositions()
+        {
+            SessionViewState current;
+            long gen;
+            lock (_stateGate)
+            {
+                if (_terminal != null || _quarantined || _shutdownRequested) return;
+                current = _currentViewState;
+                gen = _currentGeneration;
+            }
+            if (current.State != TableConnectionState.Ready || current.LocalWallPositions != null ||
+                current.PlayerSnapshot?.PrivateView?.Cheat?.BeamSwap == null || current.AcceptanceSequence <= 0) return;
+            TableSessionBinding? binding = _operationQueue?.Binding ?? _session?.Binding;
+            LocalWallPositionView? positions = CaptureLocalWall(binding, current.PlayerSnapshot, current.State);
+            if (positions == null || binding == null) return;
+            var refreshed = new SessionViewState(gen, current.State, binding, current.PlayerSnapshot, current.PublicSnapshot,
+                current.RoomSnapshot, current.PendingCommands, current.LastError, false, current.Cursor,
+                TableVisibleEventBatch.Empty, current.AcceptanceSequence, positions);
+            if (!SessionAuthority.FromView(current).Matches(refreshed)) return;
+            lock (_stateGate)
+            {
+                if (_terminal != null || _quarantined || _shutdownRequested || gen != _currentGeneration ||
+                    !ReferenceEquals(current, _currentViewState) || Interlocked.Read(ref _acceptedSequence) != current.AcceptanceSequence) return;
+                _currentViewState = refreshed;
+            }
+            _dispatcher.Post(() =>
+            {
+                lock (_stateGate)
+                {
+                    if (_terminal != null || _quarantined || gen != _currentGeneration ||
+                        !ReferenceEquals(_currentViewState, refreshed) || Interlocked.Read(ref _acceptedSequence) != refreshed.AcceptanceSequence) return;
+                }
+                Changed?.Invoke(this, refreshed);
+            }, gen);
         }
 
         private void OnSessionReceiptResolved(object? sender, TableReceiptResolvedEventArgs e)

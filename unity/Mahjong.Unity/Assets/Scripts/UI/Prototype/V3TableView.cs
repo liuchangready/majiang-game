@@ -11,7 +11,7 @@ namespace Mahjong.Unity.UI.Prototype
     /// Non-blocking V3 table presentation view (felt cloth, perspective continuous tile mesh,
     /// central compass mesh, and crisp SDF compass labels).
     /// </summary>
-    public sealed class V3TableView : MonoBehaviour
+    public sealed partial class V3TableView : MonoBehaviour
     {
         private static readonly Color32 CyanLabelColor = new Color32(108, 236, 244, 255);
         private static readonly Color32 FallbackFeltColor = new Color32(19, 64, 72, 255);
@@ -168,6 +168,7 @@ namespace Mahjong.Unity.UI.Prototype
             CreateOwnHandSlots(font);
             CreateOwnSleevePocket(font);
             CreateOpponentBubble(font);
+            InitializeWall(font);
 
             _initialized = true;
             Clear();
@@ -225,6 +226,7 @@ namespace Mahjong.Unity.UI.Prototype
             SyncOwnSleevePocket(state);
             SyncOpponentAnchors(state);
             SyncOpponentBubble(state);
+            SyncWall(state);
         }
 
         public void SetRenderOwnHand(bool enabled)
@@ -239,8 +241,13 @@ namespace Mahjong.Unity.UI.Prototype
 
         public void ClearOwnHand()
         {
+            CloseWall();
+            if (_wallToggle != null) _wallToggle.gameObject.SetActive(false);
+            if (_wallIndicatorToggle != null) _wallIndicatorToggle.gameObject.SetActive(false);
             if (_currentState != null)
             {
+                _currentState.HasLocalWallPositions = false;
+                _currentState.WallSlots.Clear();
                 _currentState.Hand.Clear();
                 _currentState.HandDisabled.Clear();
                 _currentState.HandMarked.Clear();
@@ -265,6 +272,7 @@ namespace Mahjong.Unity.UI.Prototype
 
         public void Clear()
         {
+            CloseWall();
             CloseOpponentBubble();
             var empty = new V3TableRenderState
             {

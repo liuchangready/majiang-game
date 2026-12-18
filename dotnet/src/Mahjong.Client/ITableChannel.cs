@@ -4,6 +4,14 @@ using System.Threading.Tasks;
 
 namespace Mahjong.Client
 {
+    /// <summary>Optional in-process owner sidecar; absent from remote transports and the frozen wire schema.</summary>
+    public interface ILocalWallPositionSource
+    {
+        bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+            ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq,
+            out Mahjong.Contracts.LocalWallPositionView? positions);
+    }
+
     /// <summary>
     /// Everything a platform transport needs before the client sends HELLO.
     /// The ticket is short-lived and must never be written to logs or the

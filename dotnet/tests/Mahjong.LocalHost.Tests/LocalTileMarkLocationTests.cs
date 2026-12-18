@@ -22,6 +22,52 @@ namespace Mahjong.LocalHost.Tests
     [Collection("LocalHostSerial")]
     public sealed class LocalTileMarkLocationTests
     {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task LocalWallSidecarMatchesExactPlayerSnapshotAndRejectsOtherIdentities(bool enabled)
+        {
+            await using var harness = new P41Harness();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            CancellationToken ct = timeout.Token;
+            var options = new LocalTableHostOptions
+            {
+                SaveDirectory = Path.Combine(harness.Root, "wall-sidecar"), RoomId = "wall-sidecar-room",
+                OwnerInstanceId = "wall-sidecar-owner", Environment = harness.Options.Environment,
+                SeatPlan = LocalTableSeatPlan.AllFourHumanSeats, RevealLocalWallPositions = enabled
+            };
+            await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(options, ct);
+            LocalTableConnectionTicket ownerTicket = room.CreatePlayerTicket(0);
+            ITableChannel channel = await room.ConnectAsync(ownerTicket, ct);
+            var session = new TableSession(channel, new InMemoryOutboxStore());
+            await session.OpenAsync(new TableSessionOpenRequest(ownerTicket.Value, "wall-test"), ct);
+            PlayerSnapshot snapshot = await PumpUntilReadyAsync(session, ct);
+            var source = Assert.IsAssignableFrom<ILocalWallPositionSource>(channel);
+            ulong binding = session.Binding!.BindingEpoch.Value;
+            bool Get(string sessionId, string roundId, int seat, ulong epoch, ulong version, ulong eventSeq, ulong stream, ulong projection) =>
+                source.TryGetLocalWallPositions(sessionId, roundId, seat, epoch, version, eventSeq, stream, projection, out _);
+            var cursor = snapshot.Cursor;
+            Assert.Equal(enabled, Get(snapshot.SessionId, snapshot.RoundId, 0, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+            Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 1, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+            Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 0, binding + 1, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+            Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 0, binding, snapshot.StateVersion + 1, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+            Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 0, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq + 1));
+            Assert.False(Get(snapshot.SessionId, "wrong-round", 0, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+
+            LocalTableConnectionTicket spectatorTicket = room.CreateSpectatorTicket();
+            ITableChannel spectatorChannel = await room.ConnectAsync(spectatorTicket, ct);
+            var spectator = new TableSession(spectatorChannel, new InMemoryOutboxStore());
+            await spectator.OpenAsync(new TableSessionOpenRequest(spectatorTicket.Value, "wall-spectator"), ct);
+            await PumpSpectatorUntilReadyAsync(spectator, ct);
+            var spectatorSource = Assert.IsAssignableFrom<ILocalWallPositionSource>(spectatorChannel);
+            Assert.False(spectatorSource.TryGetLocalWallPositions(snapshot.SessionId, snapshot.RoundId, 0, binding,
+                snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq, out _));
+            await spectator.CloseAsync("DONE", ct);
+            await session.CloseAsync("DONE", ct);
+            Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 0, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+        }
+
         private static async Task<PlayerSnapshot> PumpUntilReadyAsync(TableSession session, CancellationToken ct)
         {
             for (int i = 0; i < 40 && (session.State != TableConnectionState.Ready || session.PlayerSnapshot == null); i++)

@@ -9997,7 +9997,8 @@ namespace Mahjong.TableRuntime
                 HideOffTurnSleeveWindow = _round.Spec.ConfirmSeatZeroDraw,
                 HideImmediateSleeveOffer = !identity.Audience.IsSpectator &&
                     GetAutomaticRiichiSleeveChoiceForHost(identity.Audience.Seat).HasValue,
-                RevealMarkedTileLocations = !identity.Audience.IsSpectator && _options.RevealMarkedTileLocations
+                RevealMarkedTileLocations = !identity.Audience.IsSpectator && _options.RevealMarkedTileLocations,
+                RevealLocalWallPositions = !identity.Audience.IsSpectator && _options.RevealLocalWallPositions
             };
 
             IReadOnlyList<TableProjectedEvent> events = committedEvents == null
@@ -10097,7 +10098,8 @@ namespace Mahjong.TableRuntime
                             currentBootId: _durable?.BootId ?? string.Empty),
                         typedSettlement,
                         data.ConcealedMeldFacts,
-                        _options.RevealMarkedTileLocations);
+                        _options.RevealMarkedTileLocations,
+                        _options.RevealLocalWallPositions);
                     contract = new TableStreamContractFrame(
                         identity.SessionId,
                         _options.RoomId,

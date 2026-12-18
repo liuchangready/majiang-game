@@ -14,6 +14,55 @@ namespace Mahjong.TableRuntime.Tests
     public sealed class TableVisibilityProjectionTests
     {
         [Fact]
+        public void local_wall_projection_keeps_protected_slot_and_hole_without_tile_identities()
+        {
+            RoundStateMachine dealt = P31Fixtures.Dealt("wall-gap");
+            int start = dealt.Tiles.WallPointer;
+            TileId protectedTile = dealt.Tiles.TileAt(TilePosition.Wall(start));
+            TilePositionMap after = dealt.Tiles.DrawFromWall(1, tile => tile.Equals(protectedTile)).RequireState();
+            Assert.True(after.WallPointer > start);
+            Assert.True(after.TryGetTileAt(TilePosition.Wall(start), out _));
+            Assert.False(after.TryGetTileAt(TilePosition.Wall(start + 1), out _));
+            RoundStateMachine round = RoundStateMachine.CreateDealt(dealt.Spec, after);
+            TableProjectionContext context = V32Fixtures.Context(round);
+            Assert.Null(TableVisibilityProjection.ProjectOwnerPrivate(round, V32Fixtures.Cheat(), 0, context).LocalWallPositions);
+            context.RevealLocalWallPositions = true;
+            LocalWallPositionView wall = Assert.IsType<LocalWallPositionView>(
+                TableVisibilityProjection.ProjectOwnerPrivate(round, V32Fixtures.Cheat(), 0, context).LocalWallPositions);
+            Assert.Equal((uint)start, wall.Start);
+            Assert.Contains((uint)start, wall.OccupiedSlots);
+            Assert.DoesNotContain((uint)(start + 1), wall.OccupiedSlots);
+            Assert.Contains((uint)(start + 2), wall.OccupiedSlots);
+            Assert.Equal((uint)after.WallRemaining, (uint)wall.OccupiedSlots.Count);
+            Assert.DoesNotContain("TileId", VisibilitySurface.Dump(wall));
+        }
+
+        [Fact]
+        public void local_wall_marks_require_separate_opt_in_and_dead_wall_stays_hidden()
+        {
+            RoundStateMachine round = P31Fixtures.Dealt("wall-mark");
+            TileId wallTile = round.Tiles.TileAt(TilePosition.Wall(round.Tiles.WallPointer));
+            TileId hiddenDead = round.Tiles.TileAt(TilePosition.DeadWall(5));
+            var ownHand = round.Tiles.TilesInZone(TileZone.Hand, 0);
+            CheatState cheat = V32Fixtures.WithRegisteredRound(V32Fixtures.Cheat(), round.RoundId);
+            TileMarkTransition added = cheat.TileMarks.AddGroup(new TileMarkGroup("g", 0,
+                new[] { wallTile, hiddenDead, ownHand[0], ownHand[1] }, round.RoundId, 1));
+            Assert.True(added.Success);
+            cheat = cheat.WithTileMarks(added.State);
+            TableProjectionContext context = V32Fixtures.Context(round);
+            context.RevealMarkedTileLocations = true;
+            var defaultOwner = TableVisibilityProjection.ProjectOwnerPrivate(round, cheat, 0, context);
+            Assert.Equal("NOT_VISIBLE", defaultOwner.Cheat.MarkGroups[0].Locations[0].Area);
+            context.RevealLocalWallPositions = true;
+            var localOwner = TableVisibilityProjection.ProjectOwnerPrivate(round, cheat, 0, context);
+            Assert.Equal("LOCAL_WALL", localOwner.Cheat.MarkGroups[0].Locations[0].Area);
+            Assert.Equal((uint)round.Tiles.WallPointer, localOwner.Cheat.MarkGroups[0].Locations[0].RiverPosition);
+            Assert.Equal("NOT_VISIBLE", localOwner.Cheat.MarkGroups[0].Locations[1].Area);
+            var publicDump = VisibilitySurface.Dump(TableVisibilityProjection.ProjectPublicSnapshot(round, context));
+            Assert.False(VisibilitySurface.HasField(publicDump, "LocalWallPositions"));
+        }
+
+        [Fact]
         public void public_snapshot_uses_explicit_public_fields_only()
         {
             RoundStateMachine round = P31Fixtures.Dealt("round-1");

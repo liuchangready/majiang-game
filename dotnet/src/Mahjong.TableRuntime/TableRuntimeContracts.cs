@@ -127,6 +127,9 @@ namespace Mahjong.TableRuntime
         /// </summary>
         public bool RevealMarkedTileLocations { get; set; }
 
+        /// <summary>Local-only opt-in for identity-free physical wall slot positions.</summary>
+        public bool RevealLocalWallPositions { get; set; }
+
         internal void Validate()
         {
             if (string.IsNullOrWhiteSpace(RoomId))

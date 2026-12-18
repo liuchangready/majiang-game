@@ -679,6 +679,8 @@ namespace Mahjong.Unity.App
                 case SceneId.Table:
                     _backRouter.SetSceneBackHandler(() =>
                     {
+                        var table = UnityEngine.Object.FindFirstObjectByType<Mahjong.Unity.Table.TablePresenter>();
+                        if (table != null && table.TryHandleV3Back()) return;
                         _ = ReturnToMenuAsync();
                     }, isBoot: false);
                     _backRouter.SetMenuQuitHandler(null);

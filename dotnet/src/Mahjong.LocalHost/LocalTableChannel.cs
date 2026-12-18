@@ -22,7 +22,7 @@ namespace Mahjong.LocalHost
     /// owns the local runtime only after the first successful open. Permanent closure is an
     /// atomic, single-flight cleanup that later callers await rather than duplicate.
     /// </summary>
-    internal sealed class LocalTableChannel : ITableChannel
+    internal sealed class LocalTableChannel : ITableChannel, ILocalWallPositionSource
     {
         private readonly object _gate = new object();
         private readonly LocalTableHostOptions _options;
@@ -80,6 +80,18 @@ namespace Mahjong.LocalHost
                 {
                     return _state == LocalChannelState.Open;
                 }
+            }
+        }
+
+        public bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+            ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out LocalWallPositionView? positions)
+        {
+            lock (_gate)
+            {
+                positions = null;
+                return _state == LocalChannelState.Open && _runtime != null &&
+                    _runtime.TryGetLocalWallPositions(sessionId, roundId, seat, bindingEpoch, stateVersion,
+                        eventSeq, streamVersion, projectionSeq, out positions);
             }
         }
 

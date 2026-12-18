@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Mahjong.Unity.UI.Prototype;
 
 namespace Mahjong.Unity.Table
@@ -63,6 +64,103 @@ namespace Mahjong.Unity.Table
             return $"{windChar}{roundPart}局";
         }
 
+        public static bool IsBeamCandidateSelectable(PlayerOwnState? own, PlayerBoardState board, PlayerBeamSwapCandidateState? candidate)
+        {
+            var wall = own?.LocalWallPositions;
+            var offer = own?.Cheat?.BeamSwap;
+            if (wall == null || offer == null || candidate == null ||
+                !offer.Candidates.Any(item => BeamSwapPresentationPolicy.SameCandidate(item, candidate))) return false;
+            uint index = candidate.SlotIndex;
+            switch (candidate.SlotKind)
+            {
+                case PlayerBeamSwapSlotKind.Wall:
+                    return index >= wall.Start && index < wall.EndExclusive && wall.OccupiedSlots.Contains(index);
+                case PlayerBeamSwapSlotKind.DeadWall:
+                    return index < 14 && (index >= 4 || index >= wall.RinshanPointer) &&
+                        !(index >= 4 && index % 2 == 0 && (index - 4) / 2 < board.DoraIndicators.Count);
+                case PlayerBeamSwapSlotKind.Replacement:
+                    return index < 4 && index < wall.ReplacementCount;
+                default:
+                    return false;
+            }
+        }
+
+        private static void MapWallPositions(PlayerOwnState own, PlayerBoardState board, V3TableRenderState state, bool showBeamCandidates)
+        {
+            PlayerLocalWallPositions wall = own.LocalWallPositions!;
+            state.HasLocalWallPositions = true;
+            state.WallSpan = (int)(wall.EndExclusive - wall.Start);
+            state.RinshanPointer = (int)wall.RinshanPointer;
+            state.ReplacementCount = (int)wall.ReplacementCount;
+            var occupied = new HashSet<uint>(wall.OccupiedSlots);
+            var marks = new Dictionary<uint, uint>();
+            PlayerTileMarkState? tileMark = own.Cheat?.TileMark;
+            if (tileMark != null)
+            {
+                foreach (PlayerTileMarkGroupState group in tileMark.Groups)
+                foreach (PlayerMarkedTileState tile in group.Tiles)
+                    if (string.Equals(tile.Area, "LOCAL_WALL", StringComparison.Ordinal) && occupied.Contains(tile.RiverPosition))
+                        marks[tile.RiverPosition] = tile.TileId;
+            }
+            PlayerBeamSwapState? beam = showBeamCandidates ? own.Cheat?.BeamSwap : null;
+            state.WallOfferId = beam?.OfferId ?? string.Empty;
+            for (uint slot = wall.Start; slot < wall.EndExclusive; slot++)
+            {
+                WallSlotLayout.TryGetAbsoluteCell((int)slot, (int)wall.Start, (int)wall.EndExclusive,
+                    out int page, out int column, out int row);
+                var projected = new V3WallSlot { Kind = 1, Index = (int)slot, Page = page, Column = column, Row = row,
+                    Occupied = occupied.Contains(slot) };
+                if (projected.Occupied && marks.TryGetValue(slot, out uint tileId))
+                {
+                    projected.Marked = true;
+                    projected.Face = TileFaceMapper.ToV3FaceIndex(tileId);
+                }
+                if (beam != null && projected.Occupied)
+                {
+                    foreach (PlayerBeamSwapCandidateState candidate in beam.Candidates)
+                    {
+                          if (candidate.SlotKind != PlayerBeamSwapSlotKind.Wall || candidate.SlotIndex != slot || !IsBeamCandidateSelectable(own, board, candidate)) continue;
+                        projected.Selectable = true;
+                        projected.CandidateId = candidate.CandidateId;
+                        projected.CandidateTileId = candidate.TileId;
+                        if (candidate.TileId.HasValue) projected.Face = TileFaceMapper.ToV3FaceIndex(candidate.TileId.Value);
+                        break;
+                    }
+                }
+                state.WallSlots.Add(projected);
+            }
+            for (int kind = 2; kind <= 3; kind++)
+            {
+                int count = kind == 2 ? 14 : 4;
+                for (int index = 0; index < count; index++)
+                {
+                    bool occupiedSlot = kind == 2 ? index >= 4 || index >= wall.RinshanPointer : index < wall.ReplacementCount;
+                    var projected = new V3WallSlot { Kind = kind, Index = index, Occupied = occupiedSlot };
+                    if (kind == 2 && index >= 4 && index % 2 == 0)
+                    {
+                        int indicator = (index - 4) / 2;
+                        if (indicator < board.DoraIndicators.Count)
+                            projected.Face = TileFaceMapper.ToV3FaceIndex(board.DoraIndicators[indicator]);
+                    }
+                    bool revealedIndicator = kind == 2 && index >= 4 && index % 2 == 0 &&
+                                             (index - 4) / 2 < board.DoraIndicators.Count;
+                    if (beam != null && occupiedSlot && !revealedIndicator)
+                    {
+                        foreach (PlayerBeamSwapCandidateState candidate in beam.Candidates)
+                        {
+                              if ((int)candidate.SlotKind != kind || candidate.SlotIndex != (uint)index || !IsBeamCandidateSelectable(own, board, candidate)) continue;
+                            projected.Selectable = true;
+                            projected.CandidateId = candidate.CandidateId;
+                            projected.CandidateTileId = candidate.TileId;
+                            if (candidate.TileId.HasValue) projected.Face = TileFaceMapper.ToV3FaceIndex(candidate.TileId.Value);
+                            break;
+                        }
+                    }
+                    state.WallSlots.Add(projected);
+                }
+            }
+        }
+
         public static V3TableRenderState Map(PlayerTableViewState view, V3Appearance? baseAppearance = null)
         {
             return Map(view, baseAppearance, sortOwnHand: false, publicSeatSplitDrawOverrides: null, opponentSlotTracker: null);
@@ -108,11 +206,16 @@ namespace Mahjong.Unity.Table
             V3Appearance? baseAppearance,
             bool sortOwnHand,
             IReadOnlyList<bool?>? publicSeatSplitDrawOverrides,
-            V3OpponentMarkSlotTracker? opponentSlotTracker)
+            V3OpponentMarkSlotTracker? opponentSlotTracker,
+            bool showBeamCandidates = false,
+            long nowMonotonicMilliseconds = long.MaxValue)
         {
             if (view == null) throw new ArgumentNullException(nameof(view));
 
             var state = new V3TableRenderState();
+            state.WallAuthorityKey = BeamSwapPresentationPolicy.BindingKey(view);
+            state.WallSnapshotKey = view.Identity.StateVersion + "/" + view.Identity.EventSeq + "/" +
+                view.Identity.StreamVersion + "/" + view.Identity.ProjectionSeq;
             if (baseAppearance != null)
             {
                 state.Skin = new V3Appearance
@@ -157,9 +260,21 @@ namespace Mahjong.Unity.Table
             state.Honba = (int)board.Honba;
             state.DealerSeat = MapAbsoluteSeatToRelative(ownSeat, board.DealerSeat);
             state.CurrentTurnSeat = activeTurnAllowed ? MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat) : -1;
+            if (board.Phase == PlayerGamePhase.Draw && board.CurrentSeat >= 0 && board.CurrentSeat < 4)
+            {
+                string[] seatNames = { "本家", "上家", "对家", "下家" };
+                state.WallDrawHint = "当前待摸：" + seatNames[MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat)];
+            }
+            else state.WallDrawHint = "摸牌顺序未知";
 
             PlayerTileMarkState? tileMark = isPrivateAuthorized ? view.Own!.Cheat?.TileMark : null;
             V3MarkIndex markIndex = BuildMarkIndex(tileMark, ownSeat);
+            if (isPrivateAuthorized && view.Own!.Control != null && !view.Own.Control.ControlledByComputer &&
+                !view.Paused && activeTurnAllowed && view.Own.LocalWallPositions != null)
+            {
+                MapWallPositions(view.Own, board, state,
+                    showBeamCandidates && BeamSwapPresentationPolicy.IsUsable(view, nowMonotonicMilliseconds, false, false));
+            }
 
             V3OpponentMarkSlotTracker effectiveTracker = opponentSlotTracker ?? new V3OpponentMarkSlotTracker();
             effectiveTracker.BeginSnapshot(isPrivateAuthorized, ownSeat, view.Identity.RoundId);

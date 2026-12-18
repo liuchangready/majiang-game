@@ -109,6 +109,10 @@ namespace Mahjong.LocalHost
         /// <summary>Opt-in to include authorized TileMark area/seat/riverPosition in owner projections.</summary>
         public bool RevealMarkedTileLocations { get; set; }
 
+        public bool RevealLocalWallPositions { get; set; }
+
+        internal LocalWallPositionCache WallPositionCache { get; } = new LocalWallPositionCache();
+
         /// <summary>Cross-round active TileMark groups carried from the previous match round.</summary>
         internal Mahjong.Domain.Cheat.TileMarkState? CarriedTileMarks { get; set; }
 

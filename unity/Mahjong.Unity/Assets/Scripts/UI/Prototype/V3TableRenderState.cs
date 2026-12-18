@@ -80,6 +80,22 @@ namespace Mahjong.Unity.UI.Prototype
     /// Pure render state consumed by <see cref="V3TableGraphic"/> and the central compass HUD.
     /// Seat indices 0..3 follow screen relative order: 0=Bottom (own), 1=Left (kamicha), 2=Top (toimen), 3=Right (shimocha).
     /// </summary>
+    public sealed class V3WallSlot
+    {
+        public int Kind;
+        public int Index;
+        public int Page;
+        public int Column;
+        public int Row;
+        public bool Occupied;
+        public bool Selectable;
+        public bool Marked;
+        public bool Selected;
+        public int Face = -1;
+        public uint? CandidateTileId;
+        public string CandidateId = string.Empty;
+    }
+
     public sealed class V3TableRenderState
     {
         public const string Winds = "东南西北";
@@ -116,6 +132,17 @@ namespace Mahjong.Unity.UI.Prototype
         public int CurrentTurnSeat = -1;
         public readonly List<int> DoraIndicators = new List<int>(5);
         public readonly List<bool> DoraIndicatorsMarked = new List<bool>(5);
+        public bool HasLocalWallPositions;
+        public int WallSpan;
+        public int RinshanPointer;
+        public int ReplacementCount;
+        public readonly List<V3WallSlot> WallSlots = new List<V3WallSlot>();
+        public string WallOfferId = string.Empty;
+        public string WallAuthorityKey = string.Empty;
+        public string WallSelectionKey = string.Empty;
+        public string WallSnapshotKey = string.Empty;
+        public bool HasWallOffer;
+        public string WallDrawHint = string.Empty;
 
         public V3Appearance Skin = new V3Appearance();
 

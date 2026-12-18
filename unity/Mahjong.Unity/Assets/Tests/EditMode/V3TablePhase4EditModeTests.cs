@@ -27,6 +27,115 @@ namespace Mahjong.Unity.Tests.EditMode
 
         private readonly List<UnityEngine.Object> _created = new List<UnityEngine.Object>();
 
+        [Test]
+        public void WallGeometryKeepsCellCentresUniqueAtDifferentAspectRatios()
+        {
+            foreach (var size in new[] { new Vector2(1280, 720), new Vector2(1600, 600), new Vector2(800, 900) })
+            {
+                var centers = new HashSet<Vector2>();
+                for (int column = 0; column < 12; column++)
+                for (int row = 0; row < 4; row++)
+                {
+                    Rect rect = V3WallGridGraphic.LiveCell(column, row);
+                    Assert.Greater(rect.width, 0);
+                    Assert.Greater(rect.height, 0);
+                    Assert.IsTrue(centers.Add(Vector2.Scale(rect.center, size)));
+                }
+                Assert.AreEqual(48, centers.Count);
+            }
+        }
+
+        [Test]
+        public void WallPointerRejectsCandidateChangedBetweenPressAndClick()
+        {
+            V3TableView view = CreateV3View(out _, out _, out _);
+            var eventSystemGo = new GameObject("WallEventSystem", typeof(EventSystem));
+            _created.Add(eventSystemGo);
+            var system = eventSystemGo.GetComponent<EventSystem>();
+            var state = new V3TableRenderState { HasBoardData = true, HasLocalWallPositions = true,
+                WallSpan = 1, WallOfferId = "offer", WallAuthorityKey = "binding" };
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 60, Occupied = true,
+                Selectable = true, CandidateId = "candidate", CandidateTileId = 19 });
+            view.ApplyState(state);
+            view.ToggleWall();
+            int clicks = 0;
+            view.WallSlotClicked += (_, _, _) => clicks++;
+            var button = view.transform.Find("V3WallPanel/WallCell_0").GetComponent<Button>();
+            ExecuteEvents.Execute(button.gameObject, new PointerEventData(system), ExecuteEvents.pointerDownHandler);
+            button.onClick.Invoke();
+            Assert.AreEqual(1, clicks);
+
+            ExecuteEvents.Execute(button.gameObject, new PointerEventData(system), ExecuteEvents.pointerDownHandler);
+            state.WallSlots[0].CandidateTileId = 16;
+            view.ApplyState(state);
+            button.onClick.Invoke();
+            Assert.AreEqual(1, clicks, "Same face or slot must not hide a changed physical entity.");
+            ExecuteEvents.Execute(button.gameObject, new PointerEventData(system), ExecuteEvents.pointerDownHandler);
+            state.WallAuthorityKey = "new-control-epoch";
+            view.ApplyState(state);
+            button.onClick.Invoke();
+            Assert.AreEqual(1, clicks, "Control changes invalidate the pointer press.");
+        }
+
+        [Test]
+        public void WallMappingPreservesHolesAndOnlyShowsAuthorizedOfferCandidates()
+        {
+            var wall = new PlayerLocalWallPositions(60, 66, new uint[] { 60, 61, 63, 64, 65 }, 2, 1);
+            var beam = new PlayerBeamSwapState("r-wall", "offer", new[]
+            {
+                new PlayerBeamSwapCandidateState(63, null, PlayerBeamSwapSlotKind.Wall, 63, "blind"),
+                new PlayerBeamSwapCandidateState(2, 19, PlayerBeamSwapSlotKind.DeadWall, 2, "rinshan"),
+                new PlayerBeamSwapCandidateState(4, 19, PlayerBeamSwapSlotKind.DeadWall, 4, "indicator"),
+                new PlayerBeamSwapCandidateState(0, null, PlayerBeamSwapSlotKind.Replacement, 0, "replacement")
+            }, new uint[] { 0 }, new PlayerCountdown(1000, 0), 8, true);
+            var marks = new[] { new PlayerTileMarkGroupState("g", new[]
+            {
+                new PlayerMarkedTileState(19, "LOCAL_WALL", -1, 64),
+                new PlayerMarkedTileState(16, "NOT_VISIBLE", -1, 65)
+            }, "r-wall", 0, 2) };
+            var view = CreateView(0, PlayerTableRole.Player, true, "r-wall", new uint[] { 0, 1 }, 8,
+                doraIndicators: new uint[] { 40 }, markGroups: marks, wall: wall, beam: beam);
+            var ordinary = PlayerTableV3Mapper.Map(view);
+            Assert.IsFalse(ordinary.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Selectable);
+            var selected = PlayerTableV3Mapper.Map(view, null, false, null, null, true, 0);
+            Assert.IsFalse(selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 62)!.Occupied);
+            Assert.AreEqual(0, selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Column);
+            Assert.AreEqual(3, selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Row);
+            Assert.IsTrue(selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Selectable);
+            Assert.AreEqual(-1, selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Face);
+            Assert.IsTrue(selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 64)!.Marked);
+            Assert.AreEqual(34, selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 64)!.Face);
+            Assert.IsFalse(selected.WallSlots.Find(s => s.Kind == 1 && s.Index == 65)!.Marked);
+            Assert.IsFalse(selected.WallSlots.Find(s => s.Kind == 2 && s.Index == 4)!.Selectable);
+            Assert.IsFalse(selected.WallSlots.Find(s => s.Kind == 2 && s.Index == 0)!.Occupied);
+            Assert.IsTrue(selected.WallSlots.Find(s => s.Kind == 2 && s.Index == 2)!.Selectable);
+            Assert.IsTrue(selected.WallSlots.Find(s => s.Kind == 3 && s.Index == 0)!.Selectable);
+            var expired = PlayerTableV3Mapper.Map(view, null, false, null, null, true, 1000);
+            Assert.IsFalse(expired.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Selectable);
+            Assert.AreEqual(-1, expired.WallSlots.Find(s => s.Kind == 1 && s.Index == 63)!.Face);
+        }
+
+        [Test]
+        public void BeamCandidateBecomesInvalidWhenCurrentPositionIsMissingTakenRevealedOrOutOfBounds()
+        {
+            var candidates = new[] {
+                new PlayerBeamSwapCandidateState(63, null, PlayerBeamSwapSlotKind.Wall, 63, "live"),
+                new PlayerBeamSwapCandidateState(1, null, PlayerBeamSwapSlotKind.DeadWall, 1, "rinshan"),
+                new PlayerBeamSwapCandidateState(4, null, PlayerBeamSwapSlotKind.DeadWall, 4, "dora"),
+                new PlayerBeamSwapCandidateState(2, null, PlayerBeamSwapSlotKind.Replacement, 2, "replacement"),
+                new PlayerBeamSwapCandidateState(99, null, PlayerBeamSwapSlotKind.Wall, 99, "outside") };
+            var beam = new PlayerBeamSwapState("r-wall", "offer", candidates, new uint[] { 0 }, new PlayerCountdown(1000, 0), 8, true);
+            var before = CreateView(0, PlayerTableRole.Player, true, "r-wall", new uint[] { 0, 1 }, 8,
+                wall: new PlayerLocalWallPositions(60, 66, new uint[] { 60, 63, 65 }, 1, 3), beam: beam);
+            var after = CreateView(0, PlayerTableRole.Player, true, "r-wall", new uint[] { 0, 1 }, 8,
+                doraIndicators: new uint[] { 40 }, wall: new PlayerLocalWallPositions(60, 66, new uint[] { 60, 65 }, 2, 2), beam: beam);
+            for (int i = 0; i < 4; i++) Assert.IsTrue(PlayerTableV3Mapper.IsBeamCandidateSelectable(before.Own, before.Board, candidates[i]));
+            foreach (var candidate in candidates) Assert.IsFalse(PlayerTableV3Mapper.IsBeamCandidateSelectable(after.Own, after.Board, candidate));
+            Assert.IsFalse(PlayerTableV3Mapper.IsBeamCandidateSelectable(before.Own, before.Board, candidates[4]));
+            var mapped = PlayerTableV3Mapper.Map(after, null, false, null, null, true, 0);
+            foreach (var slot in mapped.WallSlots) Assert.IsFalse(slot.Selectable);
+        }
+
         [TearDown]
         public void TearDown()
         {
@@ -506,7 +615,9 @@ namespace Mahjong.Unity.Tests.EditMode
             IReadOnlyList<uint>? doraIndicators = null,
             IReadOnlyList<PlayerDiscardState>? seat1Discards = null,
             IReadOnlyList<PlayerMeldState>? seat3Melds = null,
-            IReadOnlyList<PlayerTileMarkGroupState>? markGroups = null)
+            IReadOnlyList<PlayerTileMarkGroupState>? markGroups = null,
+            PlayerLocalWallPositions? wall = null,
+            PlayerBeamSwapState? beam = null)
         {
             var identity = new PlayerTableIdentity(
                 generation: 1,
@@ -571,7 +682,7 @@ namespace Mahjong.Unity.Tests.EditMode
                 immediateSleeveBloom: null,
                 offTurnSleeveBloom: null,
                 sleeveBloomReservation: null,
-                beamSwap: null,
+                beamSwap: beam,
                 preparation: null,
                 windowId: string.Empty);
 
@@ -586,7 +697,8 @@ namespace Mahjong.Unity.Tests.EditMode
                 decision: null,
                 advisoryLegalActions: Array.Empty<PlayerLegalActionState>(),
                 cheat: cheat,
-                control: new PlayerControlState(1, false, 1));
+                control: new PlayerControlState(1, false, 1),
+                localWallPositions: wall);
 
             return new PlayerTableViewState(
                 identity,

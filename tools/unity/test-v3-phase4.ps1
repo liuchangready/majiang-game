@@ -31,8 +31,10 @@ param(
     [switch]$SkipEditMode,
     [switch]$SkipPlayMode,
     [switch]$IncludePlayer,
+    [switch]$IncludePhase5Player,
     [switch]$FullPlayerValidation,
     [switch]$RunWrapperSelfTests,
+    [switch]$ForceD3D11,
     [int]$MutexTimeoutSeconds = 600,
     [int]$HeartbeatSeconds = 30,
     [int]$UnityTimeoutSeconds = 1200,
@@ -83,6 +85,8 @@ if (Test-Path -LiteralPath $RunRoot) {
     throw "RunRoot already exists (exclusive output required): $RunRoot"
 }
 New-Item -ItemType Directory -Force -Path $RunRoot | Out-Null
+if ([string]::IsNullOrWhiteSpace($env:P44_SCREENSHOT_DIR)) { $env:P44_SCREENSHOT_DIR = Join-Path $RunRoot 'screenshots' }
+if ([string]::IsNullOrWhiteSpace($env:V3_SCREENSHOT_DIR)) { $env:V3_SCREENSHOT_DIR = Join-Path $RunRoot 'screenshots' }
 
 $logs = Join-Path $RunRoot 'logs'
 $xmlDir = Join-Path $RunRoot 'xml'
@@ -703,6 +707,7 @@ if (-not $SkipEditMode -and $overallExit -eq 0) {
             '-batchmode', '-job-worker-count', '1', '-projectPath', $project, '-runTests', '-testPlatform', 'EditMode',
             '-testFilter', $EditModeFilter, '-testResults', $emXml, '-logFile', $emLog
         )
+        if ($ForceD3D11) { $emArgs += '-force-d3d11' }
         $ec = Invoke-ProcessWithHeartbeat 'Unity-EditMode' $UnityPath $emArgs (Join-Path $logs 'EditMode.stdout') (Join-Path $logs 'EditMode.stderr') $UnityTimeoutSeconds
         $parsed = Parse-UnityXml $emXml
         Restore-UnitySideEffects
@@ -721,6 +726,7 @@ if (-not $SkipPlayMode -and $overallExit -eq 0) {
             '-batchmode', '-job-worker-count', '1', '-projectPath', $project, '-runTests', '-testPlatform', 'PlayMode',
             '-testFilter', $PlayModeFilter, '-testResults', $pmXml, '-logFile', $pmLog
         )
+        if ($ForceD3D11) { $pmArgs += '-force-d3d11' }
         $ec = Invoke-ProcessWithHeartbeat 'Unity-PlayMode' $UnityPath $pmArgs (Join-Path $logs 'PlayMode.stdout') (Join-Path $logs 'PlayMode.stderr') $UnityTimeoutSeconds
         $parsed = Parse-UnityXml $pmXml
         Restore-UnitySideEffects
@@ -755,6 +761,7 @@ if ($IncludePlayer -and $overallExit -eq 0) {
             '-RunRoot', $playerRunRoot
         )
         if (-not $FullPlayerValidation) { $buildArgs += '-PackageOnly' }
+        if ($ForceD3D11) { $buildArgs += '-ForceD3D11' }
         & powershell.exe @buildArgs 2>&1 | Tee-Object -FilePath $buildOutLog | Out-Null
         $pBuildExit = $LASTEXITCODE
         Record-Step 'Windows-Player-Build' $pBuildExit $playerRunRoot
@@ -794,6 +801,62 @@ if ($IncludePlayer -and $overallExit -eq 0) {
             ) (Join-Path $logs "smoke-neg-$neg.stdout") (Join-Path $logs "smoke-neg-$neg.stderr") $PlayerSmokeTimeoutSeconds
             $negVal = Validate-V3Phase4SmokeArtifact $neg $nEc $negDir
             Record-Step ("Player-Smoke-Neg-$neg") $(if ($negVal.ok) { 0 } else { 1 }) ("procExit=$nEc window=Hidden data=$negDataDir validation=$($negVal.reason) $negDir")
+        }
+        if ($IncludePhase5Player) {
+            $phase5Dir = Join-Path $RunRoot 'smoke-phase5'
+            $phase5Data = Join-Path $SmokeDataRoot '5'
+            $phase5Log = Join-Path $logs 'smoke-phase5.player.log'
+            $phase5Exit = Invoke-ProcessWithHeartbeat 'Player-Smoke-Phase5' $exePath @(
+                '-smoke-data', $phase5Data, '-g2-local-lite-v3-phase5-smoke', $phase5Dir,
+                '-logFile', $phase5Log, '-screen-fullscreen', '0', '-screen-width', '1280', '-screen-height', '720'
+            ) (Join-Path $logs 'smoke-phase5.stdout') (Join-Path $logs 'smoke-phase5.stderr') $PlayerSmokeTimeoutSeconds -VisibleWindow
+            $ok = $false; $reason = 'RESULT_MISSING_OR_INVALID'
+            $resultPath = Join-Path $phase5Dir 'v3-phase3-smoke-result.json'
+            if (Test-Path -LiteralPath $resultPath) {
+                try {
+                    $r5 = (Read-TextSmart $resultPath) | ConvertFrom-Json
+                    $ok = $phase5Exit -eq 0 -and $r5.status -eq 'PASS' -and $r5.roundsCompleted -ge 2 -and
+                        $r5.nextRoundStateCleared -and $r5.phase5WallOpened -and $r5.phase5PageTurned -and
+                        $r5.phase5Armed -and $r5.phase5Offer -and $r5.phase5Selected -and $r5.phase5Applied -and $r5.phase5FontCoverage -and $r5.phase5NoOverlap -and
+                        (Test-Path -LiteralPath (Join-Path $phase5Dir 'phase5-wall-ordinary.png')) -and
+                        (Test-Path -LiteralPath (Join-Path $phase5Dir 'phase5-wall-paged.png')) -and
+                        (Test-Path -LiteralPath (Join-Path $phase5Dir 'phase5-real-beam-selected.png')) -and
+                        (Test-Path -LiteralPath (Join-Path $phase5Dir 'phase5-real-beam-resolved.png'))
+                    if ($ok -and (Read-TextSmart $phase5Log) -match 'ReadPixels was called') { $ok = $false }
+                    if ($ok) {
+                        Add-Type -AssemblyName System.Drawing
+                        foreach ($shot in @('phase5-wall-ordinary.png', 'phase5-wall-paged.png', 'phase5-real-beam-selected.png', 'phase5-real-beam-resolved.png')) {
+                            $bmp = $null
+                            try {
+                                $bmp = New-Object System.Drawing.Bitmap((Join-Path $phase5Dir $shot))
+                                $colors = New-Object 'System.Collections.Generic.HashSet[int]'
+                                $nonBlack = 0
+                                for ($y = 0; $y -lt $bmp.Height; $y += 16) {
+                                    for ($x = 0; $x -lt $bmp.Width; $x += 16) {
+                                        $pixel = $bmp.GetPixel($x, $y)
+                                        $null = $colors.Add($pixel.ToArgb())
+                                        if (([int]$pixel.R + [int]$pixel.G + [int]$pixel.B) -gt 12) { $nonBlack++ }
+                                    }
+                                }
+                                if ($bmp.Width -ne 1280 -or $bmp.Height -ne 720 -or $colors.Count -lt 16 -or $nonBlack -lt 100) { $ok = $false }
+                            } catch { $ok = $false } finally { if ($bmp -ne $null) { $bmp.Dispose() } }
+                        }
+                    }
+                    $requiredText = Get-Content -LiteralPath (Join-Path $project 'Assets/Resources/V3/phase5-wall-font-characters.txt') -Raw -Encoding UTF8
+                    $phase5Codepoints = New-Object 'System.Collections.Generic.HashSet[int]'
+                    foreach ($ch in $requiredText.ToCharArray()) { if (-not [char]::IsWhiteSpace($ch)) { $null = $phase5Codepoints.Add([int]$ch) } }
+                    $null = $phase5Codepoints.Add(0x2713) # The wall uses vector check marks, never this glyph.
+                    $glyphLog = Read-TextSmart $phase5Log
+                    $missingPhase5 = New-Object 'System.Collections.Generic.HashSet[string]'
+                    foreach ($match in [regex]::Matches($glyphLog, '(?:UI_FONT_GLYPH_MISSING:U\+|Unicode value \\u)([0-9A-Fa-f]{4,6})')) {
+                        $point = [Convert]::ToInt32($match.Groups[1].Value, 16)
+                        if ($phase5Codepoints.Contains($point)) { $null = $missingPhase5.Add(('U+{0:X4}' -f $point)) }
+                    }
+                    if ($missingPhase5.Count -gt 0) { $ok = $false; $reason = 'PHASE5_MISSING_GLYPH:' + (($missingPhase5 | Sort-Object) -join ',') }
+                    else { $reason = if ($ok) { 'PASS' } else { "RESULT_FAILED:$($r5.failure)" } }
+                } catch { $reason = 'RESULT_PARSE_FAILED' }
+            }
+            Record-Step 'Player-Smoke-Phase5' $(if ($ok) { 0 } else { 1 }) ("procExit=$phase5Exit window=Normal data=$phase5Data validation=$reason $phase5Dir")
         }
     }
 }

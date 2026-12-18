@@ -7,6 +7,8 @@ using System.Reflection;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEditor;
+using Mahjong.Unity.Table;
 using System.Threading.Tasks;
 using Mahjong.Domain.Stacking;
 
@@ -14,6 +16,20 @@ namespace Mahjong.Unity.Tests.EditMode
 {
     public sealed class LocalLiteFontFallbackTests
     {
+        [Test]
+        public void Phase5Wall_BundledFontCoversAllDynamicLabelsAndTileNames()
+        {
+            var font = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>("Assets/Art/UI/Fonts/NotoSansSC-Regular SDF.asset");
+            var required = Resources.Load<TextAsset>("V3/phase5-wall-font-characters");
+            Assert.IsNotNull(font);
+            Assert.IsNotNull(required);
+            string text = required!.text.Replace("\n", "").Replace("\r", "");
+            for (uint tile = 0; tile < 136; tile++) text += TileTextHelper.FormatTile(tile);
+            foreach (PlayerBeamSwapSlotKind kind in new[] { PlayerBeamSwapSlotKind.Wall, PlayerBeamSwapSlotKind.DeadWall, PlayerBeamSwapSlotKind.Replacement })
+                text += TileTextHelper.FormatBeamSwapSlotKind(kind, 135);
+            Assert.IsTrue(font!.TryAddCharacters(text, out string missing), "Bundled Phase 5 font is missing: " + missing);
+            Assert.IsFalse(font.TryAddCharacters("\u0378", out _), "The missing-glyph negative control must fail.");
+        }
         [Test]
         public void WindowsFallback_ProvidesEveryLiteMenuGlyph()
         {
