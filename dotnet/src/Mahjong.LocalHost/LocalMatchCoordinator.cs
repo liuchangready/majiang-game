@@ -33,6 +33,8 @@ namespace Mahjong.LocalHost
 
         public bool RevealMarkedTileLocations { get; set; }
 
+        public bool RevealLocalWallPositions { get; set; }
+
         public LocalMatchFixtureKind FixtureKind { get; set; } = LocalMatchFixtureKind.None;
 
         public MatchRuleConfig? Rules { get; set; }
@@ -507,6 +509,7 @@ namespace Mahjong.LocalHost
                 UseFourSecondTurns = true,
                 CheatLifecycleMode = _options.CheatLifecycleMode,
                 RevealMarkedTileLocations = _options.RevealMarkedTileLocations,
+                RevealLocalWallPositions = _options.RevealLocalWallPositions,
                 CarriedTileMarks = _carriedTileMarks
             };
             RoundStateMachine initialRound = _options.RoundFactory != null

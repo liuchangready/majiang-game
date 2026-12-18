@@ -11,6 +11,7 @@ param(
     [int]$BeeBuildThreads = 1,
     [int]$BurstCompilerThreads = 1,
     [switch]$PackageOnly, # Explicit package probe; Unity test stages are not run or claimed.
+    [switch]$ForceD3D11,
     [string]$RunRoot,
     [int]$TimeoutSeconds = 1500,
     [int]$MutexTimeoutSeconds = 600,
@@ -98,6 +99,7 @@ function Quote-Arg([string]$value) { '"' + $value.Replace('"','\"') + '"' }
 function Invoke-Bounded([string]$file,[string]$arguments,[string]$name,[int]$timeout) {
     $stdout = Join-Path $logs ($name + '.stdout.txt'); $stderr = Join-Path $logs ($name + '.stderr.txt')
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    if ($ForceD3D11 -and [IO.Path]::GetFullPath($file) -eq [IO.Path]::GetFullPath($UnityPath)) { $arguments += ' -force-d3d11' }
     $startInfo.FileName = $file; $startInfo.Arguments = $arguments; $startInfo.WorkingDirectory = $repo
     $startInfo.UseShellExecute = $false; $startInfo.CreateNoWindow = $true
     if ([IO.Path]::GetFullPath($file) -eq [IO.Path]::GetFullPath($UnityPath)) {

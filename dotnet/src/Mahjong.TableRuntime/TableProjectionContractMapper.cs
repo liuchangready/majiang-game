@@ -264,7 +264,8 @@ namespace Mahjong.TableRuntime
             TableProjectionTimeContext time,
             IReadOnlyList<ProtocolEventRecord>? typedSettlementEvents = null,
             IReadOnlyList<TablePublicConcealedMeldFact>? concealedMeldFacts = null,
-            bool revealMarkedTileLocations = false)
+            bool revealMarkedTileLocations = false,
+            bool revealLocalWallPositions = false)
         {
             if (source == null)
             {
@@ -316,7 +317,8 @@ namespace Mahjong.TableRuntime
                 cheat,
                 owner.SleeveTiles,
                 ownerMelds,
-                source.Private.Control);
+                source.Private.Control,
+                revealLocalWallPositions ? owner.LocalWallPositions : null);
 
             PublicMatchView publicView = RebuildPublicMatchView(
                 source.Public,

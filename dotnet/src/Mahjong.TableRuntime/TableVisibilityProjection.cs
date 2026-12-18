@@ -63,7 +63,8 @@ namespace Mahjong.TableRuntime
             IReadOnlyList<uint>? discardHistory,
             IReadOnlyList<uint>? sleeveTiles,
             IReadOnlyList<TableOwnerMeldView>? melds,
-            TableOwnerCheatView cheat)
+            TableOwnerCheatView cheat,
+            LocalWallPositionView? localWallPositions = null)
         {
             TableProjectionCopy.Seat(seat, nameof(seat));
             _closedTiles = TableProjectionCopy.Tiles(closedTiles, nameof(closedTiles), 14);
@@ -87,6 +88,7 @@ namespace Mahjong.TableRuntime
             Seat = seat;
             DrawnTileId = drawnTileId;
             Furiten = furiten;
+            LocalWallPositions = localWallPositions;
         }
 
         public int Seat { get; }
@@ -105,6 +107,8 @@ namespace Mahjong.TableRuntime
         public IReadOnlyList<TableOwnerMeldView> Melds => _melds;
 
         public TableOwnerCheatView Cheat { get; }
+
+        public LocalWallPositionView? LocalWallPositions { get; }
     }
 
     public sealed class TableOwnerMeldView
@@ -890,6 +894,18 @@ namespace Mahjong.TableRuntime
 
             CheatPrivateView cheatView = RequireCheat(cheat).ViewFor(seat);
             TableOwnerCheatView ownerCheat = BuildOwnerCheat(round, cheatView, seat, context);
+            LocalWallPositionView? localWall = null;
+            if (context.RevealLocalWallPositions)
+            {
+                var occupied = new List<uint>();
+                for (int i = 0; i < round.Tiles.WallEndExclusive; i++)
+                {
+                    if (round.Tiles.TryGetTileAt(TilePosition.Wall(i), out _)) occupied.Add((uint)i);
+                }
+                uint start = occupied.Count == 0 ? (uint)round.Tiles.WallEndExclusive : occupied[0];
+                localWall = new LocalWallPositionView(start, (uint)round.Tiles.WallEndExclusive,
+                    occupied, (uint)round.Tiles.RinshanPointer, (uint)round.Tiles.ReplacementCount);
+            }
             return new TableOwnerPrivateView(
                 seat,
                 closed,
@@ -898,7 +914,8 @@ namespace Mahjong.TableRuntime
                 history,
                 sleeve,
                 melds,
-                ownerCheat);
+                ownerCheat,
+                localWall);
         }
 
         private static ContextIndex Validate(RoundStateMachine round, TableProjectionContext context)
@@ -1473,7 +1490,7 @@ namespace Mahjong.TableRuntime
                     TileId tileId = group.TileIds[t];
                     uint rawId = unchecked((uint)tileId.Value);
                     tiles.Add(rawId);
-                    locations?.Add(ResolveMarkedTileLocation(round, tileId, seat));
+                    locations?.Add(ResolveMarkedTileLocation(round, tileId, seat, context.RevealLocalWallPositions));
                 }
 
                 marks.Add(new TableOwnerMarkGroupView(
@@ -1506,12 +1523,17 @@ namespace Mahjong.TableRuntime
         private static TableOwnerMarkedTileView ResolveMarkedTileLocation(
             RoundStateMachine round,
             TileId tileId,
-            int viewerSeat)
+            int viewerSeat,
+            bool revealLocalWallPositions)
         {
             uint rawId = unchecked((uint)tileId.Value);
             TilePosition pos = round.Tiles.PositionOf(tileId);
             switch (pos.Zone)
             {
+                case TileZone.Wall:
+                    if (revealLocalWallPositions)
+                        return new TableOwnerMarkedTileView(rawId, "LOCAL_WALL", ProtocolConstants.NoSeat, unchecked((uint)pos.Index));
+                    break;
                 case TileZone.Hand:
                     if (pos.Seat == viewerSeat)
                     {

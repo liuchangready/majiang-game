@@ -192,7 +192,7 @@ namespace Mahjong.Unity.Table
             IReadOnlyList<PlayerMeldState> ownMelds = PlayerTableCopy.Empty<PlayerMeldState>();
             if (privateAuthorized && player?.PrivateView != null && playerBinding)
             {
-                own = MapOwn(player.PrivateView, player.RoundId, observedAt, gaps, out ownMelds);
+                own = MapOwn(player.PrivateView, player.RoundId, observedAt, gaps, sessionView.LocalWallPositions, out ownMelds);
             }
 
             var seats = new List<PlayerSeatState>(PlayerSeatCount);
@@ -327,6 +327,7 @@ namespace Mahjong.Unity.Table
             string roundId,
             long now,
             List<string> gaps,
+            Mahjong.Contracts.LocalWallPositionView? localWallPositions,
             out IReadOnlyList<PlayerMeldState> ownerMelds)
         {
             ownerMelds = PlayerTableCopy.Empty<PlayerMeldState>();
@@ -441,9 +442,25 @@ namespace Mahjong.Unity.Table
                 decision,
                 advisory,
                 cheat,
-                control);
+                control,
+                MapLocalWallPositions(localWallPositions));
 
             return own;
+        }
+
+        private static PlayerLocalWallPositions? MapLocalWallPositions(Mahjong.Contracts.LocalWallPositionView? source)
+        {
+            if (source == null || source.Start > source.EndExclusive || source.EndExclusive > 122 ||
+                source.RinshanPointer > 4 || source.ReplacementCount > 4) return null;
+            uint previous = 0;
+            for (int i = 0; i < source.OccupiedSlots.Count; i++)
+            {
+                uint slot = source.OccupiedSlots[i];
+                if (slot < source.Start || slot >= source.EndExclusive || (i > 0 && slot <= previous)) return null;
+                previous = slot;
+            }
+            return new PlayerLocalWallPositions(source.Start, source.EndExclusive, source.OccupiedSlots,
+                source.RinshanPointer, source.ReplacementCount);
         }
 
         private static bool OwnTilesAreDisjoint(

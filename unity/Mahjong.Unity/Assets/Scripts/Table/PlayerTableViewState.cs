@@ -884,6 +884,23 @@ namespace Mahjong.Unity.Table
         public long ControlVersion { get; }
     }
 
+    public sealed class PlayerLocalWallPositions
+    {
+        public PlayerLocalWallPositions(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount)
+        {
+            Start = start;
+            EndExclusive = endExclusive;
+            OccupiedSlots = PlayerTableCopy.UInt32List(occupiedSlots);
+            RinshanPointer = rinshanPointer;
+            ReplacementCount = replacementCount;
+        }
+        public uint Start { get; }
+        public uint EndExclusive { get; }
+        public IReadOnlyList<uint> OccupiedSlots { get; }
+        public uint RinshanPointer { get; }
+        public uint ReplacementCount { get; }
+    }
+
     public sealed class PlayerOwnState
     {
         public PlayerOwnState(
@@ -897,7 +914,8 @@ namespace Mahjong.Unity.Table
             PlayerDecisionState? decision,
             IReadOnlyList<PlayerLegalActionState> advisoryLegalActions,
             PlayerCheatState? cheat,
-            PlayerControlState? control = null)
+            PlayerControlState? control = null,
+            PlayerLocalWallPositions? localWallPositions = null)
         {
             if (seat < 0 || seat > 3)
             {
@@ -920,6 +938,7 @@ namespace Mahjong.Unity.Table
             AdvisoryLegalActions = PlayerTableCopy.ReadOnly(advisoryLegalActions);
             Cheat = cheat;
             Control = control;
+            LocalWallPositions = localWallPositions;
         }
 
         public int Seat { get; }
@@ -954,6 +973,8 @@ namespace Mahjong.Unity.Table
 
         /// <summary>Owner-private control authority; null means fail closed.</summary>
         public PlayerControlState? Control { get; }
+
+        public PlayerLocalWallPositions? LocalWallPositions { get; }
 
         public uint PhysicalHandTileCount => (uint)(ClosedTiles.Count + (DrawnTileId.HasValue ? 1 : 0));
     }

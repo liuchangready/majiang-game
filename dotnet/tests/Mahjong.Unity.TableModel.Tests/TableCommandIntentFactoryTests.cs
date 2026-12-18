@@ -200,6 +200,36 @@ namespace Mahjong.Unity.TableModel.Tests
         }
 
         [Fact]
+        public void BeamSwapRejectsDrawnTileEvenIfMalformedOfferListsIt()
+        {
+            var clock = new ManualTableClock();
+            PlayerSnapshot snapshot = P43TestData.PlayerSnapshot();
+            snapshot.PrivateView.Cheat.BeamSwap.SelectableHandTileIds.Add(13);
+            PlayerTableViewState view = View(clock, snapshot);
+            var factory = new TableCommandIntentFactory(clock);
+            var error = Assert.Throws<TableIntentUnavailableException>(() =>
+                factory.CreateSubmitBeamSwapChoice(view, BeamSwapChoice.Swap, 13,
+                    view.Own!.Cheat!.BeamSwap!.Candidates[0], Owner()));
+            Assert.Equal("HAND_TILE_REQUIRED", error.Code);
+        }
+
+        [Fact]
+        public void BeamSwapDoesNotMatchMissingCandidateIdAgainstCurrentId()
+        {
+            var clock = new ManualTableClock();
+            PlayerSnapshot snapshot = P43TestData.PlayerSnapshot();
+            snapshot.PrivateView.Cheat.BeamSwap.Candidates[0].CandidateId = "candidate-a";
+            PlayerTableViewState view = View(clock, snapshot);
+            PlayerBeamSwapCandidateState current = view.Own!.Cheat!.BeamSwap!.Candidates[0];
+            var stale = new PlayerBeamSwapCandidateState(current.Slot, current.TileId,
+                current.SlotKind, current.SlotIndex);
+            var factory = new TableCommandIntentFactory(clock);
+            var error = Assert.Throws<TableIntentUnavailableException>(() =>
+                factory.CreateSubmitBeamSwapChoice(view, BeamSwapChoice.Swap, 1, stale, Owner()));
+            Assert.Equal("STALE_SLOT", error.Code);
+        }
+
+        [Fact]
         public void TileMarkRequiresExactlyFourSelectableDistinctTiles()
         {
             var clock = new ManualTableClock();

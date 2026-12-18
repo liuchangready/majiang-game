@@ -3,6 +3,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,11 +28,735 @@ namespace Mahjong.Unity.Tests.PlayMode
 {
     public sealed class V3TableIntegrationPlayModeTests
     {
+        [UnityTest]
+        public IEnumerator WallIndicatorRaycastsOpenAndCloseWithoutCoveringNeighborCells()
+        {
+            var canvasGo = new GameObject("WallRaycastCanvas", typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster));
+            var canvas = canvasGo.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var systemGo = new GameObject("WallRaycastEvents", typeof(EventSystem));
+            var behind = new GameObject("BehindWall", typeof(RectTransform), typeof(Image), typeof(Button));
+            behind.transform.SetParent(canvasGo.transform, false);
+            var behindRect = (RectTransform)behind.transform;
+            behindRect.anchorMin = Vector2.zero; behindRect.anchorMax = Vector2.one;
+            behindRect.offsetMin = behindRect.offsetMax = Vector2.zero;
+            int behindClicks = 0;
+            behind.GetComponent<Button>().onClick.AddListener(() => behindClicks++);
+            var viewport = new GameObject("WallViewport", typeof(RectTransform));
+            viewport.transform.SetParent(canvasGo.transform, false);
+            var viewportRect = (RectTransform)viewport.transform;
+            viewportRect.anchorMin = viewportRect.anchorMax = new Vector2(.5f, .5f);
+            var viewGo = new GameObject("WallRaycastView", typeof(RectTransform), typeof(V3TableView));
+            viewGo.transform.SetParent(viewport.transform, false);
+            var viewRect = (RectTransform)viewGo.transform;
+            viewRect.anchorMin = Vector2.zero; viewRect.anchorMax = Vector2.one;
+            viewRect.offsetMin = viewRect.offsetMax = Vector2.zero;
+            var view = viewGo.GetComponent<V3TableView>();
+            view.Initialize(V3TableThemeLoader.Load(), null);
+            view.WallToggleRequested += view.ToggleWall;
+            var state = new V3TableRenderState { HasBoardData = true, HasLocalWallPositions = true,
+                WallSpan = 1, WallOfferId = "offer", WallAuthorityKey = "control" };
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 60, Occupied = true,
+                Selectable = true, Marked = true, Face = 34, CandidateId = "c", CandidateTileId = 19 });
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 61, Row = 1, Occupied = true, Face = 4 });
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 62, Row = 2, Occupied = true, Selectable = true, CandidateId = "blind" });
+            state.WallSlots.Add(new V3WallSlot { Kind = 2, Index = 4, Occupied = true, Face = 4 });
+            view.ApplyState(state);
+            int slotClicks = 0;
+            view.WallSlotClicked += (_, _, _) => slotClicks++;
+            try
+            {
+                float viewportWidth = Mathf.Min(Screen.width * .8f, Screen.height * .8f * 16f / 9f);
+                int aspect = 0;
+                foreach (Vector2 size in new[] { new Vector2(viewportWidth, viewportWidth * 9f / 16f), new Vector2(viewportWidth, viewportWidth * 3f / 8f) })
+                {
+                    state.Skin.face = aspect == 0 ? 0 : 2;
+                    state.Skin.edge = aspect == 0 ? 0 : 2;
+                    view.ApplyState(state);
+                    viewportRect.sizeDelta = size;
+                    yield return null;
+                    var indicator = view.transform.Find("V3WallIndicatorToggle").gameObject;
+                    RaycastAndClick(canvas, indicator);
+                    Assert.IsTrue(view.IsWallOpen);
+                    yield return null;
+                    Canvas.ForceUpdateCanvases();
+                    var panel = (RectTransform)view.transform.Find("V3WallPanel");
+                    Vector3 panelPoint = panel.TransformPoint(new Vector3(panel.rect.xMin + panel.rect.width * .21f, panel.rect.center.y));
+                    var backgroundPointer = new PointerEventData(EventSystem.current) { position = RectTransformUtility.WorldToScreenPoint(null, panelPoint) };
+                    var hits = new List<RaycastResult>();
+                    EventSystem.current.RaycastAll(backgroundPointer, hits);
+                    Assert.Greater(hits.Count, 0);
+                    Assert.IsTrue(hits[0].gameObject == panel.gameObject || hits[0].gameObject.transform.IsChildOf(panel),
+                        $"Expected wall panel at {backgroundPointer.position}, hit {hits[0].gameObject.name}; viewport {size}, screen {Screen.width}x{Screen.height}.");
+                    ExecuteEvents.ExecuteHierarchy(hits[0].gameObject, backgroundPointer, ExecuteEvents.pointerClickHandler);
+                    var cell = view.transform.Find("V3WallPanel/WallCell_0").gameObject;
+                    RaycastAndClick(canvas, cell);
+                    aspect++;
+                    yield return null;
+                    RaycastAndClick(canvas, indicator);
+                    Assert.IsFalse(view.IsWallOpen);
+                    Assert.AreEqual(0, behindClicks);
+                }
+                Assert.AreEqual(2, slotClicks);
+            }
+            finally
+            {
+                UnityEngine.Object.Destroy(canvasGo);
+                UnityEngine.Object.Destroy(systemGo);
+            }
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator MissingPositionAllowsKeepAndSameOfferCanLocateAfterExactPositionArrives()
+        {
+            var canvasGo = new GameObject("MissingPositionCanvas", typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster));
+            var systemGo = new GameObject("MissingPositionEvents", typeof(EventSystem));
+            var viewGo = new GameObject("MissingPositionView", typeof(RectTransform), typeof(V3TableView));
+            viewGo.transform.SetParent(canvasGo.transform, false);
+            var view = viewGo.GetComponent<V3TableView>();
+            view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, HasWallOffer = true, WallOfferId = "same" };
+            view.ApplyState(state);
+            Assert.IsFalse(view.OpenWallAt(1, 61));
+            Assert.IsTrue(view.IsWallOpen, "Keep must remain reachable without a guessed position.");
+            state.HasLocalWallPositions = true;
+            state.WallSpan = 1;
+            view.ApplyState(state);
+            Assert.IsFalse(view.OpenWallAt(1, 61), "Positions alone do not establish the target.");
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 61, Page = 0, Occupied = true, Selectable = true, CandidateId = "c" });
+            view.ApplyState(state);
+            Assert.IsTrue(view.OpenWallAt(1, 61));
+            UnityEngine.Object.Destroy(canvasGo); UnityEngine.Object.Destroy(systemGo);
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator WallActionsRejectPressesAcrossOfferControlSelectionAndClose()
+        {
+            var canvasGo = new GameObject("ActionCanvas", typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster));
+            var canvas = canvasGo.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            var systemGo = new GameObject("ActionEvents", typeof(EventSystem));
+            var viewGo = new GameObject("ActionView", typeof(RectTransform), typeof(V3TableView));
+            viewGo.transform.SetParent(canvasGo.transform, false);
+            var rect = (RectTransform)viewGo.transform;
+            rect.anchorMin = Vector2.zero; rect.anchorMax = Vector2.one;
+            rect.offsetMin = rect.offsetMax = Vector2.zero;
+            var view = viewGo.GetComponent<V3TableView>();
+            view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, HasWallOffer = true,
+                HasLocalWallPositions = true, WallOfferId = "a", WallAuthorityKey = "control-a",
+                WallSelectionKey = "hand-a|target-a" };
+            view.ApplyState(state);
+            view.ToggleWall();
+            view.SetWallOfferStatus(true, "offer", true, true);
+            int keeps = 0, confirms = 0;
+            view.WallKeepRequested += () => keeps++;
+            view.WallConfirmRequested += () => confirms++;
+            yield return null;
+            var keep = view.transform.Find("V3WallPanel/WallKeep").gameObject;
+            var confirm = view.transform.Find("V3WallPanel/WallConfirm").gameObject;
+            var pointer = new PointerEventData(systemGo.GetComponent<EventSystem>());
+            foreach (var action in new[] { keep, confirm })
+            {
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerDownHandler);
+                state.WallOfferId += "b"; view.ApplyState(state);
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerDownHandler);
+                state.WallAuthorityKey += "b"; view.ApplyState(state);
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerDownHandler);
+                state.WallSelectionKey += "b"; view.ApplyState(state);
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerDownHandler);
+                view.CloseWall(); view.ToggleWall();
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+            }
+            Assert.AreEqual(0, keeps); Assert.AreEqual(0, confirms);
+            RaycastAndClick(canvas, keep);
+            RaycastAndClick(canvas, confirm);
+            Assert.AreEqual(1, keeps); Assert.AreEqual(1, confirms);
+            UnityEngine.Object.Destroy(canvasGo); UnityEngine.Object.Destroy(systemGo);
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator WallSlotClickIsRejectedAfterOfferOrControlChanges()
+        {
+            var canvasGo = new GameObject("WallTestCanvas", typeof(RectTransform), typeof(Canvas), typeof(GraphicRaycaster));
+            var systemGo = new GameObject("WallTestEventSystem", typeof(EventSystem));
+            var viewGo = new GameObject("WallTestView", typeof(RectTransform), typeof(V3TableView));
+            viewGo.transform.SetParent(canvasGo.transform, false);
+            var view = viewGo.GetComponent<V3TableView>();
+            view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, HasLocalWallPositions = true,
+                WallSpan = 1, WallOfferId = "offer-1", WallAuthorityKey = "control-1" };
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 61, Occupied = true, Selectable = true,
+                CandidateId = "candidate", CandidateTileId = 19 });
+            view.ApplyState(state);
+            view.ToggleWall();
+            yield return null;
+            int clicks = 0;
+            view.WallSlotClicked += (_, _, _) => clicks++;
+            var button = view.transform.Find("V3WallPanel/WallCell_0").GetComponent<Button>();
+            var pointer = new PointerEventData(systemGo.GetComponent<EventSystem>());
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerDownHandler);
+            button.onClick.Invoke();
+            Assert.AreEqual(1, clicks);
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallAuthorityKey = "control-2";
+            view.ApplyState(state);
+            button.onClick.Invoke();
+            Assert.AreEqual(1, clicks);
+            ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallOfferId = "offer-2";
+            view.ApplyState(state);
+            button.onClick.Invoke();
+            Assert.AreEqual(1, clicks);
+            UnityEngine.Object.Destroy(canvasGo);
+            UnityEngine.Object.Destroy(systemGo);
+            yield return null;
+        }
+
         private static string NewShortRoot(string tag)
         {
             string dir = Path.GetFullPath(Path.Combine("build", "v3-pm-" + tag + "-" + Guid.NewGuid().ToString("N").Substring(0, 8)));
             Directory.CreateDirectory(dir);
             return dir;
+        }
+
+        [UnityTest]
+        public IEnumerator BeamKeepPressAcrossOfferDoesNotSubmitAndFreshDoubleClickSubmitsOnce()
+        {
+            string root = NewShortRoot("beam-keep-race");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "beam-race");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = BeamRaceBody(app, false);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "BEAM_KEEP_RACE_END");
+            failure?.Throw();
+        }
+
+        [UnityTest]
+        public IEnumerator BeamConfirmPressAcrossOfferDoesNotSubmitAndFreshDoubleClickSubmitsOnce()
+        {
+            string root = NewShortRoot("beam-confirm-race");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "beam-confirm-race");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = BeamRaceBody(app, true);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "BEAM_CONFIRM_RACE_END");
+            failure?.Throw();
+        }
+
+        [UnityTest]
+        public IEnumerator BeamSelectedPositionInvalidationDisablesConfirmWithoutSending()
+        {
+            string root = NewShortRoot("beam-invalidate");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "beam-invalidate");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = BeamRaceBody(app, true, true);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "BEAM_INVALIDATION_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator BeamRaceBody(AppRoot app, bool confirm, bool invalidate = false)
+        {
+            Task<bool> task = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(task, 30f);
+            Assert.IsTrue(task.Result);
+            yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+            var canvas = presenter.GetComponentInParent<Canvas>();
+            var sink = new RecordingCommandSink();
+            var coordinator = new TestCoordinatorView();
+            presenter.ConfigureLocalLitePresentation(true);
+            presenter.Bind(sink, app.Router, coordinator);
+            presenter.SetUseV3Table(true);
+            var binding = new TableSessionBinding(new SessionId("beam-s"), new RoomId("beam-room"), "table", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("beam-scope"), "p0", ProtocolRole.Player, new RoomId("beam-room"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var beam = new Mahjong.Contracts.Wire.BeamSwapView { OfferId = "offer-a", HasDeadline = true, DeadlineRemainingMs = 20000, DrawnTileId = 52 };
+            beam.SelectableHandTileIds.Add(0u);
+            beam.Candidates.Add(new Mahjong.Contracts.Wire.BeamSwapCandidateView { Slot = 60, SlotIndex = 60,
+                SlotKind = Mahjong.Contracts.Wire.BeamSwapSlotKind.Wall, CandidateId = "candidate-a" });
+            var priv = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0,
+                Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 },
+                Cheat = new Mahjong.Contracts.Wire.PrivateCheatView { BeamSwap = beam, CheatPoints = 20, CheatLifecycleMode = 1 } };
+            priv.ClosedTiles.AddRange(new uint[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+            var board = new Mahjong.Contracts.Wire.PublicBoardView { Phase = Mahjong.Contracts.Wire.GamePhase.CheatWindow,
+                RoundWind = 1, RoundNumber = 1, WallRemaining = 1, CurrentSeat = 0 };
+            for (int s = 0; s < 4; s++) { board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = 13 }); }
+            var snapshot = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "beam-s", RoundId = "beam-r", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = board, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() }, PrivateView = priv };
+            var positions = new LocalWallPositionView(60, 61, new uint[] { 60 }, 0, 0);
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null,
+                isFullBaseline: true, localWallPositions: positions));
+            yield return null;
+            var v3 = UnityEngine.Object.FindFirstObjectByType<V3TableView>();
+            if (invalidate)
+            {
+                RaycastAndClick(canvas, v3.GetOwnSlotObject(0)!);
+                var confirmButton = v3.transform.Find("V3WallPanel/WallConfirm").GetComponent<Button>();
+                var keepButton = v3.transform.Find("V3WallPanel/WallKeep").GetComponent<Button>();
+                for (int scenario = 0; scenario < 5; scenario++)
+                {
+                    uint slot = scenario == 1 ? 1u : scenario == 2 ? 4u : scenario == 3 ? 2u : 60u;
+                    var kind = scenario == 1 || scenario == 2 ? Mahjong.Contracts.Wire.BeamSwapSlotKind.DeadWall :
+                        scenario == 3 ? Mahjong.Contracts.Wire.BeamSwapSlotKind.Replacement : Mahjong.Contracts.Wire.BeamSwapSlotKind.Wall;
+                    snapshot.PrivateView.Cheat.BeamSwap.Candidates.Clear();
+                    snapshot.PrivateView.Cheat.BeamSwap.Candidates.Add(new Mahjong.Contracts.Wire.BeamSwapCandidateView
+                        { Slot = slot, SlotIndex = slot, SlotKind = kind, CandidateId = "target-" + scenario });
+                    snapshot.PublicView.Board.DoraIndicators.Clear();
+                    snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                    var valid = new LocalWallPositionView(60, 61, new uint[] { 60 }, 1, 3);
+                    coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: valid));
+                    yield return null;
+                    string cellName = scenario == 1 ? "WallSpecial_1" : scenario == 2 ? "WallSpecial_4" : scenario == 3 ? "WallSpecial_16" : "WallCell_0";
+                    RaycastAndClick(canvas, v3.transform.Find("V3WallPanel/" + cellName).gameObject);
+                    Assert.IsTrue(confirmButton.interactable, "Expected selectable target before invalidation: " + scenario);
+                    snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                    if (scenario == 2) snapshot.PublicView.Board.DoraIndicators.Add(40u);
+                    var invalidWall = scenario == 0 ? new LocalWallPositionView(60, 61, Array.Empty<uint>(), 1, 3) :
+                        scenario == 1 ? new LocalWallPositionView(60, 61, new uint[] { 60 }, 2, 3) :
+                        scenario == 3 ? new LocalWallPositionView(60, 61, new uint[] { 60 }, 1, 2) :
+                        scenario == 4 ? new LocalWallPositionView(61, 62, new uint[] { 61 }, 1, 3) : valid;
+                    coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: invalidWall));
+                    yield return null;
+                    Assert.IsFalse(confirmButton.interactable, "Invalid slot must disable confirmation: " + scenario);
+                    Assert.IsTrue(keepButton.interactable, "Keep must remain available: " + scenario);
+                    var selected = typeof(TablePresenter).GetField("_selectedBeamCandidate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
+                    Assert.IsNull(selected, "Invalid selection must be cleared: " + scenario);
+                    ExecuteEvents.Execute(confirmButton.gameObject, new PointerEventData(EventSystem.current), ExecuteEvents.pointerClickHandler);
+                    Assert.AreEqual(0, sink.Submitted.Count);
+                }
+                yield break;
+            }
+            void SelectSwap()
+            {
+                RaycastAndClick(canvas, v3.GetOwnSlotObject(0)!);
+                RaycastAndClick(canvas, v3.transform.Find("V3WallPanel/WallCell_0").gameObject);
+            }
+            if (confirm) SelectSwap();
+            var action = GameObject.Find(confirm ? "WallConfirm" : "WallKeep");
+            Assert.IsNotNull(action);
+            Canvas.ForceUpdateCanvases();
+            PointerEventData PressAction()
+            {
+                Canvas.ForceUpdateCanvases();
+                var actionRect = (RectTransform)action.transform;
+                var pointerDown = new PointerEventData(EventSystem.current) { button = PointerEventData.InputButton.Left,
+                    position = RectTransformUtility.WorldToScreenPoint(canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera,
+                        actionRect.TransformPoint(actionRect.rect.center)) };
+                var hits = new List<RaycastResult>();
+                EventSystem.current.RaycastAll(pointerDown, hits);
+                Assert.Greater(hits.Count, 0);
+                Assert.IsTrue(hits[0].gameObject == action || hits[0].gameObject.transform.IsChildOf(action.transform));
+                ExecuteEvents.Execute(action, pointerDown, ExecuteEvents.pointerDownHandler);
+                return pointerDown;
+            }
+            var pointer = PressAction();
+            snapshot.StateVersion = 2; snapshot.EventSeq = 2; snapshot.Cursor.StreamVersion = 2; snapshot.Cursor.ProjectionSeq = 2;
+            snapshot.PrivateView.Cheat.BeamSwap.OfferId = "offer-b";
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+            yield return null;
+            if (confirm) SelectSwap();
+            ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(0, sink.Submitted.Count, "A press belonging to offer A must not submit offer B.");
+            pointer = PressAction();
+            snapshot.StateVersion = 3; snapshot.EventSeq = 3; snapshot.Cursor.StreamVersion = 3; snapshot.Cursor.ProjectionSeq = 3;
+            snapshot.PrivateView.Control.ControlEpoch = 2; snapshot.PrivateView.Control.ControlVersion = 2;
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+            yield return null;
+            if (confirm) SelectSwap();
+            ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(0, sink.Submitted.Count, "A press from an earlier control epoch must not submit.");
+            pointer = PressAction();
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(0)!);
+            if (confirm) RaycastAndClick(canvas, v3.GetOwnSlotObject(0)!);
+            ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(0, sink.Submitted.Count, "A press cannot survive a selection change.");
+            RaycastAndClick(canvas, action);
+            ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(1, sink.Submitted.Count);
+            Assert.AreEqual(CommandKind.SubmitBeamSwapChoice, sink.Submitted[0].Kind);
+            if (confirm)
+            {
+                void ReceiptFor(ProtocolCommand cmd, bool applied)
+                {
+                    var status = applied ? Mahjong.Contracts.ReceiptStatus.Applied : Mahjong.Contracts.ReceiptStatus.Rejected;
+                    sink.EmitReceipt(new TableReceiptResolvedEventArgs(
+                        new PendingCommandSnapshot(new IdempotencyKey("p", cmd.ScopeId!.Value, cmd.RequestId),
+                            cmd.Kind, "d", cmd.Payload.Length, true, false, false, null, status, false),
+                        new OutboxResolution(applied ? OutboxDisposition.Applied : OutboxDisposition.Rejected, status,
+                            applied ? string.Empty : "TEST_REJECTED", new StateVersion(snapshot.StateVersion),
+                            applied ? new StateVersion(snapshot.StateVersion) : (StateVersion?)null,
+                            applied ? new EventSeq(snapshot.EventSeq) : (EventSeq?)null, null, "d", false)));
+                }
+                ReceiptFor(sink.Submitted[0], false);
+                snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                yield return null;
+                var beamButton = GameObject.Find("BeamSwapButton");
+                Assert.IsNotNull(beamButton, "A rejected offer must remain accessible for reselection.");
+                RaycastAndClick(canvas, beamButton);
+                yield return null;
+                SelectSwap();
+                RaycastAndClick(canvas, action);
+                Assert.AreEqual(2, sink.Submitted.Count, "Rejection allows one new, explicitly selected command.");
+                ReceiptFor(sink.Submitted[1], true);
+                snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                snapshot.PrivateView.Cheat.BeamSwap = null;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                yield return null;
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+                Assert.AreEqual(2, sink.Submitted.Count, "A successful offer must not be replayed.");
+                snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                var expired = beam.Clone(); expired.OfferId = "expired-offer"; expired.DeadlineRemainingMs = 0;
+                snapshot.PrivateView.Cheat.BeamSwap = expired;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                yield return null;
+                ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
+                Assert.AreEqual(2, sink.Submitted.Count, "An expired offer must not submit.");
+            }
+        }
+
+        [UnityTest]
+        public IEnumerator LocalCoordinatorRepublishesExactMissingPositionsToPresenterForSameOffer()
+        {
+            string root = NewShortRoot("beam-position-chain");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "beam-position-chain");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = LocalCoordinatorPositionBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "BEAM_POSITION_CHAIN_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator LocalCoordinatorPositionBody(AppRoot app)
+        {
+            Task<bool> menu = app.Router.LoadAsync(SceneId.Menu);
+            yield return WaitTask(menu, 30f);
+            Assert.IsTrue(menu.Result);
+            yield return null;
+            var play = GameObject.Find("PlayButton");
+            Assert.IsNotNull(play);
+            RaycastAndClick(play.GetComponentInParent<Canvas>(), play);
+            float deadline = Time.realtimeSinceStartup + 15f;
+            GameObject? opening = null;
+            while (Time.realtimeSinceStartup < deadline && (opening = GameObject.Find("OpeningChoiceConfirm")) == null) yield return null;
+            Assert.IsNotNull(opening);
+            yield return null;
+            RaycastAndClick(opening!.GetComponentInParent<Canvas>(), opening);
+            deadline = Time.realtimeSinceStartup + 30f;
+            while (Time.realtimeSinceStartup < deadline && (app.Composition.SessionCoordinator?.Current.LocalWallPositions == null ||
+                   UnityEngine.Object.FindFirstObjectByType<TablePresenter>()?.LatestView?.Own == null)) yield return null;
+            var coordinator = app.Composition.SessionCoordinator;
+            Assert.IsNotNull(coordinator);
+            var current = coordinator!.Current;
+            Assert.IsNotNull(current.LocalWallPositions, $"Sidecar missing: state={current.State}, snapshot={current.PlayerSnapshot != null}, control={current.PlayerSnapshot?.PrivateView?.Control != null}, computer={current.PlayerSnapshot?.PrivateView?.Control?.ControlledByComputer}, viewReady={UnityEngine.Object.FindFirstObjectByType<TablePresenter>()?.LatestView?.Own != null}");
+            Assert.Greater(current.LocalWallPositions!.OccupiedSlots.Count, 0);
+            Assert.Greater(current.AcceptanceSequence, 0);
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+            presenter.enabled = false; // Keep the retry under test control while dispatcher callbacks remain attached.
+            var b = current.Binding!;
+            var snapshot = current.PlayerSnapshot!.Clone();
+            var binding = new TableSessionBinding(new SessionId(b.SessionId), new RoomId(b.RoomId), b.TableId,
+                (ProtocolRole)b.Role, b.SeatId, new ConnectionEpoch(b.ConnectionEpoch), new OwnerEpoch(b.OwnerEpoch), new BindingEpoch(b.BindingEpoch),
+                new RequestScope(new RequestScopeId(b.ScopeId), b.AccountId, (ProtocolRole)b.Role, new RoomId(b.RoomId), 1000, 2000),
+                new StreamBaseline(new StateVersion(snapshot.StateVersion), new EventSeq(snapshot.EventSeq),
+                    new StreamCursor(new StreamVersion(snapshot.Cursor.StreamVersion), new ProjectionSeq(snapshot.Cursor.ProjectionSeq))));
+            uint index = current.LocalWallPositions.OccupiedSlots[0];
+            var beam = new Mahjong.Contracts.Wire.BeamSwapView { OfferId = "constructed-sidecar-test", HasDeadline = true, DeadlineRemainingMs = 20000, DrawnTileId = 135 };
+            beam.SelectableHandTileIds.Add(snapshot.PrivateView.ClosedTiles[0]);
+            beam.Candidates.Add(new Mahjong.Contracts.Wire.BeamSwapCandidateView { Slot = index, SlotIndex = index,
+                SlotKind = Mahjong.Contracts.Wire.BeamSwapSlotKind.Wall, CandidateId = "constructed-target", TileId = 19 });
+            if (current.LocalWallPositions.OccupiedSlots.Count > 2)
+            {
+                uint normal = current.LocalWallPositions.OccupiedSlots[1];
+                uint blind = current.LocalWallPositions.OccupiedSlots[2];
+                beam.Candidates.Add(new Mahjong.Contracts.Wire.BeamSwapCandidateView { Slot = normal, SlotIndex = normal,
+                    SlotKind = Mahjong.Contracts.Wire.BeamSwapSlotKind.Wall, CandidateId = "constructed-normal", TileId = 16 });
+                beam.Candidates.Add(new Mahjong.Contracts.Wire.BeamSwapCandidateView { Slot = blind, SlotIndex = blind,
+                    SlotKind = Mahjong.Contracts.Wire.BeamSwapSlotKind.Wall, CandidateId = "constructed-blind" });
+            }
+            snapshot.PrivateView.Cheat ??= new Mahjong.Contracts.Wire.PrivateCheatView();
+            snapshot.PrivateView.Cheat.BeamSwap = beam;
+            snapshot.PrivateView.Cheat.CheatLifecycleMode = 1;
+            var marks = new Mahjong.Contracts.Wire.TileMarkView();
+            var group = new Mahjong.Contracts.Wire.TileMarkGroupView { GroupId = "constructed-mark", CreatedRoundId = snapshot.RoundId };
+            group.Tiles.Add(new Mahjong.Contracts.Wire.MarkedTileView { TileId = 19, Area = "LOCAL_WALL", Seat = -1, RiverPosition = index });
+            marks.Groups.Add(group);
+            snapshot.PrivateView.Cheat.TileMark = marks;
+            coordinator.Publish(current.Generation, new SessionViewState(current.Generation, TableConnectionState.Ready, binding,
+                snapshot, null, null, null, null, acceptanceSequence: current.AcceptanceSequence));
+            yield return null;
+            Assert.IsNull(presenter.LatestView!.Own!.LocalWallPositions);
+            Assert.IsTrue(presenter.V3TableView!.IsWallOpen);
+            Assert.IsNotNull(GameObject.Find("WallKeep"));
+            Assert.IsNull(GameObject.Find("WallCell_0"), "No guessed slot may be exposed while sidecar is missing.");
+            coordinator.TryRefreshLocalWallPositions();
+            yield return null;
+            Assert.IsNotNull(presenter.LatestView!.Own!.LocalWallPositions);
+            Assert.IsTrue(presenter.V3TableView!.IsWallOpen);
+            Assert.IsNotNull(GameObject.Find("WallCell_0"));
+            yield return null;
+            var canvas = presenter.GetComponentInParent<Canvas>();
+            RaycastAndClick(canvas, GameObject.Find("WallCell_0"));
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            var status = (TextMeshProUGUI)typeof(TablePresenter).GetField("_statusBannerText", flags)!.GetValue(presenter);
+            var animation = (TextMeshProUGUI)typeof(TablePresenter).GetField("_animationBannerText", flags)!.GetValue(presenter);
+            var discard = (TextMeshProUGUI)typeof(TablePresenter).GetField("_lastDiscardText", flags)!.GetValue(presenter);
+            var countdown = (TextMeshProUGUI)typeof(TablePresenter).GetField("_turnCountdownText", flags)!.GetValue(presenter);
+            status.text = "操作已确认执行"; status.gameObject.SetActive(true);
+            animation.text = "[动画播报] 座位3 杠后摸牌"; animation.gameObject.SetActive(true);
+            discard.text = "最新出牌: 赤5万"; discard.gameObject.SetActive(true);
+            Assert.IsFalse(status.enabled); Assert.IsFalse(animation.enabled); Assert.IsFalse(discard.enabled);
+            Assert.IsTrue(countdown.enabled && countdown.gameObject.activeInHierarchy, "Real decision clock remains visible.");
+            presenter.V3TableView.SetWallOfferStatus(true, "来源 赤5万   目标 王牌死山 槽位13   已扣 10 点  余额 9999  剩余 999 秒", true, true);
+            var offerText = presenter.V3TableView.transform.Find("V3WallPanel/WallOfferStatus/Label").GetComponent<TextMeshProUGUI>();
+            offerText.ForceMeshUpdate();
+            Assert.LessOrEqual(offerText.GetRenderedValues(false).x, offerText.rectTransform.rect.width + 1f, "Longest offer status must fit.");
+            void AssertNoTextOverlap(Camera camera)
+            {
+                Rect TextRect(TextMeshProUGUI text)
+                {
+                    text.ForceMeshUpdate();
+                    Bounds bounds = text.textBounds;
+                    Vector2 a = RectTransformUtility.WorldToScreenPoint(camera, text.transform.TransformPoint(bounds.min));
+                    Vector2 b = RectTransformUtility.WorldToScreenPoint(camera, text.transform.TransformPoint(bounds.max));
+                    return Rect.MinMaxRect(Mathf.Min(a.x, b.x), Mathf.Min(a.y, b.y), Mathf.Max(a.x, b.x), Mathf.Max(a.y, b.y));
+                }
+                Assert.IsFalse(TextRect(offerText).Overlaps(TextRect(countdown)), "Offer status must not overlap the active countdown.");
+                Assert.IsFalse(status.enabled || animation.enabled || discard.enabled, "Noncritical overlays remain hidden while the wall is open.");
+            }
+            CaptureViewportToPng(canvas, 1280, 720, Path.Combine(GetScreenshotDir(), "phase5-wall-local-constructed-offer-1280x720.png"), AssertNoTextOverlap);
+            var skinState = presenter.V3TableView.Graphic!.Model;
+            skinState.Skin.face = 2; skinState.Skin.edge = 2; skinState.Skin.back = 2;
+            presenter.V3TableView.ApplyState(skinState);
+            CaptureViewportToPng(canvas, 1600, 600, Path.Combine(GetScreenshotDir(), "phase5-wall-local-constructed-offer-1600x600.png"), AssertNoTextOverlap);
+            presenter.V3TableView.CloseWall();
+            Assert.IsTrue(status.enabled); Assert.IsTrue(animation.enabled); Assert.IsTrue(discard.enabled);
+            presenter.enabled = true;
+        }
+
+        [UnityTest]
+        [Timeout(240000)]
+        public IEnumerator LocalLiteRealBeamOfferCanBeSelectedAndConfirmed()
+        {
+            string root = NewShortRoot("real-beam");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "real-beam");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            if (app.Composition.ChannelFactory is LocalTableChannelFactory factory) factory.LiteDeterministicSeedForTest = 20261216;
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = LocalLiteRealBeamBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "REAL_BEAM_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator LocalLiteRealBeamBody(AppRoot app)
+        {
+            Task<bool> menu = app.Router.LoadAsync(SceneId.Menu);
+            yield return WaitTask(menu, 30f);
+            Assert.IsTrue(menu.Result);
+            yield return null;
+            var play = GameObject.Find("PlayButton");
+            Assert.IsNotNull(play);
+            RaycastAndClick(play.GetComponentInParent<Canvas>(), play);
+            float deadline = Time.realtimeSinceStartup + 15f;
+            GameObject? opening = null;
+            while (Time.realtimeSinceStartup < deadline && (opening = GameObject.Find("OpeningChoiceConfirm")) == null) yield return null;
+            Assert.IsNotNull(opening);
+            yield return null;
+            RaycastAndClick(opening!.GetComponentInParent<Canvas>(), opening);
+            TablePresenter? presenter = null;
+            deadline = Time.realtimeSinceStartup + 30f;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                if (presenter?.LatestView?.Own?.Cheat != null && presenter.LatestView.Own.Decision != null && presenter.V3TableView != null) break;
+                yield return null;
+            }
+            Assert.IsNotNull(presenter?.LatestView?.Own?.Decision);
+            yield return null;
+            var canvas = presenter!.GetComponentInParent<Canvas>();
+            var v3 = presenter.V3TableView!;
+            var wallEntry = v3.transform.Find("V3WallToggle").gameObject;
+            RaycastAndClick(canvas, wallEntry);
+            Assert.IsTrue(v3.IsWallOpen);
+            yield return null;
+            var next = v3.transform.Find("V3WallPanel/WallNext").GetComponent<Button>();
+            if (next.interactable) RaycastAndClick(canvas, next.gameObject);
+            RaycastAndClick(canvas, wallEntry);
+            Assert.IsFalse(v3.IsWallOpen);
+            var arm = GameObject.Find("BeamSwapButton");
+            Assert.IsNotNull(arm);
+            RaycastAndClick(canvas, arm);
+            deadline = Time.realtimeSinceStartup + 10f;
+            while (Time.realtimeSinceStartup < deadline && (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.BeamSwap || presenter.InteractionState.Pending != null)) yield return null;
+            Assert.AreEqual(PlayerArmedDrawCheatKind.BeamSwap, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
+            int discard = FindFirstDiscardableV3SlotOrDisplayed(presenter);
+            Assert.GreaterOrEqual(discard, 0);
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(discard)!);
+            yield return null;
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(discard)!);
+            string lastDecision = string.Empty;
+            deadline = Time.realtimeSinceStartup + 55f;
+            while (Time.realtimeSinceStartup < deadline && presenter.LatestView?.Own?.Cheat?.BeamSwap == null)
+            {
+                var view = presenter.LatestView;
+                Assert.AreNotEqual(PlayerGamePhase.RoundEnd, view?.Board.Phase, "Round ended before the armed draw.");
+                var decision = view?.Own?.Decision;
+                if (decision != null && presenter.InteractionState.Pending == null && decision.DecisionId != lastDecision)
+                {
+                    string? name = HasAction(decision, PlayerActionKind.DrawTile) ? "DiscardButton" : HasAction(decision, PlayerActionKind.Pass) ? "PassButton" : null;
+                    if (name != null)
+                    {
+                        var button = GameObject.Find(name);
+                        if (button != null && button.GetComponent<Button>().interactable)
+                        { lastDecision = decision.DecisionId; RaycastAndClick(canvas, button); }
+                    }
+                }
+                yield return null;
+            }
+            var offer = presenter.LatestView?.Own?.Cheat?.BeamSwap;
+            Assert.IsNotNull(offer, "The actual armed draw must deliver an offer.");
+            Assert.IsNotNull(presenter.LatestView!.Own!.LocalWallPositions);
+            Assert.IsTrue(v3.IsWallOpen);
+            var displayed = (List<uint>)typeof(TablePresenter).GetField("_displayedClosedTiles", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
+            int handIndex = displayed.FindIndex(tile => offer!.SelectableHandTileIds.Contains(tile));
+            Assert.GreaterOrEqual(handIndex, 0);
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(handIndex)!);
+            yield return null;
+            var slot = v3.CurrentState!.WallSlots.Find(s => s.Selectable && s.CandidateId == offer!.Candidates[0].CandidateId);
+            Assert.IsNotNull(slot);
+            string target = slot!.Kind == 1 ? "WallCell_" + (slot.Column * 4 + slot.Row) : "WallSpecial_" + (slot.Kind == 2 ? slot.Index : 14 + slot.Index);
+            RaycastAndClick(canvas, v3.transform.Find("V3WallPanel/" + target).gameObject);
+            string roundId = presenter.LatestView!.Identity.RoundId;
+            CaptureViewportToPng(canvas, 1280, 720, Path.Combine(GetScreenshotDir(), "phase5-real-beam-selection.png"));
+            bool applied = false;
+            var coordinator = app.Composition.SessionCoordinator!;
+            void OnReceipt(object? sender, TableReceiptResolvedEventArgs e)
+            { if (e.Command.Kind == CommandKind.SubmitBeamSwapChoice && e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) applied = true; }
+            coordinator.ReceiptResolved += OnReceipt;
+            RaycastAndClick(canvas, v3.transform.Find("V3WallPanel/WallConfirm").gameObject);
+            deadline = Time.realtimeSinceStartup + 15f;
+            while (Time.realtimeSinceStartup < deadline && (!applied || presenter.LatestView?.Own?.Cheat?.BeamSwap != null)) yield return null;
+            coordinator.ReceiptResolved -= OnReceipt;
+            Assert.IsTrue(applied, "A real applied BeamSwap receipt must arrive.");
+            Assert.IsNull(presenter.LatestView!.Own!.Cheat!.BeamSwap);
+            File.WriteAllText(Path.Combine(GetScreenshotDir(), "phase5-real-beam-receipt.txt"), "SubmitBeamSwapChoice: Applied\nOffer cleared by confirmed projection\n");
+            CaptureViewportToPng(canvas, 1280, 720, Path.Combine(GetScreenshotDir(), "phase5-real-beam-resolved.png"));
+            string acted = string.Empty;
+            deadline = Time.realtimeSinceStartup + 150f;
+            while (Time.realtimeSinceStartup < deadline && app.Router.CurrentScene != SceneId.Settlement)
+            {
+                var current = presenter.LatestView;
+                var decision = current?.Own?.Decision;
+                if (decision == null || decision.DecisionId == acted || presenter.InteractionState.Pending != null)
+                { yield return null; continue; }
+                yield return null;
+                if (presenter.LatestView?.Own?.Decision?.DecisionId != decision.DecisionId || presenter.InteractionState.Pending != null) continue;
+                string? buttonName = HasAction(decision, PlayerActionKind.DeclareTsumo) ? "TsumoButton" :
+                    HasAction(decision, PlayerActionKind.DeclareRon) ? "RonButton" :
+                    HasAction(decision, PlayerActionKind.DrawTile) ? "DiscardButton" :
+                    HasAction(decision, PlayerActionKind.Pass) ? "PassButton" : null;
+                if (buttonName != null)
+                {
+                    var decisionButton = GameObject.Find(buttonName);
+                    if (decisionButton != null && decisionButton.GetComponent<Button>().interactable)
+                    { RaycastAndClick(canvas, decisionButton); acted = decision.DecisionId; }
+                }
+                else if (HasAction(decision, PlayerActionKind.DiscardTile))
+                {
+                    int discardIndex = FindFirstDiscardableV3SlotOrDisplayed(presenter);
+                    if (discardIndex >= 0)
+                    {
+                        var hand = v3.GetOwnSlotObject(discardIndex)!;
+                        RaycastAndClick(canvas, hand);
+                        yield return null;
+                        if (presenter.LatestView?.Own?.Decision?.DecisionId == decision.DecisionId)
+                        { RaycastAndClick(canvas, hand); acted = decision.DecisionId; }
+                    }
+                }
+                yield return null;
+            }
+            Assert.AreEqual(SceneId.Settlement, app.Router.CurrentScene, "The real round must finish after BeamSwap.");
+            var nextRound = GameObject.Find("LocalLiteRestartButton");
+            Assert.IsNotNull(nextRound);
+            yield return null;
+            RaycastAndClick(nextRound!.GetComponentInParent<Canvas>(), nextRound);
+            deadline = Time.realtimeSinceStartup + 15f;
+            opening = null;
+            while (Time.realtimeSinceStartup < deadline && (opening = GameObject.Find("OpeningChoiceConfirm")) == null) yield return null;
+            Assert.IsNotNull(opening);
+            yield return null;
+            RaycastAndClick(opening!.GetComponentInParent<Canvas>(), opening);
+            deadline = Time.realtimeSinceStartup + 30f;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                var nextPresenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                if (nextPresenter?.LatestView != null && !string.Equals(nextPresenter.LatestView.Identity.RoundId, roundId, StringComparison.Ordinal)) break;
+                yield return null;
+            }
+            var resumed = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+            Assert.IsNotNull(resumed?.LatestView);
+            Assert.AreNotEqual(roundId, resumed!.LatestView!.Identity.RoundId);
+            CaptureViewportToPng(resumed.GetComponentInParent<Canvas>(), 1280, 720, Path.Combine(GetScreenshotDir(), "phase5-real-next-round.png"));
         }
 
         private static string GetScreenshotDir()
@@ -1580,7 +2305,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             }
         }
 
-        private static void CaptureViewportToPng(Canvas canvas, int width, int height, string path)
+        private static void CaptureViewportToPng(Canvas canvas, int width, int height, string path, Action<Camera>? verify = null)
         {
             var cam = Camera.main;
             Assert.IsNotNull(cam);
@@ -1596,6 +2321,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                 canvas.planeDistance = 10f;
                 TestScreenshotHelper.ApplyViewport(canvas, width, height, new Rect(0, 0, width, height));
                 Canvas.ForceUpdateCanvases();
+                verify?.Invoke(cam);
                 cam.Render();
 
                 if (!string.IsNullOrEmpty(path))

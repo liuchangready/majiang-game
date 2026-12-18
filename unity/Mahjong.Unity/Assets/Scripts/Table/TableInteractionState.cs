@@ -526,7 +526,8 @@ namespace Mahjong.Unity.Table
                 return Reject(TableInteractionCodes.SelectionRequired, "No confirmed beam-swap offer is available.");
             }
 
-            if (offer.Countdown != null && offer.Countdown.IsExpired(_factory.NowMonotonicMilliseconds))
+            if ((offer.HasDeadline && offer.Countdown == null) ||
+                (offer.Countdown != null && offer.Countdown.IsExpired(_factory.NowMonotonicMilliseconds)))
             {
                 ClearSelectionCore();
                 _revision++;
@@ -535,7 +536,9 @@ namespace Mahjong.Unity.Table
 
             if (choice == BeamSwapChoice.Swap)
             {
-                if (!handTileId.HasValue || !Contains(offer.SelectableHandTileIds, handTileId.Value))
+                if (!handTileId.HasValue || !Contains(offer.SelectableHandTileIds, handTileId.Value) ||
+                    offer.DrawnTileId == handTileId || view.Own.DrawnTileId == handTileId ||
+                    !Contains(view.Own.ClosedTiles, handTileId.Value))
                 {
                     return Reject(TableInteractionCodes.NotACandidate, "The hand tile is not a confirmed beam-swap candidate.");
                 }
@@ -1132,9 +1135,7 @@ namespace Mahjong.Unity.Table
             for (int i = 0; i < offer.Candidates.Count; i++)
             {
                 PlayerBeamSwapCandidateState current = offer.Candidates[i];
-                bool candidateIdMatch = string.IsNullOrEmpty(candidate.CandidateId) ||
-                                        string.IsNullOrEmpty(current.CandidateId) ||
-                                        string.Equals(current.CandidateId, candidate.CandidateId, StringComparison.Ordinal);
+                bool candidateIdMatch = string.Equals(current.CandidateId, candidate.CandidateId, StringComparison.Ordinal);
                 if (candidateIdMatch &&
                     current.Slot == candidate.Slot &&
                     current.SlotIndex == candidate.SlotIndex &&
@@ -1236,8 +1237,12 @@ namespace Mahjong.Unity.Table
                 key += "|" + candidate.Slot.ToString(System.Globalization.CultureInfo.InvariantCulture)
                     + "/" + candidate.SlotIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
                     + "/" + ((int)candidate.SlotKind).ToString(System.Globalization.CultureInfo.InvariantCulture)
-                    + "/" + (candidate.TileId.HasValue ? candidate.TileId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "-");
+                      + "/" + (candidate.TileId.HasValue ? candidate.TileId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "-")
+                      + "/" + candidate.CandidateId;
             }
+
+            key += "|hand:" + Join(beam.SelectableHandTileIds) + "|drawn:" +
+                   (beam.DrawnTileId.HasValue ? beam.DrawnTileId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "-");
 
             return key;
         }

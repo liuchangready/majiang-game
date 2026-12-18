@@ -280,6 +280,20 @@ namespace Mahjong.LocalHost
         internal string TicketValueForRoom => _roomTicket?.Value ?? string.Empty;
         internal bool IsSessionOpenForRoom { get { lock (_gate) return _sessionOpen; } }
 
+        internal bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+            ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out LocalWallPositionView? positions)
+        {
+            positions = null;
+            lock (_gate)
+            {
+                if (!_options.RevealLocalWallPositions || _disposed || !_sessionOpen || _role != LocalViewerRole.Player ||
+                    _seat != seat || _bindingEpoch != bindingEpoch || !string.Equals(_sessionId, sessionId, StringComparison.Ordinal))
+                    return false;
+                return _options.WallPositionCache.TryGet(sessionId, roundId, seat, bindingEpoch, stateVersion,
+                    eventSeq, streamVersion, projectionSeq, out positions);
+            }
+        }
+
         private static RoundStateMachine RestoreRound(TableCheckpoint checkpoint)
         {
             try
@@ -401,6 +415,7 @@ namespace Mahjong.LocalHost
                     LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
                         discardRound, actingSeat, discardedTile, temporaryFuriten, riichiFuriten),
                 RevealMarkedTileLocations = options.RevealMarkedTileLocations,
+                RevealLocalWallPositions = options.RevealLocalWallPositions,
                 FuritenCommitted = snapshot =>
                 {
                     for (int seat = 0; seat < 4; seat++)
@@ -431,7 +446,7 @@ namespace Mahjong.LocalHost
 
             var streamOptions = new TableStreamOptions
             {
-                Encoder = new ContractsStreamFrameEncoder(new LocalStreamContractCodec()),
+                Encoder = new ContractsStreamFrameEncoder(new LocalStreamContractCodec(options.WallPositionCache)),
                 MaxQueuedFrames = 128,
                 TerminationSink = new DebugTerminationSink()
             };
@@ -571,6 +586,7 @@ namespace Mahjong.LocalHost
             lock (_gate)
             {
                 _sessionOpen = false;
+                _options.WallPositionCache.Remove(_sessionId);
                 _streamGeneration++;
                 _outbound.Fail(new TableChannelClosedException(ProtocolErrorCode.LocalClosed, false));
                 _pendingSyncCorrelation = null;
@@ -586,6 +602,7 @@ namespace Mahjong.LocalHost
             lock (_gate)
             {
                 _sessionOpen = false;
+                _options.WallPositionCache.Remove(_sessionId);
                 _streamGeneration++;
                 _outbound.Fail(new TableChannelClosedException(ProtocolErrorCode.LocalClosed, false));
                 _pendingSyncCorrelation = null;
@@ -1058,6 +1075,7 @@ namespace Mahjong.LocalHost
         {
             TableStreamContractFrame contract = frame.Contract ??
                 throw new InvalidOperationException("The local loopback stream has no contract projection.");
+            _options.WallPositionCache.Capture(contract);
             bool spectator = _role == LocalViewerRole.Spectator;
             var response = new SyncResponse
             {
@@ -1089,6 +1107,7 @@ namespace Mahjong.LocalHost
         {
             TableStreamContractFrame contract = frame.Contract ??
                 throw new InvalidOperationException("The local loopback stream has no contract projection.");
+            _options.WallPositionCache.Capture(contract);
             return new Envelope
             {
                 ProtocolMajor = ProtocolConstants.Major,
@@ -3030,6 +3049,9 @@ namespace Mahjong.LocalHost
     internal sealed class LocalStreamContractCodec : ITableStreamContractCodec
     {
         public static Exception? LastEncodeException;
+        private readonly LocalWallPositionCache _wallCache;
+
+        public LocalStreamContractCodec(LocalWallPositionCache wallCache) { _wallCache = wallCache; }
 
         public byte[] Encode(TableStreamContractFrame frame)
         {
@@ -3073,6 +3095,8 @@ namespace Mahjong.LocalHost
                         "The local codec could not decode its own output: " + decoded.ErrorCode,
                         decoded.ErrorCode);
                 }
+
+                _wallCache.Capture(frame);
 
                 return bytes;
             }

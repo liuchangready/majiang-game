@@ -85,7 +85,7 @@ namespace Mahjong.Unity.App
             // real menu route instead of the window manager.
             for (int i = 0; i < args.Length; i++)
             {
-                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle" || args[i] == "-g2-local-lite-ai-smoke" || args[i] == "-g2-local-lite-v3-round-smoke" || args[i] == "-g2-local-lite-v3-phase3-smoke" || args[i] == "-g2-local-lite-v3-phase4-smoke")
+                    if (args[i] == "-smoke-test" || args[i] == "-smoke-localhost" || args[i] == "-g2-local-lite-lifecycle" || args[i] == "-g2-local-lite-ai-smoke" || args[i] == "-g2-local-lite-v3-round-smoke" || args[i] == "-g2-local-lite-v3-phase3-smoke" || args[i] == "-g2-local-lite-v3-phase4-smoke" || args[i] == "-g2-local-lite-v3-phase5-smoke")
                 {
                     Application.runInBackground = true;
                     _smokeInputOverride = true;
@@ -153,6 +153,11 @@ namespace Mahjong.Unity.App
                     {
                         string dir = args[i + 1];
                         StartCoroutine(RunLocalLiteV3Phase3SmokeSequence(dir));
+                        break;
+                    }
+                    if (args[i] == "-g2-local-lite-v3-phase5-smoke" && i + 1 < args.Length)
+                    {
+                        StartCoroutine(RunLocalLiteV3Phase3SmokeSequence(args[i + 1], true));
                         break;
                     }
                     if (args[i] == "-g2-local-lite-v3-phase4-smoke" && i + 1 < args.Length)
@@ -282,9 +287,11 @@ namespace Mahjong.Unity.App
             public string[] settlementSummaries = Array.Empty<string>();
             public string[] confirmedActions = Array.Empty<string>();
             public string[] screenshots = Array.Empty<string>();
+            public bool phase5WallOpened, phase5PageTurned, phase5Armed, phase5Offer, phase5Selected, phase5Applied;
+            public bool phase5FontCoverage, phase5NoOverlap;
         }
 
-        private IEnumerator RunLocalLiteV3Phase3SmokeSequence(string evidenceDir)
+        private IEnumerator RunLocalLiteV3Phase3SmokeSequence(string evidenceDir, bool phase5 = false)
         {
             Directory.CreateDirectory(evidenceDir);
             var result = new V3Phase3SmokeResult();
@@ -370,6 +377,12 @@ namespace Mahjong.Unity.App
 
                 string thisRoundId = presenter.LatestView!.Identity.RoundId;
                 roundIds.Add(thisRoundId);
+                if (phase5 && targetRound == 1)
+                {
+                    var phase5Failure = new string[1];
+                    yield return RunPhase5RealBeam(app!, presenter, v3, evidenceDir, result, phase5Failure);
+                    if (!string.IsNullOrEmpty(phase5Failure[0])) { failure = phase5Failure[0]; break; }
+                }
                 if (targetRound == 2)
                 {
                     result.nextRoundStateCleared = !string.Equals(roundIds[0], thisRoundId, StringComparison.Ordinal) &&
@@ -848,6 +861,115 @@ namespace Mahjong.Unity.App
             else
                 Debug.LogError("LOCAL_LITE_V3_PHASE3_SMOKE_FAILED: " + failure);
             Application.Quit(result.status == "PASS" ? 0 : 1);
+        }
+
+        private IEnumerator RunPhase5RealBeam(AppRoot app, TablePresenter presenter, V3TableView v3,
+            string evidenceDir, V3Phase3SmokeResult result, string[] failure)
+        {
+            var entry = v3.transform.Find("V3WallToggle")?.gameObject;
+            if (entry == null || !TryRaycastAndClick(entry, out failure[0])) yield break;
+            result.phase5WallOpened = v3.IsWallOpen;
+            yield return null;
+            result.phase5NoOverlap = presenter.WallStatusOverlaysSuppressed;
+            var required = Resources.Load<TextAsset>("V3/phase5-wall-font-characters");
+            string glyphs = required != null ? required.text.Replace("\n", "").Replace("\r", "") : string.Empty;
+            for (uint i = 0; i < 136; i++) glyphs += TileTextHelper.FormatTile(i);
+            foreach (var kind in new[] { PlayerBeamSwapSlotKind.Wall, PlayerBeamSwapSlotKind.DeadWall, PlayerBeamSwapSlotKind.Replacement })
+                glyphs += TileTextHelper.FormatBeamSwapSlotKind(kind, 135);
+            result.phase5FontCoverage = required != null && v3.HasWallFontCharacters(glyphs);
+            if (!result.phase5NoOverlap || !result.phase5FontCoverage) { failure[0] = "PHASE5_FONT_OR_OVERLAY_INVALID"; yield break; }
+            yield return new WaitForEndOfFrame();
+            CaptureFrame(Path.Combine(evidenceDir, "phase5-wall-ordinary.png"));
+            var next = v3.transform.Find("V3WallPanel/WallNext")?.GetComponent<Button>();
+            var page = v3.transform.Find("V3WallPanel/WallPage")?.gameObject;
+            string previousPage = page != null ? ReadUiLabelText(page) : string.Empty;
+            if (next != null && next.interactable && page != null)
+                result.phase5PageTurned = TryRaycastAndClick(next.gameObject, out failure[0]) &&
+                    !string.Equals(previousPage, ReadUiLabelText(page), StringComparison.Ordinal);
+            else { failure[0] = "PHASE5_PAGE_NOT_AVAILABLE"; yield break; }
+            if (!result.phase5PageTurned) { if (failure[0].Length == 0) failure[0] = "PHASE5_PAGE_NOT_CHANGED"; yield break; }
+            yield return new WaitForEndOfFrame();
+            CaptureFrame(Path.Combine(evidenceDir, "phase5-wall-paged.png"));
+            if (!TryRaycastAndClick(entry, out failure[0])) yield break;
+            var arm = GameObject.Find("BeamSwapButton");
+            if (arm == null || !TryRaycastAndClick(arm, out failure[0])) { if (failure[0].Length == 0) failure[0] = "PHASE5_ARM_MISSING"; yield break; }
+            float deadline = Time.realtimeSinceStartup + 15f;
+            while (Time.realtimeSinceStartup < deadline && (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.BeamSwap || presenter.InteractionState.Pending != null)) yield return null;
+            result.phase5Armed = presenter.LatestView?.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap;
+            if (!result.phase5Armed) { failure[0] = "PHASE5_ARM_NOT_CONFIRMED"; yield break; }
+            var own = presenter.LatestView!.Own!;
+            var displayed = new List<uint>();
+            PlayerTableV3Mapper.BuildDisplayedClosedTiles(own, presenter.IsHandSortEnabled, displayed);
+            int discard = -1;
+            for (int i = 0; i < displayed.Count && discard < 0; i++)
+                foreach (var c in own.Decision!.Candidates)
+                    if (c.Action == PlayerActionKind.DiscardTile && c.TileIds.Count > 0 && c.TileIds[0] == displayed[i]) { discard = i; break; }
+            if (discard < 0 && own.DrawnTileId.HasValue) discard = displayed.Count;
+            GameObject? hand = discard >= 0 ? v3.GetOwnSlotObject(discard) : null;
+            if (hand == null || !TryRaycastAndClick(hand, out failure[0])) { if (failure[0].Length == 0) failure[0] = "PHASE5_DISCARD_MISSING"; yield break; }
+            yield return null;
+            if (!TryRaycastAndClick(hand, out failure[0])) yield break;
+            string acted = string.Empty;
+            deadline = Time.realtimeSinceStartup + 60f;
+            while (Time.realtimeSinceStartup < deadline && presenter.LatestView?.Own?.Cheat?.BeamSwap == null)
+            {
+                var view = presenter.LatestView;
+                if (view?.Board.Phase == PlayerGamePhase.RoundEnd) { failure[0] = "PHASE5_ROUND_ENDED_BEFORE_OFFER"; yield break; }
+                var decision = view?.Own?.Decision;
+                if (decision != null && presenter.InteractionState.Pending == null && decision.DecisionId != acted)
+                {
+                    string? name = null;
+                    foreach (var c in decision.Candidates)
+                        if (c.Action == PlayerActionKind.DrawTile) { name = "DiscardButton"; break; }
+                        else if (c.Action == PlayerActionKind.Pass) name = "PassButton";
+                    GameObject? button = name != null ? GameObject.Find(name) : null;
+                    if (button != null && button.GetComponent<Button>().interactable)
+                    { if (TryRaycastAndClick(button, out _)) acted = decision.DecisionId; }
+                }
+                yield return null;
+            }
+            var offer = presenter.LatestView?.Own?.Cheat?.BeamSwap;
+            result.phase5Offer = offer != null && presenter.LatestView?.Own?.LocalWallPositions != null && v3.IsWallOpen;
+            if (!result.phase5Offer || offer == null) { failure[0] = "PHASE5_OFFER_NOT_POSITIONED"; yield break; }
+            displayed.Clear();
+            PlayerTableV3Mapper.BuildDisplayedClosedTiles(presenter.LatestView!.Own!, presenter.IsHandSortEnabled, displayed);
+            int selectedHand = -1;
+            for (int i = 0; i < displayed.Count && selectedHand < 0; i++)
+                foreach (uint allowed in offer.SelectableHandTileIds) if (allowed == displayed[i]) { selectedHand = i; break; }
+            hand = selectedHand >= 0 ? v3.GetOwnSlotObject(selectedHand) : null;
+            if (hand == null || !TryRaycastAndClick(hand, out failure[0])) { if (failure[0].Length == 0) failure[0] = "PHASE5_HAND_MISSING"; yield break; }
+            yield return null;
+            V3WallSlot? target = null;
+            foreach (var candidate in v3.CurrentState!.WallSlots)
+                if (candidate.Selectable && candidate.CandidateId == offer.Candidates[0].CandidateId) { target = candidate; break; }
+            string targetName = target == null ? string.Empty : target.Kind == 1 ? "WallCell_" + (target.Column * 4 + target.Row) : "WallSpecial_" + (target.Kind == 2 ? target.Index : 14 + target.Index);
+            GameObject? targetGo = target == null ? null : v3.transform.Find("V3WallPanel/" + targetName)?.gameObject;
+            if (targetGo == null || !TryRaycastAndClick(targetGo, out failure[0])) { if (failure[0].Length == 0) failure[0] = "PHASE5_TARGET_MISSING"; yield break; }
+            result.phase5Selected = false;
+            foreach (var slot in v3.CurrentState!.WallSlots)
+                if (slot.Kind == target!.Kind && slot.Index == target.Index && slot.CandidateId == target.CandidateId && slot.Selected)
+                { result.phase5Selected = true; break; }
+            if (!result.phase5Selected) { failure[0] = "PHASE5_SELECTION_NOT_REFLECTED"; yield break; }
+            result.phase5NoOverlap = result.phase5NoOverlap && presenter.WallStatusOverlaysSuppressed;
+            if (!result.phase5NoOverlap) { failure[0] = "PHASE5_OFFER_OVERLAP"; yield break; }
+            yield return new WaitForEndOfFrame();
+            CaptureFrame(Path.Combine(evidenceDir, "phase5-real-beam-selected.png"));
+            SessionCoordinator? coordinator = app.Composition.SessionCoordinator;
+            if (coordinator == null) { failure[0] = "PHASE5_COORDINATOR_MISSING"; yield break; }
+            bool applied = false;
+            void OnBeamReceipt(object? sender, TableReceiptResolvedEventArgs e)
+            { if (e.Command.Kind == CommandKind.SubmitBeamSwapChoice && e.Resolution.ReceiptStatus == ReceiptStatus.Applied) applied = true; }
+            coordinator.ReceiptResolved += OnBeamReceipt;
+            var confirm = v3.transform.Find("V3WallPanel/WallConfirm")?.gameObject;
+            if (confirm == null || !TryRaycastAndClick(confirm, out failure[0]))
+            { coordinator.ReceiptResolved -= OnBeamReceipt; if (failure[0].Length == 0) failure[0] = "PHASE5_CONFIRM_MISSING"; yield break; }
+            deadline = Time.realtimeSinceStartup + 15f;
+            while (Time.realtimeSinceStartup < deadline && (!applied || presenter.LatestView?.Own?.Cheat?.BeamSwap != null)) yield return null;
+            coordinator.ReceiptResolved -= OnBeamReceipt;
+            result.phase5Applied = applied && presenter.LatestView?.Own?.Cheat?.BeamSwap == null;
+            if (!result.phase5Applied) { failure[0] = "PHASE5_RECEIPT_OR_PROJECTION_MISSING"; yield break; }
+            yield return new WaitForEndOfFrame();
+            CaptureFrame(Path.Combine(evidenceDir, "phase5-real-beam-resolved.png"));
         }
 
         [Serializable]

@@ -380,6 +380,8 @@ namespace Mahjong.TableRuntime
 
         internal bool RevealMarkedTileLocations { get; set; }
 
+        internal bool RevealLocalWallPositions { get; set; }
+
         public IReadOnlyList<ClockView> Clocks => _clocks;
 
         public IReadOnlyList<TableSeatPublicFacts> PublicFacts => _publicFacts;
