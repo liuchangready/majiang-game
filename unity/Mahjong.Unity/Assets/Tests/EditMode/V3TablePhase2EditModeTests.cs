@@ -14,6 +14,240 @@ namespace Mahjong.Unity.Tests.EditMode
     [TestFixture]
     public sealed class V3TablePhase2EditModeTests
     {
+        [TestCase(1, false)] [TestCase(2, false)] [TestCase(3, false)]
+        [TestCase(1, true)] [TestCase(2, true)] [TestCase(3, true)]
+        public void PublicDrawUsesTheCompleteStaticAnonymousMeshAtHandoff(int seat, bool perspective)
+        {
+            var sg = new GameObject("StaticBack", typeof(RectTransform), typeof(CanvasRenderer));
+            var mg = new GameObject("MovingBack", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var table = sg.AddComponent<V3TableGraphic>(); var moving = mg.AddComponent<V3TableGraphic>();
+                table.rectTransform.sizeDelta = moving.rectTransform.sizeDelta = new Vector2(1080, 600);
+                table.Perspective = moving.Perspective = perspective;
+                table.InitTextureForTest(texture); moving.InitTextureForTest(texture);
+                table.Model.Public[seat].Count = 1; table.Model.Public[seat].SplitDraw = true;
+                moving.Model = table.Model;
+                Assert.IsTrue(table.TryOpponentDrawFace(seat, out V3MotionPose end));
+                V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X + 18, p.Y - 18);
+                var start = new V3MotionPose(Shift(end.A), Shift(end.B), Shift(end.C), Shift(end.D),
+                    Shift(end.TopA), Shift(end.TopB), Shift(end.BottomC), Shift(end.BottomD), Shift(end.DepthA), Shift(end.DepthB));
+                var draw = new V3PublicDrawMotion(seat, start, end, 0, 120);
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("MotionLayer", flags)!.SetValue(moving, true);
+                typeof(V3TableGraphic).GetField("PublicDraw", flags)!.SetValue(moving, draw);
+                typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, 119L);
+                using var full = new VertexHelper(); using var hidden = new VertexHelper(); using var flight = new VertexHelper();
+                PopulateMethod.Invoke(table, new object[] { full });
+                typeof(V3TableGraphic).GetField("PublicDraw", flags)!.SetValue(table, draw);
+                PopulateMethod.Invoke(table, new object[] { hidden }); PopulateMethod.Invoke(moving, new object[] { flight });
+                Assert.Greater(flight.currentVertCount, 30, "Cap, sides, motif and shadow must use the complete mesh.");
+                Assert.AreEqual(1, moving.LastMotionTileCount);
+                Assert.AreEqual(flight.currentVertCount, full.currentVertCount - hidden.currentVertCount);
+                var x = new UIVertex(); var y = new UIVertex(); bool matched = false;
+                for (int startIndex = 0; startIndex + flight.currentVertCount <= full.currentVertCount && !matched; startIndex++)
+                {
+                    matched = true;
+                    for (int i = 0; i < flight.currentVertCount; i++)
+                    {
+                        full.PopulateUIVertex(ref x, startIndex + i); flight.PopulateUIVertex(ref y, i);
+                        if (Vector2.Distance(x.position, y.position) > 1f || !x.color.Equals(y.color) || x.uv0 != y.uv0)
+                        { matched = false; break; }
+                    }
+                }
+                Assert.IsTrue(matched, "Every dynamic vertex, including edges and shadow, must match the static handoff.");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(sg); UnityEngine.Object.DestroyImmediate(mg); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+
+        [Test]
+        public void MarkedDrawUsesMovingOutlineForRealHitTests()
+        {
+            var go = new GameObject("MovingHit", typeof(RectTransform), typeof(CanvasRenderer));
+            try
+            {
+                var graphic = go.AddComponent<V3TableGraphic>(); graphic.rectTransform.sizeDelta = new Vector2(1080, 600);
+                graphic.Model.Hand.Add(1); graphic.Model.Drawn = 3; graphic.Model.DrawnMarked = true;
+                Assert.IsTrue(graphic.TryOwnDrawFace(out V3MotionPose end));
+                V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X + 20, p.Y - 20);
+                var start = new V3MotionPose(Shift(end.A), Shift(end.B), Shift(end.C), Shift(end.D),
+                    Shift(end.TopA), Shift(end.TopB), Shift(end.BottomC), Shift(end.BottomD), Shift(end.DepthA), Shift(end.DepthB));
+                var scheduler = new V3MotionScheduler();
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(12, 0, 1, 0, start, end, 140, 1, 3, true, V3MotionKind.Draw, true), 0));
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(graphic, scheduler);
+                typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(graphic, 70L);
+                Assert.IsTrue(graphic.TryGetOwnTileTableRect(1, out Rect rect));
+                Rect r = graphic.rectTransform.rect;
+                Vector2 Screen(Vector2 p) => RectTransformUtility.WorldToScreenPoint(null, graphic.rectTransform.TransformPoint(
+                    new Vector2(r.xMin + p.x * r.width / 1080f, r.yMax - p.y * r.height / 600f)));
+                Assert.IsTrue(graphic.IsPointInsideOwnTileScreenPoint(1, Screen(new Vector2(rect.xMax - 2, rect.yMin + 10)), null));
+                Assert.IsFalse(graphic.IsPointInsideOwnTileScreenPoint(1, Screen(new Vector2(rect.xMin + 15, rect.yMax + 5)), null));
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); }
+        }
+        [TestCase(1)] [TestCase(2)] [TestCase(3)]
+        public void OpponentDrawOriginRequiresAVisibleSplitSlot(int seat)
+        {
+            var go = new GameObject("OpponentDrawOrigin", typeof(RectTransform), typeof(CanvasRenderer));
+            try
+            {
+                var graphic = go.AddComponent<V3TableGraphic>();
+                graphic.Model.Public[seat].Count = 14;
+                Assert.IsFalse(graphic.TryOpponentDrawFace(seat, out _));
+                graphic.Model.Public[seat].SplitDraw = true;
+                Assert.IsTrue(graphic.TryOpponentDrawFace(seat, out V3MotionPose pose));
+                Assert.Greater(Vector2.Distance(new Vector2(pose.A.X, pose.A.Y), new Vector2(pose.C.X, pose.C.Y)), 1f);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); }
+        }
+
+        [TestCase(1, false, .6f, 7)] [TestCase(2, false, 1.5f, 13)] [TestCase(3, false, .6f, 19)]
+        [TestCase(1, true, 1.5f, 24)] [TestCase(2, true, .6f, 7)] [TestCase(3, true, 1.5f, 13)]
+        public void OpponentDiscardMeshHasOneOwnerAndLandsAtTheStaticSlot(int seat, bool perspective, float scale, int count)
+        {
+            var sGo = new GameObject("OpponentStatic", typeof(RectTransform), typeof(CanvasRenderer));
+            var mGo = new GameObject("OpponentMoving", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var table = sGo.AddComponent<V3TableGraphic>(); var moving = mGo.AddComponent<V3TableGraphic>();
+                table.rectTransform.sizeDelta = moving.rectTransform.sizeDelta = new Vector2(1080, 600);
+                table.InitTextureForTest(texture); moving.InitTextureForTest(texture); table.Perspective = perspective;
+                table.Model.Skin.scales[seat + 4] = scale;
+                for (int i = 0; i < count; i++) table.Model.Public[seat].River.Add(i == count - 1 ? 3 : 0);
+                Assert.IsTrue(table.TryRiverFace(seat, count - 1, out V3MotionPose end));
+                using var finalMesh = new VertexHelper(); PopulateMethod.Invoke(table, new object[] { finalMesh });
+                var finalGlyph = ExtractGlyphQuads(finalMesh, 3, table.Model.Skin.face);
+                Assert.AreEqual(1, finalGlyph.Count);
+                V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X + 40f, p.Y - 30f);
+                var start = new V3MotionPose(Shift(end.A), Shift(end.B), Shift(end.C), Shift(end.D),
+                    Shift(end.TopA), Shift(end.TopB), Shift(end.BottomC), Shift(end.BottomD), Shift(end.DepthA), Shift(end.DepthB));
+                var scheduler = new V3MotionScheduler();
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(12, seat, 1, 0, start, end, 180, count - 1, 3), 0));
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(table, scheduler);
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                typeof(V3TableGraphic).GetField("MotionLayer", flags)!.SetValue(moving, true); moving.Model = table.Model;
+                foreach (long time in new long[] { 0, 90, 179, 180 })
+                {
+                    scheduler.Advance(time); typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, time);
+                    using var s = new VertexHelper(); using var m = new VertexHelper();
+                    PopulateMethod.Invoke(table, new object[] { s }); PopulateMethod.Invoke(moving, new object[] { m });
+                    var still = ExtractGlyphQuads(s, 3, table.Model.Skin.face);
+                    var flight = ExtractGlyphQuads(m, 3, table.Model.Skin.face);
+                    Assert.AreEqual(time < 180 ? 0 : 1, still.Count);
+                    Assert.AreEqual(time < 180 ? 1 : 0, flight.Count);
+                    if (time == 179)
+                        for (int i = 0; i < 4; i++) Assert.LessOrEqual(Vector2.Distance(flight[0][i].position, finalGlyph[0][i].position), 1f);
+                }
+            }
+            finally { UnityEngine.Object.DestroyImmediate(sGo); UnityEngine.Object.DestroyImmediate(mGo); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+        [Test]
+        public void SelectionSamplingUsesTheSameIntermediateOutlineForDrawingAndHitTesting()
+        {
+            var go = new GameObject("SelectionGeometry", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var graphic = go.AddComponent<V3TableGraphic>();
+                graphic.rectTransform.sizeDelta = new Vector2(1080, 600);
+                graphic.InitTextureForTest(texture);
+                graphic.Model.Hand.Add(3); graphic.Model.Selected = 0;
+                var selection = new V3SelectionMotion(); selection.Retarget(0, 25, 1000, 90);
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("SelectionMotion", flags)!.SetValue(graphic, selection);
+                typeof(V3TableGraphic).GetField("SelectionNow", flags)!.SetValue(graphic, 1045L);
+                Assert.IsTrue(graphic.TryGetOwnTileTableRect(0, out Rect middle));
+                Assert.AreEqual(V3TableGraphic.OwnHandBaseY - 12.5f, middle.yMin, .01f);
+                using var mesh = new VertexHelper(); PopulateMethod.Invoke(graphic, new object[] { mesh });
+                Assert.AreEqual(1, ExtractGlyphQuads(mesh, 3, graphic.Model.Skin.face).Count);
+                selection.Retarget(-1, 25, 1045, 90);
+                Assert.IsTrue(graphic.TryGetOwnTileTableRect(0, out Rect unchanged));
+                Assert.AreEqual(middle.yMin, unchanged.yMin, .001f);
+                typeof(V3TableGraphic).GetField("SelectionNow", flags)!.SetValue(graphic, 1135L);
+                Assert.IsTrue(graphic.TryGetOwnTileTableRect(0, out Rect returned));
+                Assert.AreEqual(V3TableGraphic.OwnHandBaseY, returned.yMin, .01f);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+        private static System.Collections.IEnumerable RiverPoseCases()
+        {
+            for (int seat = 0; seat < 4; seat++)
+                foreach (bool perspective in new[] { false, true })
+                    foreach (int count in new[] { 6, 7, 12, 13, 18, 19, 24 })
+                        foreach (float scale in new[] { .6f, 1.5f })
+                            yield return new TestCaseData(seat, perspective, count, scale);
+        }
+
+        [TestCaseSource(nameof(RiverPoseCases))]
+        public void RiverPoseUsesTheSameProjectedSlotAsStaticMesh(int seat, bool perspective, int count, float scale)
+        {
+            var go = new GameObject("RiverPose", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var table = go.AddComponent<V3TableGraphic>();
+                table.rectTransform.sizeDelta = new Vector2(1080, 600);
+                table.InitTextureForTest(texture); table.Perspective = perspective;
+                table.Model.Skin.scales[seat + 4] = scale;
+                for (int i = 0; i < count; i++) table.Model.Public[seat].River.Add(i == count - 1 ? 3 : 0);
+                Assert.IsTrue(table.TryRiverFace(seat, count - 1, out var pose));
+                using var mesh = new VertexHelper(); PopulateMethod.Invoke(table, new object[] { mesh });
+                var quads = ExtractGlyphQuads(mesh, 3, table.Model.Skin.face);
+                Assert.AreEqual(1, quads.Count);
+                var center = new Vector2((pose.A.X + pose.B.X + pose.C.X + pose.D.X) / 4f,
+                    (pose.A.Y + pose.B.Y + pose.C.Y + pose.D.Y) / 4f);
+                var corners = new[] { pose.A, pose.B, pose.C, pose.D };
+                for (int i = 0; i < 4; i++)
+                {
+                    Vector2 p = Vector2.Lerp(center, new Vector2(corners[i].X, corners[i].Y), .89f);
+                    var expected = new Vector2(table.rectTransform.rect.xMin + p.x, table.rectTransform.rect.yMax - p.y);
+                    Assert.LessOrEqual(Vector2.Distance(expected, quads[0][i].position), 1f);
+                }
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); UnityEngine.Object.DestroyImmediate(texture); }
+        }
+        [Test]
+        public void HandReorderOwnsItsEntityUntilHandoff()
+        {
+            var staticGo = new GameObject("HandStatic", typeof(RectTransform), typeof(CanvasRenderer));
+            var dynamicGo = new GameObject("HandMoving", typeof(RectTransform), typeof(CanvasRenderer));
+            var texture = new Texture2D(1, 1);
+            try
+            {
+                var table = staticGo.AddComponent<V3TableGraphic>();
+                var moving = dynamicGo.AddComponent<V3TableGraphic>();
+                table.rectTransform.sizeDelta = moving.rectTransform.sizeDelta = new Vector2(1080, 600);
+                table.InitTextureForTest(texture); moving.InitTextureForTest(texture);
+                table.Model.Hand.Add(0); table.Model.Hand.Add(3); table.Model.Hand.Add(0);
+                Assert.IsTrue(table.TryOwnSlotFace(0, out var start));
+                Assert.IsTrue(table.TryOwnSlotFace(1, out var end));
+                table.Model.Public[0].River.Add(2);
+                Assert.IsTrue(table.TryOwnRiverFace(0, out var river));
+                var scheduler = new V3MotionScheduler();
+                Assert.IsTrue(scheduler.TryAdd(new V3MotionPlan(8, 0, 1, 0, start, river, face: 2), 0));
+                Assert.IsTrue(scheduler.TryAddCompanion(new V3MotionPlan(12, 0, 1, 0, start, end, 250, 1, 3,
+                    kind: V3MotionKind.HandReorder), 0));
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(table, scheduler);
+                typeof(V3TableGraphic).GetField("Motions", flags)!.SetValue(moving, scheduler);
+                typeof(V3TableGraphic).GetField("MotionLayer", flags)!.SetValue(moving, true);
+                moving.Model = table.Model;
+                foreach (long time in new long[] { 0, 80, 165, 249, 250 })
+                {
+                    scheduler.Advance(time);
+                    typeof(V3TableGraphic).GetField("MotionNow", flags)!.SetValue(moving, time);
+                    using var s = new VertexHelper(); using var m = new VertexHelper();
+                    PopulateMethod.Invoke(table, new object[] { s }); PopulateMethod.Invoke(moving, new object[] { m });
+                    Assert.AreEqual(time < 250 ? 0 : 1, ExtractGlyphQuads(s, 3, table.Model.Skin.face).Count);
+                    Assert.AreEqual(time < 250 ? 1 : 0, ExtractGlyphQuads(m, 3, table.Model.Skin.face).Count);
+                }
+            }
+            finally { UnityEngine.Object.DestroyImmediate(staticGo); UnityEngine.Object.DestroyImmediate(dynamicGo); UnityEngine.Object.DestroyImmediate(texture); }
+        }
         private static List<UIVertex[]> ExtractGlyphQuads(VertexHelper mesh, int face, int style)
         {
             Rect uv = V3FaceSheet.UV(face, style); var found = new List<UIVertex[]>(); var vertex = new UIVertex();
@@ -1025,6 +1259,17 @@ namespace Mahjong.Unity.Tests.EditMode
             // Contradictory AddedKan ([3] == CalledTileId) & missing CalledTileId must NOT guess [2].
             Assert.IsFalse(callMapped.Public[screenSeat3].Groups[2].Added, "Contradictory AddedKan order must not invent added tile.");
             Assert.IsFalse(callMapped.Public[screenSeat3].Groups[3].Added, "Missing CalledTileId must not guess added tile.");
+
+            var responseBoard = new PlayerBoardState(
+                true, PlayerGamePhase.ResponseWindow, 0, 0, 0, 0, 0, 1, 50,
+                new uint[] { 0u }, scores, new PlayerDiscardState(14u, 1, false, false), false, false, string.Empty,
+                Array.Empty<PlayerTableScore>(), Array.Empty<int>(), string.Empty);
+            var response = PlayerTableV3Mapper.Map(
+                new PlayerTableViewState(id0, TableConnectionState.Ready, responseBoard, callSeats, own0, Array.Empty<PlayerClockState>(), false, Array.Empty<string>()));
+            Assert.AreEqual(-1, response.CurrentTurnSeat, "A response window must not highlight the next player.");
+            Assert.AreEqual(0, response.LatestDiscardSeat);
+            Assert.AreEqual(0, response.LatestDiscardIndex);
+            Assert.IsFalse(response.Public[screenSeat1].IsCurrentTurn);
 
             // 2. Normal draw (LastDiscard != null, 11 tiles, currentSeat = 1) AND Rinshan draw override (LastDiscard == null, override = true)
             var boardAfterDraw = new PlayerBoardState(

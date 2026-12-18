@@ -253,13 +253,14 @@ namespace Mahjong.Unity.Table
             bool activeTurnAllowed = board.Phase != PlayerGamePhase.RoundEnd &&
                                      board.Phase != PlayerGamePhase.MatchEnd &&
                                      board.Phase != PlayerGamePhase.Unknown;
+            bool turnHighlightAllowed = activeTurnAllowed && board.Phase != PlayerGamePhase.ResponseWindow;
 
             state.RoundName = FormatRoundName(board.RoundWind, board.RoundNumber);
             state.Remaining = (int)board.WallRemaining;
             state.RiichiSticks = (int)board.RiichiSticks;
             state.Honba = (int)board.Honba;
             state.DealerSeat = MapAbsoluteSeatToRelative(ownSeat, board.DealerSeat);
-            state.CurrentTurnSeat = activeTurnAllowed ? MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat) : -1;
+            state.CurrentTurnSeat = turnHighlightAllowed ? MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat) : -1;
             if (board.Phase == PlayerGamePhase.Draw && board.CurrentSeat >= 0 && board.CurrentSeat < 4)
             {
                 string[] seatNames = { "本家", "上家", "对家", "下家" };
@@ -303,7 +304,7 @@ namespace Mahjong.Unity.Table
                 V3PublicSeat target = state.Public[screenSeat];
                 target.Wind = ComputeSeatWind(absSeat, board.DealerSeat);
                 target.IsDealer = absSeat == board.DealerSeat;
-                target.IsCurrentTurn = activeTurnAllowed && absSeat == board.CurrentSeat;
+                target.IsCurrentTurn = turnHighlightAllowed && absSeat == board.CurrentSeat;
                 if (scoreBySeat.TryGetValue(absSeat, out long score))
                 {
                     // Board.Scores from the authoritative projection already includes any riichi deduction.
@@ -320,6 +321,12 @@ namespace Mahjong.Unity.Table
                     target.SplitDraw = ResolvePublicSplitDraw(view, board, seatState, absSeat, ownSeat, handCount, activeTurnAllowed, publicSeatSplitDrawOverrides);
 
                     MapDiscards(seatState.Discards, absSeat, markIndex, target);
+                    if (board.LastDiscard != null)
+                    {
+                        for (int i = 0; i < seatState.Discards.Count; i++)
+                            if (seatState.Discards[i].TileId == board.LastDiscard.TileId)
+                            { state.LatestDiscardSeat = screenSeat; state.LatestDiscardIndex = i; break; }
+                    }
                     MapMelds(seatState.Melds, absSeat, markIndex, target);
 
                     if (screenSeat >= 1 && screenSeat <= 3)

@@ -130,6 +130,8 @@ namespace Mahjong.Unity.UI.Prototype
         public int Honba;
         public int DealerSeat = -1;
         public int CurrentTurnSeat = -1;
+        public int LatestDiscardSeat = -1;
+        public int LatestDiscardIndex = -1;
         public readonly List<int> DoraIndicators = new List<int>(5);
         public readonly List<bool> DoraIndicatorsMarked = new List<bool>(5);
         public bool HasLocalWallPositions;

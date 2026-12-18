@@ -133,6 +133,13 @@ namespace Mahjong.Unity.Table
         private bool _riichiDeclarationMode;
         private readonly List<uint> _displayedClosedTiles = new List<uint>();
         private readonly bool?[] _publicSeatSplitDrawHints = new bool?[4];
+        private int _v3LatestDiscardSeat = -1;
+        private uint? _v3LatestDiscardTile;
+        private readonly Dictionary<Button, float> _responseFadeStarts = new Dictionary<Button, float>();
+        private readonly List<Button> _responseFadeFinished = new List<Button>();
+        private readonly List<(GameObject Ghost, float Started)> _responseFadeGhosts = new List<(GameObject, float)>();
+        private bool _responseFadeAllowed;
+        private bool _responseWasWindow;
         private bool _autoSortHand = true;
         private const string AutoSortHandPreferenceKey = "LocalLite.AutoSortHand";
         private string? _renderedDecisionExpiredDecisionId;
@@ -381,6 +388,7 @@ namespace Mahjong.Unity.Table
             }
 
             UpdateCountdown();
+            UpdateResponseFades();
             CheckDecisionExpirationTransition();
             UpdateCheatOfferExpirations();
             UpdateAnimationBanner();
@@ -1186,27 +1194,42 @@ namespace Mahjong.Unity.Table
                 return; // Dropped by model fence
             }
 
-            if (isBaselineTransition) _v3TableView?.ResetMotionContext();
-
-            if (_v3TableView?.ActiveMotionTileId is uint movingTile)
+            if (isBaselineTransition)
             {
-                int movingIndex = _v3TableView.ActiveMotionRiverIndex;
-                PlayerSeatState? ownRiver = nextView.Seat(nextView.Identity.Seat);
+                _v3TableView?.ResetMotionContext(); ClearResponseFades();
+                _v3LatestDiscardSeat = -1; _v3LatestDiscardTile = null;
+            }
+
+            bool decisionPreemptedMotion = _v3TableView?.HasActiveMotion == true && nextView.Own?.Decision != null;
+            if (_v3TableView?.HasActiveMotion == true)
+            {
                 if (isBaselineTransition || authorizationLost || nextView.Own?.Decision != null ||
                     nextView.Paused || nextView.Own?.Control == null || nextView.Own.Control.ControlledByComputer ||
                     prevView?.Identity.OwnerEpoch != nextView.Identity.OwnerEpoch ||
                     prevView?.Identity.ConnectionEpoch != nextView.Identity.ConnectionEpoch ||
-                    prevView?.Own?.Control?.ControlEpoch != nextView.Own.Control.ControlEpoch ||
-                    ownRiver == null || movingIndex < 0 || movingIndex >= ownRiver.Discards.Count ||
-                    ownRiver.Discards[movingIndex].TileId != movingTile)
+                    prevView?.Own?.Control?.ControlEpoch != nextView.Own.Control.ControlEpoch)
                     _v3TableView.FastForwardMotion();
                 else
                 {
-                    for (int i = 1; i < _v3TableView.ActiveMotionCount; i++)
+                    var activeHand = new List<uint>();
+                    if (nextView.Own != null)
+                    {
+                        PlayerTableV3Mapper.BuildDisplayedClosedTiles(nextView.Own, IsHandSortEnabled, activeHand);
+                        if (nextView.Own.DrawnTileId is uint activeDraw) activeHand.Add(activeDraw);
+                    }
+                    for (int i = 0; i < _v3TableView.ActiveMotionCount; i++)
                     {
                         V3MotionPlan track = _v3TableView.GetActiveMotion(i);
-                        if (track.ScreenSeat != 0 || track.RiverIndex >= ownRiver.Discards.Count ||
-                            ownRiver.Discards[track.RiverIndex].TileId != track.TileId)
+                        if (track.Kind == V3MotionKind.HandReorder || track.Kind == V3MotionKind.Draw)
+                        {
+                            if (track.RiverIndex >= activeHand.Count || activeHand[track.RiverIndex] != track.TileId)
+                            { _v3TableView.FastForwardMotion(); break; }
+                            continue;
+                        }
+                        int absoluteSeat = PlayerTableV3Mapper.MapRelativeSeatToAbsolute(nextView.Identity.Seat, track.ScreenSeat);
+                        PlayerSeatState? river = nextView.Seat(absoluteSeat);
+                        if (river == null || track.RiverIndex >= river.Discards.Count ||
+                            river.Discards[track.RiverIndex].TileId != track.TileId)
                         {
                             _v3TableView.FastForwardMotion();
                             break;
@@ -1216,31 +1239,123 @@ namespace Mahjong.Unity.Table
             }
 
             ConfirmedVisibleEvent? visualDiscard = null;
+            ConfirmedVisibleEvent? visualOpponentDiscard = null;
+            V3MotionPose? visualOpponentDrawStart = null;
+            ConfirmedVisibleEvent? visualDraw = null;
+            ConfirmedVisibleEvent? visualPublicDraw = null;
             V3MotionPose visualStart = default;
             bool visualMarked = false;
             bool visualDisabled = false;
+            var handMotionTiles = new List<uint>();
+            var handMotionStarts = new List<V3MotionPose>();
+            var handMotionMarked = new List<bool>();
+            var handMotionDisabled = new List<bool>();
+            bool CaptureConfirmedOwnDiscard(ConfirmedVisibleEvent candidate)
+            {
+                if (prevView?.Own == null || nextView.Own == null || _v3TableView == null || !candidate.TileId.HasValue)
+                    return false;
+                var oldSlots = new List<uint>();
+                var newSlots = new List<uint>();
+                PlayerTableV3Mapper.BuildDisplayedClosedTiles(prevView.Own, IsHandSortEnabled, oldSlots);
+                PlayerTableV3Mapper.BuildDisplayedClosedTiles(nextView.Own, IsHandSortEnabled, newSlots);
+                if (prevView.Own.DrawnTileId is uint oldDraw) oldSlots.Add(oldDraw);
+                if (nextView.Own.DrawnTileId is uint newDraw) newSlots.Add(newDraw);
+                if (!V3HandTransition.TryPair(oldSlots, newSlots, candidate.TileId.Value, out int sourceSlot, out int[] sources) ||
+                    !_v3TableView.TryCaptureOwnSlot(sourceSlot, out visualStart, out visualMarked, out visualDisabled)) return false;
+                for (int i = 0; i < sources.Length; i++)
+                {
+                    if (!_v3TableView.TryCaptureOwnSlot(sources[i], out V3MotionPose pose, out bool marked, out bool disabled))
+                    {
+                        handMotionTiles.Clear(); handMotionStarts.Clear(); handMotionMarked.Clear(); handMotionDisabled.Clear();
+                        return false;
+                    }
+                    handMotionTiles.Add(newSlots[i]); handMotionStarts.Add(pose);
+                    handMotionMarked.Add(marked); handMotionDisabled.Add(disabled);
+                }
+                return true;
+            }
             V3VisualSource visualSource = V3VisualDispatch.Select(applyOutcome.Accepted, isBaselineTransition,
                 hasTypedIncremental, acceptedNewVisualEvents, acceptedNewDifference);
+            if (prevView != null && !decisionPreemptedMotion && !nextView.Paused && IsV3TableActive && !AnimationsSuspended && _v3TableView != null)
+            {
+                if (visualSource == V3VisualSource.TypedEvents && _lastVisibleEventMapping != null)
+                {
+                    visualDraw = V3ConfirmedDiscard.FindOwnDraw(prevView, nextView, _lastVisibleEventMapping.AnimatedEvents);
+                    if (visualDraw == null && nextView.Own?.Decision == null)
+                        visualPublicDraw = V3ConfirmedDiscard.FindPublicDraw(prevView, nextView, _lastVisibleEventMapping.AnimatedEvents);
+                }
+                else if (visualSource == V3VisualSource.Difference && nextView.Own?.DrawnTileId is uint newTile &&
+                    nextView.Identity.EventSeq > prevView.Identity.EventSeq)
+                {
+                    var draw = new ConfirmedVisibleEvent(nextView.Identity.EventSeq, 0, ConfirmedVisibleEventKind.TileDrawn,
+                        ConfirmedEventVisibility.Private, nextView.Identity.Seat, nextView.Identity.Seat, newTile);
+                    visualDraw = V3ConfirmedDiscard.FindOwnDraw(prevView, nextView, new[] { draw });
+                }
+            }
             if (visualSource == V3VisualSource.TypedEvents && prevView != null &&
-                nextView.Own?.Decision == null && !nextView.Paused && IsV3TableActive && !AnimationsSuspended &&
+                !nextView.Paused && IsV3TableActive && !AnimationsSuspended &&
                 _lastVisibleEventMapping != null && _v3TableView != null)
             {
                 visualDiscard = V3ConfirmedDiscard.Find(prevView, nextView, _lastVisibleEventMapping.AnimatedEvents);
-                if (visualDiscard != null && !_v3TableView.TryCaptureOwnDraw(out visualStart, out visualMarked, out visualDisabled))
+                if (visualDiscard != null && !CaptureConfirmedOwnDiscard(visualDiscard))
                     visualDiscard = null;
+                if (visualDiscard == null)
+                    visualOpponentDiscard = V3ConfirmedDiscard.FindOpponent(prevView, nextView, _lastVisibleEventMapping.AnimatedEvents);
             }
-            else if (visualSource == V3VisualSource.Difference && prevView?.Own?.DrawnTileId is uint drawn &&
-                     nextView.Identity.EventSeq > prevView.Identity.EventSeq && nextView.Own?.Decision == null && !nextView.Paused &&
+            else if (visualSource == V3VisualSource.Difference && prevView != null &&
+                     nextView.Identity.EventSeq > prevView.Identity.EventSeq && !nextView.Paused &&
                      IsV3TableActive && !AnimationsSuspended && _v3TableView != null)
             {
-                var difference = new ConfirmedVisibleEvent(nextView.Identity.EventSeq, 0,
-                    ConfirmedVisibleEventKind.TileDiscarded, ConfirmedEventVisibility.Public, -1,
-                    nextView.Identity.Seat, drawn);
-                visualDiscard = V3ConfirmedDiscard.Find(prevView, nextView, new[] { difference });
-                if (visualDiscard != null && !_v3TableView.TryCaptureOwnDraw(out visualStart, out visualMarked, out visualDisabled))
-                    visualDiscard = null;
+                PlayerSeatState? river = nextView.Seat(nextView.Identity.Seat);
+                if (river != null && river.Discards.Count > 0)
+                {
+                    uint discarded = river.Discards[river.Discards.Count - 1].TileId;
+                    var difference = new ConfirmedVisibleEvent(nextView.Identity.EventSeq, 0,
+                        ConfirmedVisibleEventKind.TileDiscarded, ConfirmedEventVisibility.Public, -1,
+                        nextView.Identity.Seat, discarded);
+                    visualDiscard = V3ConfirmedDiscard.Find(prevView, nextView, new[] { difference });
+                    if (visualDiscard != null && !CaptureConfirmedOwnDiscard(visualDiscard)) visualDiscard = null;
+                }
+                if (visualDiscard == null)
+                {
+                    var differences = new List<ConfirmedVisibleEvent>();
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        if (seat == nextView.Identity.Seat) continue;
+                        PlayerSeatState? prior = prevView.Seat(seat), updated = nextView.Seat(seat);
+                        if (prior != null && updated != null && updated.Discards.Count == prior.Discards.Count + 1)
+                            differences.Add(new ConfirmedVisibleEvent(nextView.Identity.EventSeq, 0,
+                                ConfirmedVisibleEventKind.TileDiscarded, ConfirmedEventVisibility.Public, -1,
+                                seat, updated.Discards[updated.Discards.Count - 1].TileId));
+                    }
+                    visualOpponentDiscard = V3ConfirmedDiscard.FindOpponent(prevView, nextView, differences);
+                }
             }
 
+            ConfirmedVisibleEvent? latestDiscard = visualDiscard ?? visualOpponentDiscard;
+            if (latestDiscard != null)
+            {
+                _v3LatestDiscardSeat = latestDiscard.Seat;
+                _v3LatestDiscardTile = latestDiscard.TileId;
+            }
+            else if (prevView != null && visualSource != V3VisualSource.None)
+            {
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    PlayerSeatState? oldRiver = prevView.Seat(seat), newRiver = nextView.Seat(seat);
+                    if (oldRiver != null && newRiver != null && oldRiver.Discards.Count != newRiver.Discards.Count)
+                    { _v3LatestDiscardSeat = -1; _v3LatestDiscardTile = null; break; }
+                }
+            }
+
+            if (visualOpponentDiscard != null && prevView != null && _v3TableView != null)
+            {
+                PlayerSeatState? river = nextView.Seat(visualOpponentDiscard.Seat);
+                int screen = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(nextView.Identity.Seat, visualOpponentDiscard.Seat);
+                if (river != null && river.Discards.Count > 0 && river.Discards[river.Discards.Count - 1].Tsumogiri &&
+                    _v3TableView.TryCaptureOpponentDraw(screen, out V3MotionPose publicDraw))
+                    visualOpponentDrawStart = publicDraw;
+            }
             UpdatePublicSeatSplitDrawHints(isBaselineTransition, prevView, nextView, _lastVisibleEventMapping);
             InvalidateArmedV3SlotIfContextChanged(nextView);
 
@@ -1408,10 +1523,30 @@ namespace Mahjong.Unity.Table
             _latestView = nextView;
             _latestSessionView = state;
             _latestViewAcceptanceSequence = state.AcceptanceSequence;
+            _responseFadeAllowed = !isBaselineTransition && !authorizationLost;
+            _responseWasWindow = prevView?.Board.Phase == PlayerGamePhase.ResponseWindow;
             RenderView(nextView);
-            if (visualDiscard != null && IsV3TableActive)
-                _v3TableView?.BeginConfirmedDiscard(visualDiscard.TileId!.Value, visualDiscard.EventSeq,
-                    visualDiscard.EventOrdinal, TileFaceMapper.ToV3FaceIndex(visualDiscard.TileId.Value), visualStart, visualMarked, visualDisabled);
+            _responseFadeAllowed = false;
+            _responseWasWindow = false;
+            if (visualDiscard != null && nextView.Own?.Decision == null && IsV3TableActive && _v3TableView != null &&
+                _v3TableView.BeginConfirmedDiscard(visualDiscard.TileId!.Value, visualDiscard.EventSeq,
+                    visualDiscard.EventOrdinal, TileFaceMapper.ToV3FaceIndex(visualDiscard.TileId.Value), visualStart, visualMarked, visualDisabled))
+            {
+                for (int i = 0; i < handMotionTiles.Count; i++)
+                    _v3TableView.BeginConfirmedHandReorder(handMotionTiles[i], visualDiscard.EventSeq, visualDiscard.EventOrdinal,
+                        i, TileFaceMapper.ToV3FaceIndex(handMotionTiles[i]), handMotionStarts[i], handMotionMarked[i], handMotionDisabled[i]);
+            }
+            else if (visualOpponentDiscard != null && nextView.Own?.Decision == null && IsV3TableActive && _v3TableView != null)
+            {
+                int screenSeat = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(nextView.Identity.Seat, visualOpponentDiscard.Seat);
+                _v3TableView.BeginConfirmedOpponentDiscard(visualOpponentDiscard.TileId!.Value, visualOpponentDiscard.EventSeq,
+                    visualOpponentDiscard.EventOrdinal, screenSeat, TileFaceMapper.ToV3FaceIndex(visualOpponentDiscard.TileId.Value), visualOpponentDrawStart);
+            }
+            else if (visualDraw != null && IsV3TableActive && _v3TableView != null)
+                _v3TableView.BeginConfirmedOwnDraw(visualDraw.TileId!.Value, visualDraw.EventSeq,
+                    visualDraw.EventOrdinal, TileFaceMapper.ToV3FaceIndex(visualDraw.TileId.Value));
+            else if (visualPublicDraw != null && IsV3TableActive && _v3TableView != null)
+                _v3TableView.BeginConfirmedPublicDraw(PlayerTableV3Mapper.MapAbsoluteSeatToRelative(nextView.Identity.Seat, visualPublicDraw.Seat));
         }
 
         private void ReconcilePendingCommands(SessionViewState state)
@@ -1603,6 +1738,16 @@ namespace Mahjong.Unity.Table
                 _v3OpponentSlotTracker,
                 _v3BeamActive && CanUseV3Beam(view, _currentBeamOfferId),
                 _clientClock.MonotonicMilliseconds);
+
+            if (state.LatestDiscardSeat < 0 && _v3LatestDiscardTile.HasValue && _v3LatestDiscardSeat >= 0)
+            {
+                PlayerSeatState? river = view.Seat(_v3LatestDiscardSeat);
+                if (river != null && river.Discards.Count > 0 && river.Discards[river.Discards.Count - 1].TileId == _v3LatestDiscardTile.Value)
+                {
+                    state.LatestDiscardSeat = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(PlayerTableV3Mapper.ResolveOwnSeat(view), _v3LatestDiscardSeat);
+                    state.LatestDiscardIndex = river.Discards.Count - 1;
+                }
+            }
 
             bool beamVisible = _v3BeamActive && CanUseV3Beam(view, _currentBeamOfferId);
             state.HasWallOffer = beamVisible;
@@ -2483,9 +2628,76 @@ namespace Mahjong.Unity.Table
         {
             if (button != null)
             {
+                bool wasActive = button.gameObject.activeSelf;
+                bool responseButton = button == _chiButton || button == _ponButton || button == _kanButton ||
+                    button == _ronButton || button == _passButton;
+                if (!active && wasActive && responseButton && _responseFadeAllowed && IsV3TableActive &&
+                    !AnimationsSuspended && (_responseWasWindow || _latestView?.Board.Phase == PlayerGamePhase.ResponseWindow) &&
+                    _v3TableView?.MotionMode != V3MotionMode.Off)
+                {
+                    GameObject ghost = Instantiate(button.gameObject, button.transform.parent, false);
+                    ghost.name = button.gameObject.name + "FadeOut";
+                    CanvasGroup ghostGroup = ghost.GetComponent<CanvasGroup>();
+                    if (ghostGroup == null) ghostGroup = ghost.AddComponent<CanvasGroup>();
+                    ghostGroup.alpha = 1f; ghostGroup.interactable = false; ghostGroup.blocksRaycasts = false;
+                    foreach (Graphic graphic in ghost.GetComponentsInChildren<Graphic>(true)) graphic.raycastTarget = false;
+                    _responseFadeGhosts.Add((ghost, Time.unscaledTime));
+                }
                 button.gameObject.SetActive(active);
                 button.interactable = active;
+                if (!active)
+                {
+                    _responseFadeStarts.Remove(button);
+                    CanvasGroup? oldGroup = button.GetComponent<CanvasGroup>();
+                    if (oldGroup != null) oldGroup.alpha = 1f;
+                }
+                else if (!wasActive && responseButton && _responseFadeAllowed && IsV3TableActive && !AnimationsSuspended &&
+                    _latestView?.Board.Phase == PlayerGamePhase.ResponseWindow && _v3TableView?.MotionMode != V3MotionMode.Off)
+                {
+                    CanvasGroup group = button.GetComponent<CanvasGroup>();
+                    if (group == null) group = button.gameObject.AddComponent<CanvasGroup>();
+                    group.alpha = 0f;
+                    group.interactable = true;
+                    group.blocksRaycasts = true;
+                    _responseFadeStarts[button] = Time.unscaledTime;
+                }
             }
+        }
+
+        private void UpdateResponseFades()
+        {
+            for (int i = _responseFadeGhosts.Count - 1; i >= 0; i--)
+            {
+                var item = _responseFadeGhosts[i];
+                if (item.Ghost == null) { _responseFadeGhosts.RemoveAt(i); continue; }
+                float progress = (Time.unscaledTime - item.Started) / .09f;
+                if (progress >= 1f || !IsV3TableActive || AnimationsSuspended || _v3TableView?.MotionMode == V3MotionMode.Off)
+                { Destroy(item.Ghost); _responseFadeGhosts.RemoveAt(i); continue; }
+                CanvasGroup group = item.Ghost.GetComponent<CanvasGroup>();
+                if (group != null) group.alpha = 1f - Mathf.Clamp01(progress);
+            }
+            if (_responseFadeStarts.Count == 0) return;
+            _responseFadeFinished.Clear();
+            foreach (var item in _responseFadeStarts)
+            {
+                Button button = item.Key;
+                if (button == null || !button.gameObject.activeSelf) { _responseFadeFinished.Add(button); continue; }
+                CanvasGroup group = button.GetComponent<CanvasGroup>();
+                if (group == null) { _responseFadeFinished.Add(button); continue; }
+                group.alpha = !IsV3TableActive || AnimationsSuspended || _v3TableView?.MotionMode == V3MotionMode.Off
+                    ? 1f : Mathf.Clamp01((Time.unscaledTime - item.Value) / .09f);
+                if (group.alpha >= 1f) _responseFadeFinished.Add(button);
+            }
+            foreach (Button button in _responseFadeFinished) _responseFadeStarts.Remove(button);
+        }
+
+        private void ClearResponseFades()
+        {
+            foreach (var item in _responseFadeStarts)
+                if (item.Key != null && item.Key.TryGetComponent(out CanvasGroup group)) group.alpha = 1f;
+            _responseFadeStarts.Clear();
+            foreach (var item in _responseFadeGhosts) if (item.Ghost != null) Destroy(item.Ghost);
+            _responseFadeGhosts.Clear();
         }
 
         private bool ConsumeInputLifecycle(GameObject? target)

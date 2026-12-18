@@ -23,10 +23,18 @@ namespace Mahjong.Unity.UI.Prototype
 
         private Image? _feltImage;
         private V3TableGraphic? _graphic;
+        private V3TableGraphic? _handGraphic;
         private V3TableGraphic? _motionGraphic;
-        private readonly V3MotionScheduler _motions = new V3MotionScheduler();
+        private readonly V3MotionScheduler _motions = new V3MotionScheduler(16);
+        private V3PublicDrawMotion? _publicDrawMotion;
+        private readonly V3SelectionMotion _selectionMotion = new V3SelectionMotion();
         private Rect _motionRect;
+        private Rect _selectionRect;
         private V3MotionMode _motionMode = V3MotionMode.Normal;
+        private bool _suppressBoardFlash = true;
+        private long _remainingFlashUntil;
+        private long _landingFlashStart;
+        private long _landingFlashEnd;
         private readonly TextMeshProUGUI[] _windLabels = new TextMeshProUGUI[4];
         private TextMeshProUGUI? _roundLabel;
         private TextMeshProUGUI? _remainingLabel;
@@ -76,10 +84,10 @@ namespace Mahjong.Unity.UI.Prototype
         public V3TableRenderState? CurrentState => _currentState;
         public bool IsInitialized => _initialized;
         public V3MotionMode MotionMode => _motionMode;
-        public bool HasActiveMotion => _motions.Tracks.Count != 0;
+        public bool HasActiveMotion => _motions.Tracks.Count != 0 || _publicDrawMotion != null;
         public int MotionStartedCount { get; private set; }
-        public uint? ActiveMotionTileId => HasActiveMotion ? _motions.Tracks[0].Plan.TileId : (uint?)null;
-        public int ActiveMotionRiverIndex => HasActiveMotion ? _motions.Tracks[0].Plan.RiverIndex : -1;
+        public uint? ActiveMotionTileId => _motions.Tracks.Count != 0 ? _motions.Tracks[0].Plan.TileId : (uint?)null;
+        public int ActiveMotionRiverIndex => _motions.Tracks.Count != 0 ? _motions.Tracks[0].Plan.RiverIndex : -1;
         public int ActiveMotionCount => _motions.Tracks.Count;
         public V3MotionPlan GetActiveMotion(int index) => _motions.Tracks[index].Plan;
         public int OpenOpponentBubbleSeat => _openBubbleSeat;
@@ -164,14 +172,28 @@ namespace Mahjong.Unity.UI.Prototype
                 _graphic.Init(resources.FaceSprites);
             }
 
+            var handGo = new GameObject("V3OwnHandMesh", typeof(RectTransform), typeof(CanvasRenderer), typeof(V3TableGraphic));
+            handGo.transform.SetParent(transform, false);
+            Stretch((RectTransform)handGo.transform);
+            _handGraphic = handGo.GetComponent<V3TableGraphic>();
+            _handGraphic.HandOnlyLayer = true;
+            _handGraphic.RenderOwnHand = false;
+            _handGraphic.raycastTarget = false;
+            _handGraphic.ShareFaceSheet(_graphic);
+            _handGraphic.SelectionMotion = _selectionMotion;
+            _graphic.SelectionMotion = _selectionMotion;
+            _graphic.HideOwnHand = false;
+
             var motionGo = new GameObject("V3MotionMesh", typeof(RectTransform), typeof(CanvasRenderer), typeof(V3TableGraphic));
             motionGo.transform.SetParent(transform, false);
             Stretch((RectTransform)motionGo.transform);
             _motionGraphic = motionGo.GetComponent<V3TableGraphic>();
             _motionGraphic.MotionLayer = true;
+            _motionGraphic.Perspective = _graphic.Perspective;
             _motionGraphic.raycastTarget = false;
             _motionGraphic.ShareFaceSheet(_graphic);
             _graphic.Motions = _motions;
+            _handGraphic.Motions = _motions;
             _motionGraphic.Motions = _motions;
 
             for (int s = 0; s < 4; s++)
@@ -199,6 +221,36 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (!_initialized || _graphic == null) return;
             if (state == null) throw new ArgumentNullException(nameof(state));
+            long selectionNow = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            if (!_suppressBoardFlash && _motionMode != V3MotionMode.Off && _currentState != null &&
+                _currentState.HasBoardData && state.HasBoardData && _currentState.Remaining != state.Remaining)
+                _remainingFlashUntil = selectionNow + 100;
+            _suppressBoardFlash = false;
+            bool sameHand = _currentState != null && _currentState.IsPrivateAuthorized && state.IsPrivateAuthorized &&
+                _currentState.Hand.Count == state.Hand.Count && _currentState.Drawn == state.Drawn &&
+                _currentState.Skin.scales.Length > 0 && state.Skin.scales.Length > 0 &&
+                _currentState.Skin.offsets.Length > 0 && state.Skin.offsets.Length > 0 &&
+                _currentState.Skin.scales[0] == state.Skin.scales[0] && _currentState.Skin.offsets[0] == state.Skin.offsets[0];
+            if (sameHand)
+                for (int i = 0; i < state.Hand.Count; i++)
+                    if (_currentState!.Hand[i] != state.Hand[i]) { sameHand = false; break; }
+            if (sameHand && _currentState!.Selected != state.Selected)
+                foreach (V3MotionTrack track in _motions.Tracks)
+                    if (track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.HandReorder)
+                    { FastForwardMotion(); break; }
+            float selectionHeight = SelectionLiftFor(state);
+            float previousHeight = _currentState == null ? selectionHeight : SelectionLiftFor(_currentState);
+            if (!sameHand)
+            {
+                _selectionMotion.Clear();
+                _selectionMotion.Retarget(state.Selected, selectionHeight, selectionNow, 0);
+            }
+            else if (_currentState!.Selected != state.Selected || selectionHeight != previousHeight)
+                _selectionMotion.Retarget(state.Selected, selectionHeight, selectionNow, _motionMode == V3MotionMode.Off ? 0 : 90);
+            _selectionRect = _graphic.rectTransform.rect;
+            _graphic.SelectionNow = selectionNow;
+            if (_handGraphic != null) _handGraphic.SelectionNow = selectionNow;
+            SetSelectionLayer(_selectionMotion.Active(selectionNow));
             if (HasActiveMotion)
             {
                 V3Appearance? oldSkin = _currentState?.Skin;
@@ -208,9 +260,30 @@ namespace Mahjong.Unity.UI.Prototype
                     oldSkin.scales[0] == state.Skin.scales[0] && oldSkin.scales[4] == state.Skin.scales[4] &&
                     oldSkin.offsets[0] == state.Skin.offsets[0] && oldSkin.offsets[4] == state.Skin.offsets[4];
                 bool valid = state.IsPrivateAuthorized && sameGeometry && _motionGraphic != null;
+                if (_publicDrawMotion != null && (!state.Public[_publicDrawMotion.ScreenSeat].SplitDraw ||
+                    state.Public[_publicDrawMotion.ScreenSeat].Count != _currentState?.Public[_publicDrawMotion.ScreenSeat].Count)) valid = false;
+                if (_publicDrawMotion != null)
+                {
+                    int group = _publicDrawMotion.ScreenSeat;
+                    if (oldSkin == null || oldSkin.scales.Length <= group || state.Skin.scales.Length <= group ||
+                        oldSkin.offsets.Length <= group || state.Skin.offsets.Length <= group ||
+                        oldSkin.scales[group] != state.Skin.scales[group] || oldSkin.offsets[group] != state.Skin.offsets[group]) valid = false;
+                }
                 foreach (V3MotionTrack track in _motions.Tracks)
                 {
                     int seat = track.Plan.ScreenSeat, index = track.Plan.RiverIndex;
+                    if (track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw)
+                    {
+                        int face = index < state.Hand.Count ? state.Hand[index] : index == state.Hand.Count ? state.Drawn : -1;
+                        bool marked = index < state.Hand.Count ? index < state.HandMarked.Count && state.HandMarked[index] :
+                            index == state.Hand.Count && state.Drawn >= 0 && state.DrawnMarked;
+                        if (face != track.Plan.Face || marked != track.Plan.EndMarked) valid = false;
+                        continue;
+                    }
+                    int group = seat + 4;
+                    if (oldSkin == null || oldSkin.scales.Length <= group || state.Skin.scales.Length <= group ||
+                        oldSkin.offsets.Length <= group || state.Skin.offsets.Length <= group ||
+                        oldSkin.scales[group] != state.Skin.scales[group] || oldSkin.offsets[group] != state.Skin.offsets[group]) valid = false;
                     if (_currentState == null || _currentState.Public[seat].Marker != state.Public[seat].Marker ||
                         index >= state.Public[seat].River.Count || state.Public[seat].River[index] != track.Plan.Face ||
                         (index < state.Public[seat].RiverMarked.Count && state.Public[seat].RiverMarked[index]) != track.Plan.EndMarked)
@@ -228,6 +301,7 @@ namespace Mahjong.Unity.UI.Prototype
             _currentState = state;
             _graphic.Model = state;
             _graphic.SetVerticesDirty();
+            if (_handGraphic != null) { _handGraphic.Model = state; _handGraphic.SetVerticesDirty(); }
 
             for (int s = 0; s < 4; s++)
             {
@@ -249,6 +323,7 @@ namespace Mahjong.Unity.UI.Prototype
             if (_remainingLabel != null)
             {
                 _remainingLabel.text = state.HasBoardData ? $"余 {state.Remaining}" : "-";
+                _remainingLabel.color = selectionNow < _remainingFlashUntil ? GoldBadgeColor : CyanLabelColor;
             }
 
             string mul = _roundLabel?.font != null && _roundLabel.font.HasCharacter('×') ? "×" : "x";
@@ -275,6 +350,16 @@ namespace Mahjong.Unity.UI.Prototype
             if (mode < V3MotionMode.Normal || mode > V3MotionMode.Off) throw new ArgumentOutOfRangeException(nameof(mode));
             FastForwardMotion();
             _motionMode = mode;
+            if (mode == V3MotionMode.Off && _currentState != null)
+            {
+                _remainingFlashUntil = 0;
+                if (_remainingLabel != null) _remainingLabel.color = CyanLabelColor;
+                _selectionMotion.Retarget(_currentState.Selected, SelectionLiftFor(_currentState),
+                    (long)(Time.realtimeSinceStartupAsDouble * 1000.0), 0);
+                SetSelectionLayer(false);
+                _handGraphic?.SetVerticesDirty();
+                SyncOwnHandSlots(_currentState);
+            }
         }
 
         public bool TryCaptureOwnDraw(out V3MotionPose pose, out bool marked)
@@ -290,6 +375,25 @@ namespace Mahjong.Unity.UI.Prototype
         {
             disabled = _currentState?.DrawnDisabled ?? false;
             return TryCaptureOwnDraw(out pose, out marked);
+        }
+
+        public bool TryCaptureOwnSlot(int slot, out V3MotionPose pose, out bool marked, out bool disabled)
+        {
+            pose = default; marked = false; disabled = false;
+            if (_graphic == null || _currentState == null || !_currentState.IsPrivateAuthorized || slot < 0)
+                return false;
+            if (slot == _currentState.Hand.Count && _currentState.Drawn >= 0)
+            {
+                marked = _currentState.DrawnMarked;
+                disabled = _currentState.DrawnDisabled;
+            }
+            else if (slot < _currentState.Hand.Count)
+            {
+                marked = slot < _currentState.HandMarked.Count && _currentState.HandMarked[slot];
+                disabled = slot < _currentState.HandDisabled.Count && _currentState.HandDisabled[slot];
+            }
+            else return false;
+            return _graphic.TryOwnSlotFace(slot, out pose);
         }
 
         public bool BeginConfirmedDiscard(uint tileId, ulong eventSeq, uint eventOrdinal, int face, V3MotionPose start, bool marked, bool startDisabled = false)
@@ -313,22 +417,145 @@ namespace Mahjong.Unity.UI.Prototype
                 start, end, durationMilliseconds > 0 ? durationMilliseconds : _motionMode == V3MotionMode.Reduced ? 80 : 180, index, face,
                 marked, endMarked: index < _currentState.Public[0].RiverMarked.Count && _currentState.Public[0].RiverMarked[index], startDisabled: startDisabled);
             if (!_motions.TryAdd(motion, now)) return false;
+            ScheduleLandingFlash(end, now + motion.DurationMilliseconds);
             MotionStartedCount++;
             _motionRect = _graphic.rectTransform.rect;
             _graphic.SetVerticesDirty();
+            _handGraphic?.SetVerticesDirty();
             _motionGraphic.Model = _currentState;
             _motionGraphic.MotionNow = now;
             _motionGraphic.SetVerticesDirty();
             return true;
         }
 
+        public bool BeginConfirmedHandReorder(uint tileId, ulong eventSeq, uint eventOrdinal, int targetSlot,
+            int face, V3MotionPose start, bool marked, bool disabled)
+        {
+            if (_graphic == null || _motionGraphic == null || _currentState == null ||
+                !_currentState.IsPrivateAuthorized || _motions.Tracks.Count == 0 ||
+                !TryCaptureOwnSlot(targetSlot, out V3MotionPose end, out bool endMarked, out _)) return false;
+            if (Math.Abs(start.A.X - end.A.X) < .001f && Math.Abs(start.A.Y - end.A.Y) < .001f &&
+                Math.Abs(start.C.X - end.C.X) < .001f && Math.Abs(start.C.Y - end.C.Y) < .001f) return false;
+            long startTime = -1;
+            foreach (V3MotionTrack track in _motions.Tracks)
+                if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.EventSeq == eventSeq && track.Plan.EventOrdinal == eventOrdinal)
+                { startTime = track.StartedMilliseconds; break; }
+            if (startTime < 0) return false;
+            long duration = _motionMode == V3MotionMode.Reduced ? 80 : 250;
+            var plan = new V3MotionPlan(tileId, 0, eventSeq, eventOrdinal, start, end, duration,
+                targetSlot, face, marked, V3MotionKind.HandReorder, endMarked, disabled);
+            if (!_motions.TryAddCompanion(plan, startTime)) return false;
+            SyncOwnHandSlots(_currentState);
+            _graphic.SetVerticesDirty();
+            _handGraphic?.SetVerticesDirty();
+            _motionGraphic.SetVerticesDirty();
+            return true;
+        }
+
+        public bool TryCaptureOpponentDraw(int screenSeat, out V3MotionPose pose)
+        {
+            pose = default;
+            return _graphic != null && _currentState != null && _graphic.TryOpponentDrawFace(screenSeat, out pose);
+        }
+
+        public bool BeginConfirmedOpponentDiscard(uint tileId, ulong eventSeq, uint eventOrdinal, int screenSeat, int face,
+            V3MotionPose? publicDrawStart = null)
+        {
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            AdvanceMotions(now);
+            if (screenSeat < 1 || screenSeat > 3 || _motionMode == V3MotionMode.Off || _graphic == null ||
+                _motionGraphic == null || _currentState == null || !_currentState.IsPrivateAuthorized || !isActiveAndEnabled) return false;
+            int index = _currentState.Public[screenSeat].River.Count - 1;
+            if (index < 0 || _currentState.Public[screenSeat].River[index] != face ||
+                !_graphic.TryRiverFace(screenSeat, index, out V3MotionPose end)) return false;
+            // The public stream does not identify an opponent hand slot. Use a generic seat-side origin.
+            float dx = screenSeat == 1 ? -100f : screenSeat == 3 ? 100f : 0f;
+            float dy = screenSeat == 2 ? -100f : 0f;
+            V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + dx, p.Y + dy);
+            var start = publicDrawStart ?? new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
+                Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
+            var plan = new V3MotionPlan(tileId, screenSeat, eventSeq, eventOrdinal, start, end,
+                _motionMode == V3MotionMode.Reduced ? 80 : 180, index, face, false,
+                endMarked: index < _currentState.Public[screenSeat].RiverMarked.Count && _currentState.Public[screenSeat].RiverMarked[index]);
+            if (!_motions.TryAdd(plan, now)) return false;
+            ScheduleLandingFlash(end, now + plan.DurationMilliseconds);
+            MotionStartedCount++;
+            _motionRect = _graphic.rectTransform.rect;
+            _graphic.SetVerticesDirty();
+            _handGraphic?.SetVerticesDirty();
+            _motionGraphic.Model = _currentState;
+            _motionGraphic.MotionNow = now;
+            _motionGraphic.SetVerticesDirty();
+            return true;
+        }
+
+        public bool BeginConfirmedOwnDraw(uint tileId, ulong eventSeq, uint eventOrdinal, int face)
+        {
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            AdvanceMotions(now);
+            if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null ||
+                _currentState == null || !_currentState.IsPrivateAuthorized || !_graphic.RenderOwnHand ||
+                !isActiveAndEnabled || _currentState.Drawn != face ||
+                !TryCaptureOwnDraw(out V3MotionPose end, out bool marked, out bool disabled)) return false;
+            V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + 20f, p.Y - 20f);
+            var start = new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
+                Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
+            var plan = new V3MotionPlan(tileId, 0, eventSeq, eventOrdinal, start, end,
+                _motionMode == V3MotionMode.Reduced ? 80 : 140, _currentState.Hand.Count, face,
+                marked, V3MotionKind.Draw, marked, disabled);
+            if (!_motions.TryAdd(plan, now)) return false;
+            MotionStartedCount++;
+            _motionRect = _graphic.rectTransform.rect;
+            _graphic.SetVerticesDirty();
+            _handGraphic?.SetVerticesDirty();
+            _motionGraphic.Model = _currentState;
+            _motionGraphic.MotionNow = now;
+            _motionGraphic.SetVerticesDirty();
+            SyncOwnHandSlots(_currentState);
+            return true;
+        }
+
+        public bool BeginConfirmedPublicDraw(int screenSeat)
+        {
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            AdvanceMotions(now);
+            if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null ||
+                _currentState == null || !_currentState.IsPrivateAuthorized || !isActiveAndEnabled ||
+                _publicDrawMotion != null || !_graphic.TryOpponentDrawFace(screenSeat, out V3MotionPose end)) return false;
+            float dx = screenSeat == 1 ? -18f : screenSeat == 3 ? 18f : 0f;
+            float dy = screenSeat == 2 ? -18f : 0f;
+            V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + dx, p.Y + dy);
+            var start = new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
+                Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
+            _publicDrawMotion = new V3PublicDrawMotion(screenSeat, start, end, now, _motionMode == V3MotionMode.Reduced ? 80 : 120);
+            _motionGraphic.Perspective = _graphic.Perspective;
+            _graphic.PublicDraw = _publicDrawMotion;
+            _motionGraphic.PublicDraw = _publicDrawMotion;
+            _motionGraphic.Model = _currentState;
+            _motionGraphic.MotionNow = now;
+            _motionRect = _graphic.rectTransform.rect;
+            _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+            return true;
+        }
+
         public void FastForwardMotion()
         {
-            bool hadMotion = HasActiveMotion;
+            bool hadMotion = HasActiveMotion || _landingFlashEnd != 0;
             _motions.Cancel();
+            _publicDrawMotion = null;
+            _landingFlashStart = 0; _landingFlashEnd = 0;
+            if (_motionGraphic != null) { _motionGraphic.LandingFlash = null; _motionGraphic.LandingFlashOpacity = 0; }
+            if (_graphic != null) _graphic.PublicDraw = null;
+            if (_motionGraphic != null) _motionGraphic.PublicDraw = null;
+            if (_currentState != null)
+                _selectionMotion.Retarget(_currentState.Selected, SelectionLiftFor(_currentState),
+                    (long)(Time.realtimeSinceStartupAsDouble * 1000.0), 0);
+            SetSelectionLayer(false);
+            SyncOwnHandSlots(_currentState);
             if (_graphic != null && hadMotion)
             {
                 _graphic.SetVerticesDirty();
+                _handGraphic?.SetVerticesDirty();
             }
             if (_motionGraphic != null && hadMotion)
             {
@@ -341,11 +568,22 @@ namespace Mahjong.Unity.UI.Prototype
         {
             FastForwardMotion();
             _motions.Clear();
+            _suppressBoardFlash = true;
+            _remainingFlashUntil = 0;
         }
 
         private void AdvanceMotions(long now)
         {
             bool removed = _motions.Advance(now);
+            if (_graphic != null) _graphic.MotionNow = now;
+            if (_handGraphic != null) _handGraphic.MotionNow = now;
+            if (_publicDrawMotion != null && !_publicDrawMotion.Active(now))
+            {
+                _publicDrawMotion = null;
+                if (_graphic != null) _graphic.PublicDraw = null;
+                if (_motionGraphic != null) _motionGraphic.PublicDraw = null;
+                removed = true;
+            }
             if (_motionGraphic != null)
             {
                 _motionGraphic.MotionNow = now;
@@ -355,19 +593,93 @@ namespace Mahjong.Unity.UI.Prototype
                     _motionGraphic.SetVerticesDirty();
                 }
             }
-            if (removed && _graphic != null) _graphic.SetVerticesDirty();
+            if (removed && _graphic != null) { _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); }
         }
 
         private void Update()
         {
-            if (!HasActiveMotion || _graphic == null || _motionGraphic == null) return;
-            if (_graphic.rectTransform.rect != _motionRect) { FastForwardMotion(); return; }
+            if (_graphic == null || _motionGraphic == null) return;
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
-            AdvanceMotions(now);
-            _motionGraphic.SetVerticesDirty();
+            if (_remainingFlashUntil != 0 && now >= _remainingFlashUntil)
+            {
+                _remainingFlashUntil = 0;
+                if (_remainingLabel != null) _remainingLabel.color = CyanLabelColor;
+            }
+            if (_landingFlashEnd != 0)
+            {
+                if (now >= _landingFlashEnd)
+                {
+                    _landingFlashEnd = 0; _motionGraphic.LandingFlash = null;
+                    _motionGraphic.LandingFlashOpacity = 0;
+                }
+                else _motionGraphic.LandingFlashOpacity = now < _landingFlashStart ? 0f :
+                    1f - (float)(now - _landingFlashStart) / (_landingFlashEnd - _landingFlashStart);
+                _motionGraphic.SetVerticesDirty();
+            }
+            bool wasSelecting = _selectionMotion.Active(_graphic.SelectionNow);
+            if (wasSelecting && _graphic.rectTransform.rect != _selectionRect)
+            {
+                FastForwardMotion();
+                wasSelecting = false;
+            }
+            _graphic.SelectionNow = now;
+            if (_handGraphic != null) _handGraphic.SelectionNow = now;
+            if (wasSelecting || _selectionMotion.Active(now))
+            {
+                _handGraphic?.SetVerticesDirty();
+                SyncOwnHandSlots(_currentState);
+            }
+            if (wasSelecting && !_selectionMotion.Active(now)) SetSelectionLayer(false);
+            if (HasActiveMotion)
+            {
+                if (_graphic.rectTransform.rect != _motionRect) { FastForwardMotion(); return; }
+                AdvanceMotions(now);
+                _motionGraphic.SetVerticesDirty();
+                SyncOwnHandSlots(_currentState);
+            }
         }
 
         private void OnDisable() => FastForwardMotion();
+
+        private void ScheduleLandingFlash(V3MotionPose pose, long start)
+        {
+            if (_motionGraphic == null) return;
+            _landingFlashStart = start;
+            _landingFlashEnd = start + 140;
+            _motionGraphic.LandingFlash = pose;
+            _motionGraphic.LandingFlashOpacity = 0f;
+        }
+
+        private void SetSelectionLayer(bool active)
+        {
+            if (_graphic == null || _handGraphic == null) return;
+            active = active && _graphic.RenderOwnHand && isActiveAndEnabled;
+            if (_graphic.HideOwnHand == active && _handGraphic.RenderOwnHand == active) return;
+            _graphic.HideOwnHand = active;
+            _handGraphic.RenderOwnHand = active;
+            _graphic.SetVerticesDirty();
+            _handGraphic.SetVerticesDirty();
+        }
+
+        private float SelectionLiftFor(V3TableRenderState state)
+        {
+            if (_graphic == null || state.Skin.scales.Length == 0 || state.Skin.scales[0] <= 0f) return 0f;
+            float lift = state.Public[0].River.Count >= 25 ? 9f : 25f;
+            V3TableRenderState old = _graphic.Model;
+            _graphic.Model = state;
+            try
+            {
+                float handTop = V3TableGraphic.MapPoint(0, new Vector2(V3TableGraphic.OwnHandStartX, V3TableGraphic.OwnHandBaseY), state.Skin).y;
+                for (int i = 0; i < state.Public[0].River.Count; i++)
+                {
+                    if (!_graphic.TryRiverFace(0, i, out V3MotionPose p)) continue;
+                    float bottom = Mathf.Max(p.A.Y, p.B.Y, p.C.Y, p.D.Y, p.BottomC.Y, p.BottomD.Y, p.DepthA.Y, p.DepthB.Y);
+                    lift = Mathf.Min(lift, Mathf.Max(0f, (handTop - bottom - 2.5f) / state.Skin.scales[0]));
+                }
+                return lift;
+            }
+            finally { _graphic.Model = old; }
+        }
 
         public void SetRenderOwnHand(bool enabled)
         {
@@ -375,6 +687,7 @@ namespace Mahjong.Unity.UI.Prototype
             if (_graphic.RenderOwnHand == enabled) return;
             if (!enabled) FastForwardMotion();
             _graphic.RenderOwnHand = enabled;
+            SetSelectionLayer(enabled && _selectionMotion.Active((long)(Time.realtimeSinceStartupAsDouble * 1000.0)));
             _graphic.SetVerticesDirty();
             SyncOwnHandSlots(_currentState);
             SyncOwnSleevePocket(_currentState);
@@ -383,6 +696,9 @@ namespace Mahjong.Unity.UI.Prototype
         public void ClearOwnHand()
         {
             FastForwardMotion();
+            _selectionMotion.Clear();
+            SetSelectionLayer(false);
+            _handGraphic?.SetVerticesDirty();
             CloseWall();
             if (_wallToggle != null) _wallToggle.gameObject.SetActive(false);
             if (_wallIndicatorToggle != null) _wallIndicatorToggle.gameObject.SetActive(false);
