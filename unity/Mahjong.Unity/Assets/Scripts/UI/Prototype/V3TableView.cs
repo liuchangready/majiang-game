@@ -15,7 +15,11 @@ namespace Mahjong.Unity.UI.Prototype
     {
         private static readonly Color32 CyanLabelColor = new Color32(108, 236, 244, 255);
         private static readonly Color32 FallbackFeltColor = new Color32(19, 64, 72, 255);
+        private static readonly Color GoldBadgeColor = new Color(0.98f, 0.78f, 0.16f, 0.96f);
+        private static readonly Color CyanBadgeColor = new Color(0.18f, 0.86f, 0.96f, 0.96f);
         public const int MaxOwnTileSlots = 14;
+        public const int MaxOpponentBubbleTiles = 14;
+        public const int MaxOwnSleeveTiles = 6;
 
         private Image? _feltImage;
         private V3TableGraphic? _graphic;
@@ -27,12 +31,35 @@ namespace Mahjong.Unity.UI.Prototype
         private RectTransform? _ownHandSlotsRoot;
         private readonly Button?[] _ownSlotButtons = new Button?[MaxOwnTileSlots];
         private readonly GameObject?[] _ownSlotMarkBadges = new GameObject?[MaxOwnTileSlots];
+        private readonly Image?[] _ownSlotBadgeImages = new Image?[MaxOwnTileSlots];
+        private readonly TextMeshProUGUI?[] _ownSlotBadgeTexts = new TextMeshProUGUI?[MaxOwnTileSlots];
+        private RectTransform? _ownSleevePocketRoot;
+        private TextMeshProUGUI? _ownSleeveHeaderText;
+        private readonly GameObject?[] _ownSleeveCardRoots = new GameObject?[MaxOwnSleeveTiles];
+        private readonly Image?[] _ownSleeveFaceImages = new Image?[MaxOwnSleeveTiles];
+        private readonly TextMeshProUGUI?[] _ownSleeveFallbackTexts = new TextMeshProUGUI?[MaxOwnSleeveTiles];
+        private readonly GameObject?[] _ownSleeveMarkBadges = new GameObject?[MaxOwnSleeveTiles];
+        private int _visibleSleeveTileCount;
+        private RectTransform? _opponentAnchorsRoot;
+        private readonly Button?[] _opponentAnchorButtons = new Button?[4];
+        private GameObject? _opponentBubbleBackdropGo;
+        private RectTransform? _opponentBubbleRoot;
+        private TextMeshProUGUI? _opponentBubbleTitle;
+        private Button? _opponentBubbleCloseButton;
+        private readonly GameObject?[] _opponentBubbleTileCards = new GameObject?[MaxOpponentBubbleTiles];
+        private readonly Image?[] _opponentBubbleTileFaces = new Image?[MaxOpponentBubbleTiles];
+        private readonly TextMeshProUGUI?[] _opponentBubbleTileFallbacks = new TextMeshProUGUI?[MaxOpponentBubbleTiles];
+        private int _openBubbleSeat = -1;
+        private int _visibleBubbleTileCount;
+        private Sprite[]? _faceSprites;
+        private TMP_FontAsset? _font;
         private V3Appearance _defaultAppearance = new V3Appearance();
         private V3TableRenderState? _currentState;
         private bool _initialized;
 
         public event Action<int>? OwnTileSlotClicked;
         public event Action<int>? OwnTileSlotPointerDown;
+        public event Action<int>? OpponentAnchorClicked;
 
         public Image? FeltImage => _feltImage;
         public V3TableGraphic? Graphic => _graphic;
@@ -44,6 +71,20 @@ namespace Mahjong.Unity.UI.Prototype
         public string RoundLabelText => _roundLabel != null ? _roundLabel.text : string.Empty;
         public V3TableRenderState? CurrentState => _currentState;
         public bool IsInitialized => _initialized;
+        public int OpenOpponentBubbleSeat => _openBubbleSeat;
+        public bool IsOpponentBubbleOpen => _opponentBubbleRoot != null && _opponentBubbleRoot.gameObject.activeSelf && _openBubbleSeat >= 1 && _openBubbleSeat <= 3;
+        public RectTransform? OpponentBubbleRect => _opponentBubbleRoot;
+        public RectTransform? OwnSleevePocketRect => _ownSleevePocketRoot;
+        public int VisibleOpponentBubbleTileCount => _visibleBubbleTileCount;
+        public int VisibleOwnSleeveTileCount => _visibleSleeveTileCount;
+
+        public Button? GetOpponentAnchorButton(int screenSeat) =>
+            screenSeat >= 1 && screenSeat <= 3 ? _opponentAnchorButtons[screenSeat] : null;
+
+        public GameObject? GetOpponentBubbleObject() =>
+            _opponentBubbleRoot != null ? _opponentBubbleRoot.gameObject : null;
+
+        public GameObject? GetOpponentBubbleBackdropObject() => _opponentBubbleBackdropGo;
         public int ActiveOwnSlotCount
         {
             get
@@ -69,6 +110,8 @@ namespace Mahjong.Unity.UI.Prototype
             if (_initialized) return;
 
             _defaultAppearance = resources.DefaultAppearance;
+            _faceSprites = resources.FaceSprites;
+            _font = font;
 
             var rect = GetComponent<RectTransform>();
             if (rect == null) rect = gameObject.AddComponent<RectTransform>();
@@ -120,7 +163,11 @@ namespace Mahjong.Unity.UI.Prototype
             _riichiSticksLabel = CreateCompassLabel("V3CompassRiichiSticks", font, 14f, Color.white, 0);
             _honbaLabel = CreateCompassLabel("V3CompassHonba", font, 14f, Color.white, 0);
 
+            CreateOpponentBubbleBackdrop();
+            CreateOpponentAnchors();
             CreateOwnHandSlots(font);
+            CreateOwnSleevePocket(font);
+            CreateOpponentBubble(font);
 
             _initialized = true;
             Clear();
@@ -175,6 +222,9 @@ namespace Mahjong.Unity.UI.Prototype
 
             PositionCompassLabels();
             SyncOwnHandSlots(state);
+            SyncOwnSleevePocket(state);
+            SyncOpponentAnchors(state);
+            SyncOpponentBubble(state);
         }
 
         public void SetRenderOwnHand(bool enabled)
@@ -184,6 +234,7 @@ namespace Mahjong.Unity.UI.Prototype
             _graphic.RenderOwnHand = enabled;
             _graphic.SetVerticesDirty();
             SyncOwnHandSlots(_currentState);
+            SyncOwnSleevePocket(_currentState);
         }
 
         public void ClearOwnHand()
@@ -193,9 +244,14 @@ namespace Mahjong.Unity.UI.Prototype
                 _currentState.Hand.Clear();
                 _currentState.HandDisabled.Clear();
                 _currentState.HandMarked.Clear();
+                _currentState.HandPreselected.Clear();
+                _currentState.SleeveTiles.Clear();
+                _currentState.SleeveTileIds.Clear();
+                _currentState.SleeveTileMarked.Clear();
                 _currentState.Drawn = -1;
                 _currentState.DrawnDisabled = false;
                 _currentState.DrawnMarked = false;
+                _currentState.DrawnPreselected = false;
                 _currentState.Selected = -1;
                 if (_graphic != null)
                 {
@@ -204,10 +260,12 @@ namespace Mahjong.Unity.UI.Prototype
                 }
             }
             SyncOwnHandSlots(_currentState);
+            SyncOwnSleevePocket(_currentState);
         }
 
         public void Clear()
         {
+            CloseOpponentBubble();
             var empty = new V3TableRenderState
             {
                 HasBoardData = false,
@@ -215,6 +273,45 @@ namespace Mahjong.Unity.UI.Prototype
                 Skin = CloneAppearance(_defaultAppearance)
             };
             ApplyState(empty);
+        }
+
+        public void OpenOpponentBubble(int screenSeat)
+        {
+            if (screenSeat < 1 || screenSeat > 3) return;
+            if (_currentState == null || !_currentState.HasBoardData || !_currentState.IsPrivateAuthorized)
+            {
+                CloseOpponentBubble();
+                return;
+            }
+            if (_currentState.Public[screenSeat].KnownHandTileIds.Count == 0)
+            {
+                CloseOpponentBubble();
+                return;
+            }
+
+            _openBubbleSeat = screenSeat;
+            SyncOpponentBubble(_currentState);
+        }
+
+        public void CloseOpponentBubble()
+        {
+            _openBubbleSeat = -1;
+            _visibleBubbleTileCount = 0;
+            if (_opponentBubbleBackdropGo != null) _opponentBubbleBackdropGo.SetActive(false);
+            if (_opponentBubbleRoot != null) _opponentBubbleRoot.gameObject.SetActive(false);
+        }
+
+        public void ToggleOpponentBubble(int screenSeat)
+        {
+            if (screenSeat < 1 || screenSeat > 3) return;
+            if (_openBubbleSeat == screenSeat && IsOpponentBubbleOpen)
+            {
+                CloseOpponentBubble();
+            }
+            else
+            {
+                OpenOpponentBubble(screenSeat);
+            }
         }
 
         private void CreateOwnHandSlots(TMP_FontAsset? font)
@@ -252,8 +349,9 @@ namespace Mahjong.Unity.UI.Prototype
                 badgeRect.offsetMin = Vector2.zero;
                 badgeRect.offsetMax = Vector2.zero;
                 var badgeImg = badgeGo.GetComponent<Image>();
-                badgeImg.color = new Color(0.98f, 0.78f, 0.16f, 0.96f);
+                badgeImg.color = GoldBadgeColor;
                 badgeImg.raycastTarget = false;
+                _ownSlotBadgeImages[i] = badgeImg;
 
                 if (font != null)
                 {
@@ -263,13 +361,15 @@ namespace Mahjong.Unity.UI.Prototype
                     Stretch(starGo.AddComponent<RectTransform>());
                     var starTxt = starGo.AddComponent<TextMeshProUGUI>();
                     starTxt.font = font;
-                    starTxt.text = "★";
+                    starTxt.text = "汗";
                     starTxt.fontSize = 11f;
+                    starTxt.textWrappingMode = TextWrappingModes.NoWrap;
                     starTxt.fontStyle = FontStyles.Bold;
                     starTxt.alignment = TextAlignmentOptions.Center;
                     starTxt.color = new Color(0.12f, 0.08f, 0.02f, 1f);
                     starTxt.raycastTarget = false;
                     starGo.SetActive(true);
+                    _ownSlotBadgeTexts[i] = starTxt;
                 }
 
                 badgeGo.SetActive(false);
@@ -325,7 +425,26 @@ namespace Mahjong.Unity.UI.Prototype
                         bool marked = i < handCount
                             ? (i < state.HandMarked.Count && state.HandMarked[i])
                             : state.DrawnMarked;
-                        badge.SetActive(marked);
+                        bool preselected = i < handCount
+                            ? (i < state.HandPreselected.Count && state.HandPreselected[i])
+                            : state.DrawnPreselected;
+                        badge.SetActive(marked || preselected);
+                        if (marked || preselected)
+                        {
+                            Image? badgeImg = _ownSlotBadgeImages[i];
+                            if (badgeImg != null)
+                            {
+                                badgeImg.color = preselected ? CyanBadgeColor : GoldBadgeColor;
+                            }
+                            TextMeshProUGUI? badgeTxt = _ownSlotBadgeTexts[i];
+                            if (badgeTxt != null)
+                            {
+                                badgeTxt.text = preselected ? "选" : "汗";
+                                badgeTxt.color = preselected
+                                    ? new Color(0.04f, 0.14f, 0.18f, 1f)
+                                    : new Color(0.12f, 0.08f, 0.02f, 1f);
+                            }
+                        }
                     }
                 }
                 else
@@ -384,6 +503,518 @@ namespace Mahjong.Unity.UI.Prototype
             return tmp;
         }
 
+        private void CreateOpponentBubbleBackdrop()
+        {
+            var backdropGo = new GameObject("V3OpponentBubbleBackdrop", typeof(RectTransform), typeof(Image), typeof(Button));
+            backdropGo.transform.SetParent(transform, false);
+            Stretch((RectTransform)backdropGo.transform);
+            var img = backdropGo.GetComponent<Image>();
+            img.color = Color.clear;
+            img.raycastTarget = true;
+            var btn = backdropGo.GetComponent<Button>();
+            btn.transition = Selectable.Transition.None;
+            btn.navigation = new Navigation { mode = Navigation.Mode.None };
+            btn.onClick.AddListener(CloseOpponentBubble);
+            backdropGo.SetActive(false);
+            _opponentBubbleBackdropGo = backdropGo;
+        }
+
+        private void CreateOpponentAnchors()
+        {
+            var rootGo = new GameObject("V3OpponentAnchors", typeof(RectTransform));
+            rootGo.transform.SetParent(transform, false);
+            _opponentAnchorsRoot = (RectTransform)rootGo.transform;
+            Stretch(_opponentAnchorsRoot);
+
+            for (int s = 1; s <= 3; s++)
+            {
+                int seat = s;
+                var anchorGo = new GameObject($"V3OpponentAnchor_{s}", typeof(RectTransform), typeof(Image), typeof(Button), typeof(V3OpponentAnchorHitTarget));
+                anchorGo.transform.SetParent(_opponentAnchorsRoot, false);
+                Stretch((RectTransform)anchorGo.transform);
+
+                var hitImg = anchorGo.GetComponent<Image>();
+                hitImg.color = Color.clear;
+                hitImg.raycastTarget = true;
+
+                var filter = anchorGo.GetComponent<V3OpponentAnchorHitTarget>();
+                if (_graphic != null)
+                {
+                    filter.Configure(_graphic, seat);
+                }
+
+                var btn = anchorGo.GetComponent<Button>();
+                btn.transition = Selectable.Transition.None;
+                btn.navigation = new Navigation { mode = Navigation.Mode.None };
+                btn.onClick.AddListener(() =>
+                {
+                    ToggleOpponentBubble(seat);
+                    OpponentAnchorClicked?.Invoke(seat);
+                });
+
+                anchorGo.SetActive(false);
+                _opponentAnchorButtons[s] = btn;
+            }
+        }
+
+        private void CreateOwnSleevePocket(TMP_FontAsset? font)
+        {
+            var rootGo = new GameObject("V3OwnSleevePocket", typeof(RectTransform), typeof(Image));
+            rootGo.transform.SetParent(transform, false);
+            var rt = (RectTransform)rootGo.transform;
+            rt.anchorMin = rt.anchorMax = new Vector2(0f, 0f);
+            rt.pivot = new Vector2(0f, 0f);
+            rt.anchoredPosition = new Vector2(10f, 64f);
+            rt.sizeDelta = new Vector2(104f, 76f);
+            _ownSleevePocketRoot = rt;
+
+            var bg = rootGo.GetComponent<Image>();
+            bg.color = new Color(0.05f, 0.14f, 0.20f, 0.90f);
+            bg.raycastTarget = true;
+
+            var borderGo = new GameObject("V3OwnSleeveBorder", typeof(RectTransform), typeof(Image));
+            borderGo.transform.SetParent(rootGo.transform, false);
+            var borderRt = (RectTransform)borderGo.transform;
+            borderRt.anchorMin = new Vector2(0f, 1f);
+            borderRt.anchorMax = new Vector2(1f, 1f);
+            borderRt.pivot = new Vector2(0.5f, 1f);
+            borderRt.anchoredPosition = Vector2.zero;
+            borderRt.sizeDelta = new Vector2(0f, 2f);
+            var borderImg = borderGo.GetComponent<Image>();
+            borderImg.color = new Color(0.28f, 0.78f, 0.88f, 0.90f);
+            borderImg.raycastTarget = false;
+
+            if (font != null)
+            {
+                var hdrGo = new GameObject("Header");
+                hdrGo.SetActive(false);
+                hdrGo.transform.SetParent(rootGo.transform, false);
+                var hdrRt = hdrGo.AddComponent<RectTransform>();
+                hdrRt.anchorMin = new Vector2(0f, 1f);
+                hdrRt.anchorMax = new Vector2(1f, 1f);
+                hdrRt.pivot = new Vector2(0.5f, 1f);
+                hdrRt.anchoredPosition = new Vector2(0f, -3f);
+                hdrRt.sizeDelta = new Vector2(-8f, 18f);
+                _ownSleeveHeaderText = hdrGo.AddComponent<TextMeshProUGUI>();
+                _ownSleeveHeaderText.font = font;
+                _ownSleeveHeaderText.fontSize = 11f;
+                _ownSleeveHeaderText.enableAutoSizing = true;
+                _ownSleeveHeaderText.fontSizeMin = 8.5f;
+                _ownSleeveHeaderText.fontSizeMax = 11f;
+                _ownSleeveHeaderText.textWrappingMode = TextWrappingModes.NoWrap;
+                _ownSleeveHeaderText.overflowMode = TextOverflowModes.Overflow;
+                _ownSleeveHeaderText.fontStyle = FontStyles.Bold;
+                _ownSleeveHeaderText.color = CyanLabelColor;
+                _ownSleeveHeaderText.alignment = TextAlignmentOptions.Left;
+                _ownSleeveHeaderText.text = "袖牌 (非手牌)";
+                _ownSleeveHeaderText.raycastTarget = false;
+                hdrGo.SetActive(true);
+            }
+
+            for (int i = 0; i < MaxOwnSleeveTiles; i++)
+            {
+                var (cardGo, faceImg, fallbackTxt, markBadge) = CreateTileCard($"V3OwnSleeveTile_{i}", rootGo.transform, font, new Vector2(26f, 36f));
+                var cardRt = (RectTransform)cardGo.transform;
+                cardRt.anchorMin = cardRt.anchorMax = new Vector2(0f, 0f);
+                cardRt.pivot = new Vector2(0f, 0f);
+                cardRt.anchoredPosition = new Vector2(8f + i * 30f, 10f);
+                cardGo.SetActive(false);
+                _ownSleeveCardRoots[i] = cardGo;
+                _ownSleeveFaceImages[i] = faceImg;
+                _ownSleeveFallbackTexts[i] = fallbackTxt;
+                _ownSleeveMarkBadges[i] = markBadge;
+            }
+
+            rootGo.SetActive(false);
+        }
+
+        private void CreateOpponentBubble(TMP_FontAsset? font)
+        {
+            var rootGo = new GameObject("V3OpponentBubble", typeof(RectTransform), typeof(Image));
+            rootGo.transform.SetParent(transform, false);
+            var rt = (RectTransform)rootGo.transform;
+            rt.anchorMin = rt.anchorMax = new Vector2(0.5f, 0.5f);
+            rt.pivot = new Vector2(0.5f, 0.5f);
+            rt.sizeDelta = new Vector2(200f, 84f);
+            _opponentBubbleRoot = rt;
+
+            var bg = rootGo.GetComponent<Image>();
+            bg.color = new Color(0.05f, 0.13f, 0.20f, 0.96f);
+            bg.raycastTarget = true;
+
+            var topBar = new GameObject("TopAccent", typeof(RectTransform), typeof(Image));
+            topBar.transform.SetParent(rootGo.transform, false);
+            var topRt = (RectTransform)topBar.transform;
+            topRt.anchorMin = new Vector2(0f, 1f);
+            topRt.anchorMax = new Vector2(1f, 1f);
+            topRt.pivot = new Vector2(0.5f, 1f);
+            topRt.anchoredPosition = Vector2.zero;
+            topRt.sizeDelta = new Vector2(0f, 3f);
+            var topImg = topBar.GetComponent<Image>();
+            topImg.color = GoldBadgeColor;
+            topImg.raycastTarget = false;
+
+            if (font != null)
+            {
+                var titleGo = new GameObject("Title");
+                titleGo.SetActive(false);
+                titleGo.transform.SetParent(rootGo.transform, false);
+                var titleRt = titleGo.AddComponent<RectTransform>();
+                titleRt.anchorMin = new Vector2(0f, 1f);
+                titleRt.anchorMax = new Vector2(1f, 1f);
+                titleRt.pivot = new Vector2(0f, 1f);
+                titleRt.anchoredPosition = new Vector2(10f, -6f);
+                titleRt.sizeDelta = new Vector2(-42f, 20f);
+                _opponentBubbleTitle = titleGo.AddComponent<TextMeshProUGUI>();
+                _opponentBubbleTitle.font = font;
+                _opponentBubbleTitle.fontSize = 13f;
+                _opponentBubbleTitle.enableAutoSizing = true;
+                _opponentBubbleTitle.fontSizeMin = 9.5f;
+                _opponentBubbleTitle.fontSizeMax = 13f;
+                _opponentBubbleTitle.textWrappingMode = TextWrappingModes.NoWrap;
+                _opponentBubbleTitle.overflowMode = TextOverflowModes.Overflow;
+                _opponentBubbleTitle.fontStyle = FontStyles.Bold;
+                _opponentBubbleTitle.color = new Color(1f, 0.90f, 0.54f, 1f);
+                _opponentBubbleTitle.alignment = TextAlignmentOptions.Left;
+                _opponentBubbleTitle.raycastTarget = false;
+                titleGo.SetActive(true);
+            }
+
+            var closeGo = new GameObject("V3OpponentBubbleCloseButton", typeof(RectTransform), typeof(Image), typeof(Button));
+            closeGo.transform.SetParent(rootGo.transform, false);
+            var closeRt = (RectTransform)closeGo.transform;
+            closeRt.anchorMin = closeRt.anchorMax = new Vector2(1f, 1f);
+            closeRt.pivot = new Vector2(1f, 1f);
+            closeRt.anchoredPosition = new Vector2(-6f, -5f);
+            closeRt.sizeDelta = new Vector2(20f, 20f);
+            var closeImg = closeGo.GetComponent<Image>();
+            closeImg.color = new Color(0.22f, 0.34f, 0.42f, 0.85f);
+            closeImg.raycastTarget = true;
+            _opponentBubbleCloseButton = closeGo.GetComponent<Button>();
+            _opponentBubbleCloseButton.transition = Selectable.Transition.ColorTint;
+            _opponentBubbleCloseButton.onClick.AddListener(CloseOpponentBubble);
+            if (font != null)
+            {
+                var xGo = new GameObject("Label");
+                xGo.SetActive(false);
+                xGo.transform.SetParent(closeGo.transform, false);
+                Stretch(xGo.AddComponent<RectTransform>());
+                var xTxt = xGo.AddComponent<TextMeshProUGUI>();
+                xTxt.font = font;
+                xTxt.text = "X";
+                xTxt.fontSize = 12f;
+                xTxt.textWrappingMode = TextWrappingModes.NoWrap;
+                xTxt.fontStyle = FontStyles.Bold;
+                xTxt.color = Color.white;
+                xTxt.alignment = TextAlignmentOptions.Center;
+                xTxt.raycastTarget = false;
+                xGo.SetActive(true);
+            }
+
+            for (int i = 0; i < MaxOpponentBubbleTiles; i++)
+            {
+                var (cardGo, faceImg, fallbackTxt, _) = CreateTileCard($"V3OpponentBubbleTile_{i}", rootGo.transform, font, new Vector2(28f, 38f));
+                cardGo.SetActive(false);
+                _opponentBubbleTileCards[i] = cardGo;
+                _opponentBubbleTileFaces[i] = faceImg;
+                _opponentBubbleTileFallbacks[i] = fallbackTxt;
+            }
+
+            rootGo.SetActive(false);
+        }
+
+        private (GameObject cardGo, Image faceImg, TextMeshProUGUI? fallbackTxt, GameObject markBadge) CreateTileCard(
+            string name,
+            Transform parent,
+            TMP_FontAsset? font,
+            Vector2 cardSize)
+        {
+            var cardGo = new GameObject(name, typeof(RectTransform), typeof(Image));
+            cardGo.transform.SetParent(parent, false);
+            var cardRt = (RectTransform)cardGo.transform;
+            cardRt.sizeDelta = cardSize;
+            var cardBg = cardGo.GetComponent<Image>();
+            cardBg.color = new Color(0.99f, 0.98f, 0.94f, 0.98f);
+            cardBg.raycastTarget = false;
+
+            var faceGo = new GameObject("Face", typeof(RectTransform), typeof(Image));
+            faceGo.transform.SetParent(cardGo.transform, false);
+            var faceRt = (RectTransform)faceGo.transform;
+            faceRt.anchorMin = new Vector2(0.08f, 0.08f);
+            faceRt.anchorMax = new Vector2(0.92f, 0.92f);
+            faceRt.offsetMin = Vector2.zero;
+            faceRt.offsetMax = Vector2.zero;
+            var faceImg = faceGo.GetComponent<Image>();
+            faceImg.preserveAspect = true;
+            faceImg.raycastTarget = false;
+
+            TextMeshProUGUI? fallbackTxt = null;
+            if (font != null)
+            {
+                var txtGo = new GameObject("FallbackText");
+                txtGo.SetActive(false);
+                txtGo.transform.SetParent(cardGo.transform, false);
+                Stretch(txtGo.AddComponent<RectTransform>());
+                fallbackTxt = txtGo.AddComponent<TextMeshProUGUI>();
+                fallbackTxt.font = font;
+                fallbackTxt.fontSize = 11f;
+                fallbackTxt.textWrappingMode = TextWrappingModes.NoWrap;
+                fallbackTxt.fontStyle = FontStyles.Bold;
+                fallbackTxt.color = new Color(0.12f, 0.16f, 0.22f, 1f);
+                fallbackTxt.alignment = TextAlignmentOptions.Center;
+                fallbackTxt.raycastTarget = false;
+                txtGo.SetActive(false);
+            }
+
+            var markBadge = new GameObject("MarkStar", typeof(RectTransform), typeof(Image));
+            markBadge.transform.SetParent(cardGo.transform, false);
+            var mRt = (RectTransform)markBadge.transform;
+            mRt.anchorMin = new Vector2(0.62f, 0.04f);
+            mRt.anchorMax = new Vector2(0.96f, 0.28f);
+            mRt.offsetMin = Vector2.zero;
+            mRt.offsetMax = Vector2.zero;
+            var mImg = markBadge.GetComponent<Image>();
+            mImg.color = GoldBadgeColor;
+            mImg.raycastTarget = false;
+            markBadge.SetActive(false);
+
+            return (cardGo, faceImg, fallbackTxt, markBadge);
+        }
+
+        private void SyncOpponentAnchors(V3TableRenderState state)
+        {
+            if (_opponentAnchorsRoot == null) return;
+
+            bool anyVisible = state.HasBoardData && state.IsPrivateAuthorized;
+            _opponentAnchorsRoot.gameObject.SetActive(anyVisible);
+
+            for (int s = 1; s <= 3; s++)
+            {
+                Button? btn = _opponentAnchorButtons[s];
+                if (btn == null) continue;
+                bool active = anyVisible && state.Public[s].KnownHandTileIds.Count > 0;
+                btn.gameObject.SetActive(active);
+                btn.interactable = active;
+            }
+        }
+
+        private void SyncOwnSleevePocket(V3TableRenderState? state)
+        {
+            if (_ownSleevePocketRoot == null) return;
+
+            bool show = _graphic != null &&
+                        _graphic.RenderOwnHand &&
+                        state != null &&
+                        state.HasBoardData &&
+                        state.IsPrivateAuthorized &&
+                        state.SleeveTiles.Count > 0;
+
+            _ownSleevePocketRoot.gameObject.SetActive(show);
+            if (!show || state == null)
+            {
+                _visibleSleeveTileCount = 0;
+                for (int i = 0; i < _ownSleeveCardRoots.Length; i++)
+                {
+                    if (_ownSleeveCardRoots[i] != null) _ownSleeveCardRoots[i]!.SetActive(false);
+                }
+                return;
+            }
+
+            int count = Mathf.Min(state.SleeveTiles.Count, MaxOwnSleeveTiles);
+            _visibleSleeveTileCount = count;
+            float panelWidth = Mathf.Max(104f, 16f + count * 30f);
+            _ownSleevePocketRoot.sizeDelta = new Vector2(panelWidth, 74f);
+            if (_ownSleeveHeaderText != null)
+            {
+                _ownSleeveHeaderText.text = $"袖牌 {count}张 | 不可打出";
+            }
+
+            for (int i = 0; i < _ownSleeveCardRoots.Length; i++)
+            {
+                GameObject? card = _ownSleeveCardRoots[i];
+                if (card == null) continue;
+                if (i < count)
+                {
+                    int face = state.SleeveTiles[i];
+                    bool marked = i < state.SleeveTileMarked.Count && state.SleeveTileMarked[i];
+                    card.SetActive(true);
+                    ApplyCardVisual(_ownSleeveFaceImages[i], _ownSleeveFallbackTexts[i], face);
+                    if (_ownSleeveMarkBadges[i] != null) _ownSleeveMarkBadges[i]!.SetActive(marked);
+                }
+                else
+                {
+                    card.SetActive(false);
+                }
+            }
+        }
+
+        private void SyncOpponentBubble(V3TableRenderState state)
+        {
+            if (_opponentBubbleRoot == null) return;
+
+            if (_openBubbleSeat < 1 ||
+                _openBubbleSeat > 3 ||
+                !state.HasBoardData ||
+                !state.IsPrivateAuthorized ||
+                state.Public[_openBubbleSeat].KnownHandTileIds.Count == 0)
+            {
+                CloseOpponentBubble();
+                return;
+            }
+
+            V3PublicSeat seat = state.Public[_openBubbleSeat];
+            int count = Mathf.Min(seat.KnownHandTileIds.Count, MaxOpponentBubbleTiles);
+            _visibleBubbleTileCount = count;
+
+            if (_opponentBubbleBackdropGo != null) _opponentBubbleBackdropGo.SetActive(true);
+            _opponentBubbleRoot.gameObject.SetActive(true);
+
+            int wind = seat.Wind >= 0 && seat.Wind < V3TableRenderState.Winds.Length ? seat.Wind : -1;
+            string seatName = _openBubbleSeat switch
+            {
+                1 => "上家",
+                2 => "对家",
+                3 => "下家",
+                _ => "对手"
+            };
+            string windPrefix = wind >= 0 ? $"[{V3TableRenderState.Winds[wind]}] " : string.Empty;
+            if (_opponentBubbleTitle != null)
+            {
+                _opponentBubbleTitle.text = $"{windPrefix}{seatName} 落汗 ({seat.KnownHandTileIds.Count}张)";
+            }
+
+            const float cardW = 28f;
+            const float cardH = 38f;
+            const float gapX = 4f;
+            const float gapY = 4f;
+            int cols = Mathf.Clamp(count, 1, 6);
+            int rows = Mathf.Max(1, (count + 5) / 6);
+            float bubbleW = Mathf.Max(196f, 20f + cols * cardW + Mathf.Max(0, cols - 1) * gapX);
+            float bubbleH = 38f + rows * cardH + Mathf.Max(0, rows - 1) * gapY;
+            _opponentBubbleRoot.sizeDelta = new Vector2(bubbleW, bubbleH);
+
+            for (int i = 0; i < _opponentBubbleTileCards.Length; i++)
+            {
+                GameObject? card = _opponentBubbleTileCards[i];
+                if (card == null) continue;
+                if (i < count)
+                {
+                    int col = i % 6;
+                    int row = i / 6;
+                    var rt = (RectTransform)card.transform;
+                    rt.anchorMin = rt.anchorMax = new Vector2(0f, 1f);
+                    rt.pivot = new Vector2(0f, 1f);
+                    rt.anchoredPosition = new Vector2(10f + col * (cardW + gapX), -28f - row * (cardH + gapY));
+
+                    int face = i < seat.KnownHandFaces.Count
+                        ? seat.KnownHandFaces[i]
+                        : (V3FaceCatalog.TryMapTileIdToFaceIndex(seat.KnownHandTileIds[i], out int f) ? f : -1);
+                    uint entityId = seat.KnownHandTileIds[i];
+                    card.name = $"V3OpponentBubbleTile_{i}_id{entityId}";
+                    card.SetActive(true);
+                    ApplyCardVisual(_opponentBubbleTileFaces[i], _opponentBubbleTileFallbacks[i], face);
+                }
+                else
+                {
+                    card.SetActive(false);
+                }
+            }
+
+            PositionOpponentBubble(_openBubbleSeat, bubbleW, bubbleH);
+        }
+
+        private void PositionOpponentBubble(int screenSeat, float bubbleW, float bubbleH)
+        {
+            if (_opponentBubbleRoot == null) return;
+            var parentRt = transform as RectTransform;
+            Rect parentRect = parentRt != null ? parentRt.rect : default;
+            float w = parentRect.width > 1f ? parentRect.width : DesignViewport.DesignWidth;
+            float h = parentRect.height > 1f ? parentRect.height : DesignViewport.DesignHeight;
+
+            float scaleX = w / DesignViewport.DesignWidth;
+            float scaleY = h / DesignViewport.DesignHeight;
+
+            // Default anchor positions relative to DesignViewport coordinates (top-left origin 1280x720).
+            // Positioned on open felt beside each opponent's hand while staying strictly clear of upper
+            // banners (-285, +198..+254 / +225, +212..+240) and lower own hand / cheat controls.
+            float targetDesignX;
+            float targetDesignY;
+            if (screenSeat == 1)
+            {
+                targetDesignX = 280f + (bubbleW * 0.5f) / Mathf.Max(0.25f, scaleX);
+                targetDesignY = 390f;
+            }
+            else if (screenSeat == 3)
+            {
+                targetDesignX = 1000f - (bubbleW * 0.5f) / Mathf.Max(0.25f, scaleX);
+                targetDesignY = 390f;
+            }
+            else
+            {
+                targetDesignX = 640f;
+                targetDesignY = 88f + (bubbleH * 0.5f) / Mathf.Max(0.25f, scaleY);
+            }
+
+            float posX = (targetDesignX / DesignViewport.DesignWidth - 0.5f) * w;
+            float posY = (0.5f - targetDesignY / DesignViewport.DesignHeight) * h;
+
+            float halfW = bubbleW * 0.5f;
+            float halfH = bubbleH * 0.5f;
+            float minX = -w * 0.5f + halfW + 8f;
+            float maxX = w * 0.5f - halfW - 8f;
+            // Reserve the bottom lane for own hand and bottom action/cheat buttons.
+            float bottomReserve = Mathf.Min(h * 0.35f, 136f * scaleY);
+            float minY = -h * 0.5f + bottomReserve + halfH;
+            float maxY = h * 0.5f - halfH - 8f;
+            if (minY > maxY) minY = maxY = 0f;
+
+            _opponentBubbleRoot.anchorMin = _opponentBubbleRoot.anchorMax = new Vector2(0.5f, 0.5f);
+            _opponentBubbleRoot.pivot = new Vector2(0.5f, 0.5f);
+            _opponentBubbleRoot.anchoredPosition = new Vector2(
+                Mathf.Clamp(posX, minX, maxX),
+                Mathf.Clamp(posY, minY, maxY));
+        }
+
+        private void ApplyCardVisual(Image? faceImg, TextMeshProUGUI? fallbackTxt, int faceIndex)
+        {
+            Sprite? sprite = _faceSprites != null && faceIndex >= 0 && faceIndex < _faceSprites.Length
+                ? _faceSprites[faceIndex]
+                : null;
+            if (faceImg != null)
+            {
+                faceImg.sprite = sprite;
+                faceImg.enabled = sprite != null;
+                faceImg.color = Color.white;
+            }
+            if (fallbackTxt != null)
+            {
+                bool showText = sprite == null && faceIndex >= 0;
+                fallbackTxt.gameObject.SetActive(showText);
+                if (showText)
+                {
+                    fallbackTxt.text = FormatFaceShortLabel(faceIndex);
+                }
+            }
+        }
+
+        private static string FormatFaceShortLabel(int faceIndex)
+        {
+            if (faceIndex == 34) return "红5m";
+            if (faceIndex == 35) return "红5p";
+            if (faceIndex == 36) return "红5s";
+            if (faceIndex >= 0 && faceIndex < 9) return $"{faceIndex + 1}m";
+            if (faceIndex >= 9 && faceIndex < 18) return $"{faceIndex - 8}p";
+            if (faceIndex >= 18 && faceIndex < 27) return $"{faceIndex - 17}s";
+            if (faceIndex == 27) return "东";
+            if (faceIndex == 28) return "南";
+            if (faceIndex == 29) return "西";
+            if (faceIndex == 30) return "北";
+            if (faceIndex == 31) return "白";
+            if (faceIndex == 32) return "发";
+            if (faceIndex == 33) return "中";
+            return "?";
+        }
+
         private static V3Appearance CloneAppearance(V3Appearance source)
         {
             return new V3Appearance
@@ -430,6 +1061,23 @@ namespace Mahjong.Unity.UI.Prototype
             public void OnPointerDown(PointerEventData eventData)
             {
                 _onPointerDown?.Invoke(_slotIndex);
+            }
+        }
+
+        private sealed class V3OpponentAnchorHitTarget : MonoBehaviour, ICanvasRaycastFilter
+        {
+            private V3TableGraphic? _graphic;
+            private int _screenSeat;
+
+            public void Configure(V3TableGraphic graphic, int screenSeat)
+            {
+                _graphic = graphic;
+                _screenSeat = screenSeat;
+            }
+
+            public bool IsRaycastLocationValid(Vector2 sp, Camera eventCamera)
+            {
+                return _graphic != null && _graphic.IsPointInsideOpponentAnchorScreenPoint(_screenSeat, sp, eventCamera);
             }
         }
     }

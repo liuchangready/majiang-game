@@ -165,6 +165,8 @@ namespace Mahjong.Unity.UI.Prototype
         }
 
         private static readonly Color Gold = C(0xffd782), Shadow = C(0x081326, .58f);
+        private static readonly Color PreselectCyan = new Color(0.24f, 0.88f, 0.96f, 0.95f);
+        private static readonly Color MarkAmber = new Color(1f, 0.78f, 0.18f, 0.92f);
         private static readonly Vector2[] Anchors =
         {
             new Vector2(1015, 566), new Vector2(32, 519), new Vector2(228, 18), new Vector2(882, 10)
@@ -411,6 +413,147 @@ namespace Mahjong.Unity.UI.Prototype
             return true;
         }
 
+        public bool IsPointInsideOpponentAnchorScreenPoint(int screenSeat, Vector2 screenPoint, Camera? eventCamera)
+        {
+            if (screenSeat < 1 || screenSeat > 3) return false;
+            V3PublicSeat seat = Model.Public[screenSeat];
+            if (!Model.HasBoardData || seat.KnownHandTileIds.Count == 0) return false;
+            if (!TryScreenToTablePoint(screenPoint, eventCamera, out Vector2 pt)) return false;
+
+            if (TryGetOpponentHandTableRect(screenSeat, out Rect handRect, padding: 6f) && handRect.Contains(pt))
+            {
+                return true;
+            }
+
+            Vector2 windCenter = MapPoint(groupIndex: -1, WindPoint(screenSeat), Skin);
+            return (pt - windCenter).sqrMagnitude <= 22f * 22f;
+        }
+
+        public bool TryGetOpponentHandTableRect(int screenSeat, out Rect tableRect, float padding = 0f)
+        {
+            tableRect = default;
+            if (screenSeat < 1 || screenSeat > 3) return false;
+            V3PublicSeat seat = Model.Public[screenSeat];
+            if (seat.Count <= 0) return false;
+
+            bool hasDraw = seat.SplitDraw && seat.Count > 0;
+            int n = Math.Max(0, seat.Count - (hasDraw ? 1 : 0));
+
+            if (screenSeat == 2)
+            {
+                const float w = 26.6f;
+                const float h = 36f;
+                const float y = 14f;
+                float mainStart = 755f - w * n;
+                float minX = hasDraw ? (mainStart - 38.6f) : mainStart;
+                float maxX = mainStart + w * n;
+                Vector2 p0 = MapPoint(2, new Vector2(minX, y), Skin);
+                Vector2 p1 = MapPoint(2, new Vector2(maxX, y + h), Skin);
+                tableRect = Rect.MinMaxRect(
+                    Mathf.Min(p0.x, p1.x) - padding,
+                    Mathf.Min(p0.y, p1.y) - padding,
+                    Mathf.Max(p0.x, p1.x) + padding,
+                    Mathf.Max(p0.y, p1.y) + padding);
+                return true;
+            }
+
+            float minSx = float.MaxValue, maxSx = float.MinValue, minSy = float.MaxValue, maxSy = float.MinValue;
+            void Expand(float slotCoord)
+            {
+                Vector2[] corners =
+                {
+                    SidePoint(screenSeat, slotCoord, -10.5f, 0f, Perspective),
+                    SidePoint(screenSeat, slotCoord, 4.3f, 13.5f, Perspective)
+                };
+                for (int k = 0; k < corners.Length; k++)
+                {
+                    Vector2 mp = MapPoint(screenSeat, corners[k], Skin);
+                    if (mp.x < minSx) minSx = mp.x;
+                    if (mp.x > maxSx) maxSx = mp.x;
+                    if (mp.y < minSy) minSy = mp.y;
+                    if (mp.y > maxSy) maxSy = mp.y;
+                }
+            }
+
+            if (n > 0)
+            {
+                Expand(0f);
+                Expand(n);
+            }
+            if (hasDraw)
+            {
+                Expand(n + 0.55f);
+                Expand(n + 1.55f);
+            }
+
+            if (minSx > maxSx) return false;
+            tableRect = Rect.MinMaxRect(minSx - padding, minSy - padding, maxSx + padding, maxSy + padding);
+            return true;
+        }
+
+        public bool TryGetOpponentAnchorNormalizedPoint(int screenSeat, out Vector2 normalizedAnchor)
+        {
+            normalizedAnchor = new Vector2(0.5f, 0.5f);
+            if (!TryGetOpponentHandTableRect(screenSeat, out Rect r, padding: 0f))
+            {
+                return false;
+            }
+
+            float tx = screenSeat switch
+            {
+                1 => r.xMax + 10f,
+                3 => r.xMin - 10f,
+                _ => r.center.x
+            };
+            float ty = screenSeat switch
+            {
+                2 => r.yMax + 10f,
+                _ => r.center.y
+            };
+            normalizedAnchor = new Vector2(
+                Mathf.Clamp01(tx / TableDesignWidth),
+                Mathf.Clamp01(1f - ty / TableDesignHeight));
+            return true;
+        }
+
+        public static bool TryComputeSideTileFaceQuad(
+            int seat,
+            float slotIndex,
+            bool usePerspective,
+            out Vector2 a,
+            out Vector2 b,
+            out Vector2 c,
+            out Vector2 d)
+        {
+            if (seat != 1 && seat != 3)
+            {
+                a = b = c = d = Vector2.zero;
+                return false;
+            }
+
+            bool left = seat == 1;
+            float i = slotIndex;
+            float iNext = left ? i + 1f : i - 1f;
+            Vector2 A(float p) => SidePoint(seat, p, 0f, 0f, usePerspective);
+            Vector2 F(float p) => SidePoint(seat, p, 4.3f, 13.5f, usePerspective);
+
+            if (left)
+            {
+                a = A(iNext);
+                b = A(i);
+                c = F(i);
+                d = F(iNext);
+            }
+            else
+            {
+                a = A(i);
+                b = A(iNext);
+                c = F(iNext);
+                d = F(i);
+            }
+            return true;
+        }
+
         public bool TryHitTestOwnTile(Vector2 screenPoint, Camera? eventCamera, out int slotIndex)
         {
             slotIndex = -1;
@@ -559,7 +702,18 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
-        private void Standing(float x, float y, int count, bool hidden, int slot = 0, bool lifted = false, int? overrideTile = null, bool disabled = false)
+        private void Standing(
+            float x,
+            float y,
+            int count,
+            bool hidden,
+            int slot = 0,
+            bool lifted = false,
+            int? overrideTile = null,
+            bool disabled = false,
+            IReadOnlyList<int>? knownSlotFaces = null,
+            bool markedOverride = false,
+            bool preselectedOverride = false)
         {
             if (count <= 0) return;
             float w = hidden ? 26.6f : OwnTileWidth, h = hidden ? 36 : OwnTileHeight, cap = hidden ? 6.5f : OwnTileCap, end = x + w * count;
@@ -601,16 +755,39 @@ namespace Mahjong.Unity.UI.Prototype
             for (int j = 0; j <= count; j++)
             {
                 float u = x + w * j;
-                Line(Top(u), Face(u), Seam, .64f);
-                Line(Face(u), Base(u), Seam, hidden ? .76f : 1.12f);
-                if (j == count) break;
+                if (j == count)
+                {
+                    Line(Top(u), Face(u), Seam, .64f);
+                    Line(Face(u), Base(u), Seam, hidden ? .76f : 1.12f);
+                    break;
+                }
+
+                int key = slot + j;
                 if (hidden)
                 {
-                    Motif(new Vector2(u + w / 2, y + 21), Vector2.right * 5, Vector2.up * 5);
+                    int knownFace = (knownSlotFaces != null && key >= 0 && key < knownSlotFaces.Count)
+                        ? knownSlotFaces[key]
+                        : -1;
+                    if (knownFace >= 0)
+                    {
+                        Vector2 fa = Face(u) + new Vector2(1.1f, 1.1f);
+                        Vector2 fb = Face(u + w) + new Vector2(-1.1f, 1.1f);
+                        Vector2 fc = Base(u + w) + new Vector2(-1.1f, -1.1f);
+                        Vector2 fd = Base(u) + new Vector2(1.1f, -1.1f);
+                        Color baseVeil = Color.Lerp(Paper, Color.white, 0.35f);
+                        Color veilTop = new Color(baseVeil.r, baseVeil.g, baseVeil.b, 0.74f);
+                        Color veilBot = new Color(baseVeil.r * 0.92f, baseVeil.g * 0.92f, baseVeil.b * 0.92f, 0.74f);
+                        Quad(fa, fb, fc, fd, veilTop, veilBot);
+                        Glyph(fa, fb, fc, fd, knownFace, side: false, tint: new Color(1f, 1f, 1f, 0.92f));
+                        Outline(fa, fb, fc, fd, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.82f), 1.15f);
+                    }
+                    else
+                    {
+                        Motif(new Vector2(u + w / 2, y + 21), Vector2.right * 5, Vector2.up * 5);
+                    }
                 }
                 else
                 {
-                    int key = slot + j;
                     int value = overrideTile ?? (key < Model.Hand.Count ? Model.Hand[key] : -1);
                     Vector2 fa = Face(u);
                     Vector2 fb = Face(u + w);
@@ -622,12 +799,34 @@ namespace Mahjong.Unity.UI.Prototype
                         Color shinyFace = Color.Lerp(surface, new Color(0.82f, 0.86f, 0.92f, 1f), 0.36f);
                         Quad(fa, fb, fc, fd, shinyFace, Color.Lerp(shinyFace, Color.black, .065f));
                     }
+
+                    bool isPreselected = preselectedOverride ||
+                                         (!overrideTile.HasValue && key >= 0 && key < Model.HandPreselected.Count && Model.HandPreselected[key]);
+                    bool isMarked = markedOverride ||
+                                    (!overrideTile.HasValue && key >= 0 && key < Model.HandMarked.Count && Model.HandMarked[key]);
+
                     Glyph(fa, fb, fc, fd, value, side: false, tint: glyphTint);
                     if (shiny)
                     {
                         SweepQuad(fa, fb, fc, fd, rotated: false, intensity: disabled ? 0.55f : 1f);
                     }
+
+                    if (isPreselected)
+                    {
+                        Quad(fa, fb, fc, fd, new Color(PreselectCyan.r, PreselectCyan.g, PreselectCyan.b, 0.20f));
+                        Outline(Top(u), Top(u + w), Base(u + w), Base(u), PreselectCyan, 2.0f);
+                    }
+                    else if (isMarked)
+                    {
+                        Vector2 barC = Vector2.Lerp(fb, fc, 0.09f);
+                        Vector2 barD = Vector2.Lerp(fa, fd, 0.09f);
+                        Quad(fa, fb, barC, barD, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.88f));
+                        Outline(fa + new Vector2(1.5f, 1.5f), fb + new Vector2(-1.5f, 1.5f), fc + new Vector2(-1.5f, -1.5f), fd + new Vector2(1.5f, -1.5f), MarkAmber, 1.4f);
+                    }
                 }
+
+                Line(Top(u), Face(u), Seam, .64f);
+                Line(Face(u), Base(u), Seam, hidden ? .76f : 1.12f);
             }
             if (lifted) Outline(Top(x), Top(end), Base(end), Base(x), Gold, 2.4f);
         }
@@ -671,7 +870,17 @@ namespace Mahjong.Unity.UI.Prototype
                 TryComputeOwnTileOutline(n, n, true, sel, out Vector2 dTopLeft, out _, out _, out Vector2 dFaceLeft, out _, out _))
             {
                 bool up = sel == n;
-                Standing(dFaceLeft.x, dTopLeft.y, 1, false, n, lifted: up, overrideTile: Model.Drawn, disabled: Model.DrawnDisabled);
+                Standing(
+                    dFaceLeft.x,
+                    dTopLeft.y,
+                    1,
+                    false,
+                    n,
+                    lifted: up,
+                    overrideTile: Model.Drawn,
+                    disabled: Model.DrawnDisabled,
+                    markedOverride: Model.DrawnMarked,
+                    preselectedOverride: Model.DrawnPreselected);
             }
         }
 
@@ -701,7 +910,7 @@ namespace Mahjong.Unity.UI.Prototype
             return new Vector2(x, y + dy);
         }
 
-        private void Side(int s, float first, int count)
+        private void Side(int s, float first, int count, IReadOnlyList<int>? knownSlotFaces = null, int slotBase = 0)
         {
             if (count <= 0) return;
             bool left = s == 1;
@@ -714,20 +923,47 @@ namespace Mahjong.Unity.UI.Prototype
             Vector2 Lip(float i) => At(i, -2.7f, 0);
 
             Quad(A(far), A(near), B(near), B(far), Color.Lerp(Edge, Color.white, .68f), Color.Lerp(Edge, Color.white, .88f));
-            Quad(A(far), A(near), Lip(near), Lip(far), Back);
             Quad(A(far), A(near), F(near), F(far), Back, Color.Lerp(Back, Color.black, .14f));
             Line(B(far), B(near), Seam, .7f);
             Line(F(far), F(near), Seam, .7f);
             Line(A(far), A(near), Edge, .6f);
+
+            for (int j = 0; j < count; j++)
+            {
+                float i = left ? far + j : far - j;
+                float iNext = left ? i + 1f : i - 1f;
+                int key = slotBase + j;
+                int knownFace = (knownSlotFaces != null && key >= 0 && key < knownSlotFaces.Count)
+                    ? knownSlotFaces[key]
+                    : -1;
+                if (knownFace >= 0 && TryComputeSideTileFaceQuad(s, i, Perspective, out Vector2 qa, out Vector2 qb, out Vector2 qc, out Vector2 qd))
+                {
+                    Vector2 qCenter = (qa + qb + qc + qd) * 0.25f;
+                    const float inset = 0.96f;
+                    Vector2 ia = Vector2.Lerp(qCenter, qa, inset);
+                    Vector2 ib = Vector2.Lerp(qCenter, qb, inset);
+                    Vector2 ic = Vector2.Lerp(qCenter, qc, inset);
+                    Vector2 id = Vector2.Lerp(qCenter, qd, inset);
+                    Color baseVeil = Color.Lerp(Paper, Color.white, 0.35f);
+                    Color veilTop = new Color(baseVeil.r, baseVeil.g, baseVeil.b, 0.74f);
+                    Color veilBot = new Color(baseVeil.r * 0.92f, baseVeil.g * 0.92f, baseVeil.b * 0.92f, 0.74f);
+                    Quad(ia, ib, ic, id, veilTop, veilBot);
+                    Glyph(ia, ib, ic, id, knownFace, side: false, tint: new Color(1f, 1f, 1f, 0.92f));
+                    Outline(ia, ib, ic, id, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.82f), 1.15f);
+                }
+                else
+                {
+                    Quad(A(i), A(iNext), Lip(iNext), Lip(i), Back);
+                    Motif(At(i + (left ? .5f : -.5f), 2.15f, 6.75f),
+                        (A(i + (left ? 1 : -1)) - A(i)) * .19f, (F(i) - A(i)) * .165f);
+                }
+            }
 
             for (int j = 0; j <= count; j++)
             {
                 float i = left ? far + j : far - j;
                 Line(B(i), A(i), Seam, .62f);
                 Line(A(i), F(i), Seam, .72f);
-                if (j == count) break;
-                Motif(At(i + (left ? .5f : -.5f), 2.15f, 6.75f),
-                    (A(i + (left ? 1 : -1)) - A(i)) * .19f, (F(i) - A(i)) * .165f);
             }
 
             // Continue the back strip over the exposed end of the standing stack.
@@ -742,16 +978,17 @@ namespace Mahjong.Unity.UI.Prototype
             if (seat.Count <= 0) return;
             bool hasDraw = seat.SplitDraw && seat.Count > 0;
             int n = Math.Max(0, seat.Count - (hasDraw ? 1 : 0));
+            IReadOnlyList<int>? knownSlots = seat.KnownHandSlotFaces.Count > 0 ? seat.KnownHandSlotFaces : null;
             if (s == 2)
             {
                 float x = 755 - 26.6f * n;
-                Standing(x, 14, n, true);
-                if (hasDraw) Standing(x - 38.6f, 14, 1, true);
+                Standing(x, 14, n, true, slot: 0, knownSlotFaces: knownSlots);
+                if (hasDraw) Standing(x - 38.6f, 14, 1, true, slot: n, knownSlotFaces: knownSlots);
                 return;
             }
-            if (s == 3 && hasDraw) Side(s, n + .55f, 1);
-            Side(s, 0, n);
-            if (s == 1 && hasDraw) Side(s, n + .55f, 1);
+            if (s == 3 && hasDraw) Side(s, n + .55f, 1, knownSlots, slotBase: n);
+            Side(s, 0, n, knownSlots, slotBase: 0);
+            if (s == 1 && hasDraw) Side(s, n + .55f, 1, knownSlots, slotBase: n);
         }
 
         private static Vector2 Rotate(int s, float u, float v)
@@ -804,11 +1041,23 @@ namespace Mahjong.Unity.UI.Prototype
 
         private readonly List<(Vector2 point, bool back)> contour = new List<(Vector2, bool)>(24);
         private readonly List<Vector2> baseline = new List<Vector2>(12);
-        private readonly List<(float x, float y, float w, float h, int tile, bool rotated)> panels =
-            new List<(float, float, float, float, int, bool)>(10);
+        private readonly List<(float x, float y, float w, float h, int tile, bool rotated, bool marked)> panels =
+            new List<(float, float, float, float, int, bool, bool)>(10);
 
         // One stepped contour for a complete row. Internal edges never get a side wall.
-        private void Pile(int seat, IList<int> tiles, int first, int count, int turn, bool add, float right, int row = -1, int addedTile = -1, float uOffset = 0f)
+        private void Pile(
+            int seat,
+            IList<int> tiles,
+            int first,
+            int count,
+            int turn,
+            bool add,
+            float right,
+            int row = -1,
+            int addedTile = -1,
+            float uOffset = 0f,
+            IList<bool>? markedFlags = null,
+            bool addedMarked = false)
         {
             if (count <= 0) return;
             bool river = row >= 0;
@@ -831,13 +1080,15 @@ namespace Mahjong.Unity.UI.Prototype
                 // Side riichi tiles keep their inner edge on the same line as upright tiles.
                 float end = sideRiver ? y - h + depth : y;
                 float far = end - depth;
-                bool back = tiles[first + i] < 0;
+                int tileIdx = first + i;
+                bool back = tiles[tileIdx] < 0;
+                bool tileMarked = !back && markedFlags != null && tileIdx >= 0 && tileIdx < markedFlags.Count && markedFlags[tileIdx];
                 // Base contour covers the ground layer (z = 0..thickness).
                 if (i == 0 || contour[contour.Count - 1].point.y != far)
                     contour.Add((new Vector2(u, far), i == 0 || far < contour[contour.Count - 1].point.y ? back : tiles[first + i - 1] < 0));
                 contour.Add((new Vector2(u + width, far), back));
                 baseline.Add(new Vector2(u, end));
-                panels.Add((u, end - depth, width, depth, tiles[first + i], turned));
+                panels.Add((u, end - depth, width, depth, tiles[tileIdx], turned, tileMarked));
                 if (extra)
                 {
                     // AddedKan fourth tile sits as a distinct upper layer (z < 0 -> above the called tile),
@@ -900,16 +1151,31 @@ namespace Mahjong.Unity.UI.Prototype
                 {
                     SweepQuad(a, b, c, d, rotated: t.rotated);
                 }
+                if (t.marked)
+                {
+                    DrawTileMarkOverlay(a, b, c, d);
+                }
                 Outline(a, b, c, d, Seam, .65f);
                 if (hasStackedAdded && t.rotated)
                 {
-                    DrawStackedAddedKanTile(seat, stackedX, stackedY, stackedW, stackedH, thickness, stackedTile);
+                    DrawStackedAddedKanTile(seat, stackedX, stackedY, stackedW, stackedH, thickness, stackedTile, addedMarked);
                     hasStackedAdded = false;
                 }
             }
         }
 
-        private void DrawStackedAddedKanTile(int seat, float x, float y, float w, float h, float thickness, int tile)
+        private void DrawTileMarkOverlay(Vector2 a, Vector2 b, Vector2 c, Vector2 d)
+        {
+            Vector2 center = (a + b + c + d) * 0.25f;
+            Vector2 ia = Vector2.Lerp(center, a, 0.88f);
+            Vector2 ib = Vector2.Lerp(center, b, 0.88f);
+            Vector2 ic = Vector2.Lerp(center, c, 0.88f);
+            Vector2 id = Vector2.Lerp(center, d, 0.88f);
+            Quad(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.22f));
+            Outline(ia, ib, ic, id, MarkAmber, 1.35f);
+        }
+
+        private void DrawStackedAddedKanTile(int seat, float x, float y, float w, float h, float thickness, int tile, bool marked = false)
         {
             // Upper layer sits cleanly above the ground layer (zTop < 0 == closer to camera / stacked tier),
             // with its bottom edge resting on the z = 0 plane of the called tile below.
@@ -961,6 +1227,10 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 SweepQuad(ta, tb, tc, td, rotated: true);
             }
+            if (marked && tile >= 0)
+            {
+                DrawTileMarkOverlay(ta, tb, tc, td);
+            }
             Outline(ta, tb, tc, td, Seam, .65f);
         }
 
@@ -980,7 +1250,7 @@ namespace Mahjong.Unity.UI.Prototype
                 int rowCount = Math.Min(6, count - first);
                 int visualRow = (s == 0 && r >= 5) ? ((r - 5) % 4) : r;
                 float uOffset = (s == 0 && r >= 5) ? (124f + ((r - 5) / 4) * 116f) : 0f;
-                Pile(s, seat.River, first, rowCount, seat.Marker - first - 1, false, 0, visualRow, -1, uOffset);
+                Pile(s, seat.River, first, rowCount, seat.Marker - first - 1, false, 0, visualRow, -1, uOffset, seat.RiverMarked);
             }
         }
 
@@ -1004,7 +1274,7 @@ namespace Mahjong.Unity.UI.Prototype
                 {
                     var m = seat.Groups[i];
                     if (m.Values.Length == 0) continue;
-                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1);
+                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked);
                 }
                 return;
             }
@@ -1013,7 +1283,7 @@ namespace Mahjong.Unity.UI.Prototype
             foreach (var m in seat.Groups)
             {
                 if (m.Values.Length == 0) continue;
-                Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1);
+                Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked);
                 curRight -= m.Width + (s % 2 == 1 ? 27 : 10);
             }
         }
@@ -1069,6 +1339,10 @@ namespace Mahjong.Unity.UI.Prototype
                 Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .05f));
                 // Indicator tiles must NEVER receive dora-sweep treatment themselves.
                 Glyph(a, b, c, d, tile);
+                if (tile >= 0 && i < Model.DoraIndicatorsMarked.Count && Model.DoraIndicatorsMarked[i])
+                {
+                    DrawTileMarkOverlay(a, b, c, d);
+                }
                 Outline(a, b, c, d, Seam, .65f);
                 LastDoraSlotCount++;
             }

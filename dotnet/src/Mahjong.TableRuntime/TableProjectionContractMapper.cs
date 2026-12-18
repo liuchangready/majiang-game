@@ -263,7 +263,8 @@ namespace Mahjong.TableRuntime
             TableOwnerPrivateView owner,
             TableProjectionTimeContext time,
             IReadOnlyList<ProtocolEventRecord>? typedSettlementEvents = null,
-            IReadOnlyList<TablePublicConcealedMeldFact>? concealedMeldFacts = null)
+            IReadOnlyList<TablePublicConcealedMeldFact>? concealedMeldFacts = null,
+            bool revealMarkedTileLocations = false)
         {
             if (source == null)
             {
@@ -296,7 +297,8 @@ namespace Mahjong.TableRuntime
                 time,
                 source.Private.Cheat != null && source.Private.Cheat.HasPreparation,
                 OwnerSelectableTileIds(owner),
-                runtimeOfferRemainingMs);
+                runtimeOfferRemainingMs,
+                revealMarkedTileLocations);
             var ownerMelds = new List<MeldView>(owner.Melds.Count);
             for (int i = 0; i < owner.Melds.Count; i++)
             {
@@ -364,7 +366,8 @@ namespace Mahjong.TableRuntime
             TableProjectionTimeContext time,
             bool hasPreparation = false,
             IReadOnlyList<uint>? selectableTileIds = null,
-            long? runtimeOfferRemainingMillis = null)
+            long? runtimeOfferRemainingMillis = null,
+            bool revealMarkedTileLocations = false)
         {
             if (owner == null)
             {
@@ -390,7 +393,7 @@ namespace Mahjong.TableRuntime
 
             TileMarkView? tileMark = owner.MarkGroups.Count == 0 && (selectableTileIds == null || selectableTileIds.Count == 0)
                 ? null
-                : MapTileMark(owner.MarkGroups, selectableTileIds ?? Array.Empty<uint>());
+                : MapTileMark(owner.MarkGroups, selectableTileIds ?? Array.Empty<uint>(), revealMarkedTileLocations);
             long? offerRemaining = owner.LifecycleMode == Mahjong.Domain.Cheat.CheatLifecycleMode.RuntimeArming
                 ? runtimeOfferRemainingMillis
                 : (long?)null;
@@ -836,19 +839,27 @@ namespace Mahjong.TableRuntime
         }
         private static TileMarkView MapTileMark(
             IReadOnlyList<TableOwnerMarkGroupView> groups,
-            IReadOnlyList<uint> selectableTileIds)
+            IReadOnlyList<uint> selectableTileIds,
+            bool revealMarkedTileLocations = false)
         {
             var mapped = new List<TileMarkGroupView>(groups.Count);
             for (int i = 0; i < groups.Count; i++)
             {
                 TableOwnerMarkGroupView group = groups[i];
                 var tiles = new List<MarkedTileView>(group.TileIds.Count);
+                bool hasAuthorizedLocations = revealMarkedTileLocations && group.Locations.Count == group.TileIds.Count;
                 for (int t = 0; t < group.TileIds.Count; t++)
                 {
-                    // P3.2a carries identity and group generation only. Area/seat/river position
-                    // are not in the owner projection, so they are explicitly absent rather than
-                    // defaulted to a fabricated position.
-                    tiles.Add(new MarkedTileView(group.TileIds[t], string.Empty, ProtocolConstants.NoSeat, 0));
+                    if (hasAuthorizedLocations)
+                    {
+                        TableOwnerMarkedTileView loc = group.Locations[t];
+                        tiles.Add(new MarkedTileView(loc.TileId, loc.Area, loc.Seat, loc.RiverPosition));
+                    }
+                    else
+                    {
+                        // P3.2a/remote default carries identity and group generation only.
+                        tiles.Add(new MarkedTileView(group.TileIds[t], string.Empty, ProtocolConstants.NoSeat, 0));
+                    }
                 }
 
                 mapped.Add(new TileMarkGroupView(

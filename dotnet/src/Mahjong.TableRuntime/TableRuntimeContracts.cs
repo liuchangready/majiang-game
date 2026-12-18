@@ -121,6 +121,12 @@ namespace Mahjong.TableRuntime
         /// <summary>Optional responder finder for authoritative offer-timeout tsumogiri discards.</summary>
         public Func<RoundStateMachine, int, TileId, IReadOnlyList<int>>? DiscardEligibilityProvider { get; set; }
 
+        /// <summary>
+        /// Explicit opt-in for single-player/local owners to receive authorized mark area/seat/riverPosition
+        /// semantics on their own <see cref="TileMarkView"/>. Leaves P3.2a/remote redaction untouched when false.
+        /// </summary>
+        public bool RevealMarkedTileLocations { get; set; }
+
         internal void Validate()
         {
             if (string.IsNullOrWhiteSpace(RoomId))

@@ -31,17 +31,29 @@ namespace Mahjong.Unity.UI.Prototype
     public sealed class V3Group
     {
         public readonly int[] Values;
+        public readonly bool[] Marked;
         public readonly int Called;
         public readonly bool Added;
         public readonly int AddedValue;
+        public readonly bool AddedMarked;
         public int Width => Values.Length * 34 + (Called < 0 ? 0 : 10);
 
-        public V3Group(int[] values, int called, bool added = false, int addedValue = -1)
+        public V3Group(
+            int[] values,
+            int called,
+            bool added = false,
+            int addedValue = -1,
+            bool[]? marked = null,
+            bool addedMarked = false)
         {
             Values = values ?? Array.Empty<int>();
+            Marked = marked != null && marked.Length == Values.Length
+                ? marked
+                : new bool[Values.Length];
             Called = called;
             Added = added;
             AddedValue = addedValue;
+            AddedMarked = addedMarked;
         }
     }
 
@@ -57,7 +69,11 @@ namespace Mahjong.Unity.UI.Prototype
         public bool IsDealer;
         public bool IsCurrentTurn;
         public readonly List<int> River = new List<int>();
+        public readonly List<bool> RiverMarked = new List<bool>();
         public readonly List<V3Group> Groups = new List<V3Group>();
+        public readonly List<int> KnownHandSlotFaces = new List<int>(14);
+        public readonly List<uint> KnownHandTileIds = new List<uint>(12);
+        public readonly List<int> KnownHandFaces = new List<int>(12);
     }
 
     /// <summary>
@@ -76,14 +92,22 @@ namespace Mahjong.Unity.UI.Prototype
         public readonly List<int> Hand = new List<int>();
         public readonly List<bool> HandDisabled = new List<bool>();
         public readonly List<bool> HandMarked = new List<bool>();
+        public readonly List<bool> HandPreselected = new List<bool>();
         public int Drawn = -1;
         public bool DrawnDisabled;
         public bool DrawnMarked;
+        public bool DrawnPreselected;
         public int Selected = -1;
+
+        public readonly List<int> SleeveTiles = new List<int>();
+        public readonly List<uint> SleeveTileIds = new List<uint>();
+        public readonly List<bool> SleeveTileMarked = new List<bool>();
 
         public int DrawnSlotIndex => Drawn >= 0 ? Hand.Count : -1;
 
         public bool HasBoardData;
+        public bool IsPrivateAuthorized;
+        public int ViewerSeat = -1;
         public string RoundName = "-";
         public int Remaining;
         public int RiichiSticks;
@@ -91,6 +115,7 @@ namespace Mahjong.Unity.UI.Prototype
         public int DealerSeat = -1;
         public int CurrentTurnSeat = -1;
         public readonly List<int> DoraIndicators = new List<int>(5);
+        public readonly List<bool> DoraIndicatorsMarked = new List<bool>(5);
 
         public V3Appearance Skin = new V3Appearance();
 

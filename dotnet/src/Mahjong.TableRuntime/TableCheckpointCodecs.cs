@@ -926,8 +926,10 @@ namespace Mahjong.TableRuntime
             }
         }
 
-        private static void WriteTileMarks(BinaryWriter writer, TileMarkState state)
+        public static void WriteTileMarks(BinaryWriter writer, TileMarkState state)
         {
+            if (writer == null) throw new ArgumentNullException(nameof(writer));
+            if (state == null) throw new ArgumentNullException(nameof(state));
             writer.Write(state.Version);
             writer.Write(state.DealtRoundOrdinal);
             writer.Write(state.DealtRoundIds.Count);
@@ -959,8 +961,9 @@ namespace Mahjong.TableRuntime
             }
         }
 
-        private static TileMarkState ReadTileMarks(BinaryReader reader)
+        public static TileMarkState ReadTileMarks(BinaryReader reader)
         {
+            if (reader == null) throw new ArgumentNullException(nameof(reader));
             long version = reader.ReadInt64();
             int dealtOrdinal = reader.ReadInt32();
             int dealtCount = ReadCount(reader, 10000, "dealt round");

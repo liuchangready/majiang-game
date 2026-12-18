@@ -243,6 +243,21 @@ namespace Mahjong.TableRuntime
         }
 
         /// <summary>
+        /// Host-only settled TileMark state for cross-round match carry-over when the round has ended.
+        /// Returns null when the round is unfinished or carries no active mark groups.
+        /// </summary>
+        public Mahjong.Domain.Cheat.TileMarkState? GetSettledTileMarkState()
+        {
+            if (_round.GetResult() == null || _cheat == null || _cheat.TileMarks.Groups.Count == 0)
+            {
+                return null;
+            }
+
+            TileMarkTransition settled = _cheat.TileMarks.CompleteRound(_round.RoundId);
+            return settled.Success && settled.State.Groups.Count > 0 ? settled.State : null;
+        }
+
+        /// <summary>
         /// Host-only count of AI-paid cheat points already spent in the current round. It is
         /// derived from the authoritative ledger and the AI request-id prefix, so a recreated
         /// local driver can restore the same round's budget instead of resetting it.
@@ -9981,7 +9996,8 @@ namespace Mahjong.TableRuntime
             {
                 HideOffTurnSleeveWindow = _round.Spec.ConfirmSeatZeroDraw,
                 HideImmediateSleeveOffer = !identity.Audience.IsSpectator &&
-                    GetAutomaticRiichiSleeveChoiceForHost(identity.Audience.Seat).HasValue
+                    GetAutomaticRiichiSleeveChoiceForHost(identity.Audience.Seat).HasValue,
+                RevealMarkedTileLocations = !identity.Audience.IsSpectator && _options.RevealMarkedTileLocations
             };
 
             IReadOnlyList<TableProjectedEvent> events = committedEvents == null
@@ -10080,7 +10096,8 @@ namespace Mahjong.TableRuntime
                             capture.MonotonicMillis,
                             currentBootId: _durable?.BootId ?? string.Empty),
                         typedSettlement,
-                        data.ConcealedMeldFacts);
+                        data.ConcealedMeldFacts,
+                        _options.RevealMarkedTileLocations);
                     contract = new TableStreamContractFrame(
                         identity.SessionId,
                         _options.RoomId,

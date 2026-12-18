@@ -208,6 +208,10 @@ namespace Mahjong.LocalHost
                 CheatEconomy,
                 options.PlayerCharacterId,
                 options.CheatLifecycleMode);
+            if (options.CarriedTileMarks != null)
+            {
+                state = state.WithTileMarks(options.CarriedTileMarks);
+            }
             if (options.OpeningSelections != null)
             {
                 for (int seat = 0; seat < 4; seat++)
