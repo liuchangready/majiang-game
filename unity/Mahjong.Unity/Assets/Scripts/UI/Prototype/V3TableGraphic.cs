@@ -16,6 +16,14 @@ namespace Mahjong.Unity.UI.Prototype
         internal V3MotionScheduler? Motions;
         internal long MotionNow;
         internal bool MotionLayer;
+        internal bool HandOnlyLayer;
+        internal bool HideOwnHand;
+        internal V3SelectionMotion? SelectionMotion;
+        internal long SelectionNow;
+        internal V3PublicDrawMotion? PublicDraw;
+        internal V3MotionPose? LandingFlash;
+        internal float LandingFlashOpacity;
+        private Vector2 _motionVertexOffset;
 
         private Texture2D? sheet;
         private bool ownsSheet;
@@ -135,23 +143,53 @@ namespace Mahjong.Unity.UI.Prototype
 
         public bool TryOwnDrawFace(out V3MotionPose pose)
         {
+            if (Model.Drawn < 0) { pose = default; return false; }
+            return TryOwnSlotFace(Model.Hand.Count, out pose);
+        }
+
+        public bool TryOwnSlotFace(int slot, out V3MotionPose pose)
+        {
             pose = default;
             Span<Vector2> points = stackalloc Vector2[6];
-            if (Model.Drawn < 0 || !TryGetOwnTileOutlinePoints(Model.Hand.Count, points)) return false;
+            if (!TryGetOwnTileOutlinePoints(slot, points)) return false;
             pose = Pose(points[5], points[2], points[3], points[4], points[0], points[1], points[3], points[4]);
             return true;
         }
 
-        public bool TryOwnRiverFace(int index, out V3MotionPose pose)
+        public bool TryOpponentDrawFace(int seat, out V3MotionPose pose)
         {
             pose = default;
-            V3PublicSeat seat = Model.Public[0];
+            if (seat < 1 || seat > 3 || !Model.Public[seat].SplitDraw || Model.Public[seat].Count < 1) return false;
+            int n = Model.Public[seat].Count - 1;
+            Vector2 a, b, c, d;
+            if (seat == 2)
+            {
+                float x = 755f - 26.6f * n - 38.6f;
+                a = new Vector2(x, 20.5f); b = new Vector2(x + 26.6f, 20.5f);
+                c = new Vector2(x + 26.6f, 50f); d = new Vector2(x, 50f);
+            }
+            else if (!TryComputeSideTileFaceQuad(seat, n + (seat == 1 ? .55f : 1.55f), Perspective,
+                out a, out b, out c, out d)) return false;
+            a = MapPoint(seat, a, Skin); b = MapPoint(seat, b, Skin);
+            c = MapPoint(seat, c, Skin); d = MapPoint(seat, d, Skin);
+            pose = Pose(a, b, c, d, a, b, c, d);
+            return true;
+        }
+
+        public bool TryOwnRiverFace(int index, out V3MotionPose pose)
+            => TryRiverFace(0, index, out pose);
+
+        public bool TryRiverFace(int screenSeat, int index, out V3MotionPose pose)
+        {
+            pose = default;
+            if (screenSeat < 0 || screenSeat > 3) return false;
+            V3PublicSeat seat = Model.Public[screenSeat];
             if (index < 0 || index >= seat.River.Count || index == seat.Marker - 1) return false;
             int row = index / 6, first = row * 6;
-            RiverRowLayout(0, row, out int visualRow, out float offset);
+            RiverRowLayout(screenSeat, row, out int visualRow, out float offset);
             offset = RiverRunOffset(offset, first, index - first, seat.Marker);
-            RiverPileOrigin(0, visualRow, offset, out float u, out float y);
-            Vector2 P(float x, float v, float z = 0) => MapPoint(4, Project(0, x, v, z, true, Perspective), Skin);
+            RiverPileOrigin(screenSeat, visualRow, offset, out float u, out float y);
+            Vector2 P(float x, float v, float z = 0) => MapPoint(screenSeat + 4, Project(screenSeat, x, v, z, true, Perspective), Skin);
             Vector2 a = P(u, y - 26f), b = P(u + 18f, y - 26f);
             float depth = 2.6f * Skin.riverDepth / 100f;
             Vector2 c = P(u + 18f, y), d = P(u, y), bc = P(u + 18f, y, depth), bd = P(u, y, depth);
@@ -324,13 +362,39 @@ namespace Mahjong.Unity.UI.Prototype
 
         public bool TryGetOwnTileOutlinePoints(int slotIndex, Span<Vector2> tablePolygon, bool applySkinTransform = true)
         {
+            if (applySkinTransform && tablePolygon.Length >= 6 && Motions != null)
+            {
+                foreach (V3MotionTrack track in Motions.Tracks)
+                {
+                    if ((track.Plan.Kind != V3MotionKind.Draw && track.Plan.Kind != V3MotionKind.HandReorder) ||
+                        track.Plan.RiverIndex != slotIndex) continue;
+                    V3MotionSample sample = track.Sample(MotionNow);
+                    if (!sample.DynamicOwnsTile) break;
+                    V3MotionPose p = sample.Pose;
+                    tablePolygon[0] = new Vector2(p.TopA.X, p.TopA.Y);
+                    tablePolygon[1] = new Vector2(p.TopB.X, p.TopB.Y);
+                    tablePolygon[2] = new Vector2(p.B.X, p.B.Y);
+                    tablePolygon[3] = new Vector2(p.C.X, p.C.Y);
+                    tablePolygon[4] = new Vector2(p.D.X, p.D.Y);
+                    tablePolygon[5] = new Vector2(p.A.X, p.A.Y);
+                    return true;
+                }
+            }
             if (tablePolygon.Length < 6 ||
                 !TryComputeOwnTileOutline(
-                    slotIndex, Model.Hand.Count, Model.Drawn >= 0, Model.Selected,
+                    slotIndex, Model.Hand.Count, Model.Drawn >= 0, SelectionMotion == null ? Model.Selected : -1,
                     out Vector2 topLeft, out Vector2 topRight, out Vector2 faceRight,
                     out Vector2 faceLeft, out Vector2 baseRight, out Vector2 baseLeft))
             {
                 return false;
+            }
+
+            if (SelectionMotion != null)
+            {
+                float lift = SelectionMotion.Lift(slotIndex, SelectionNow);
+                var delta = new Vector2(0, lift);
+                topLeft -= delta; topRight -= delta; faceRight -= delta; faceLeft -= delta;
+                baseRight -= delta; baseLeft -= delta;
             }
 
             // Hexagonal silhouette shared identically with Standing() mesh generation.
@@ -638,7 +702,7 @@ namespace Mahjong.Unity.UI.Prototype
 
         private void Vert(Vector2 p, Color tint, Vector2 uv, Vector2 uv1 = default, Vector2 uv2 = default)
         {
-            p = Map(p);
+            p = Map(p) + _motionVertexOffset;
             var vert = UIVertex.simpleVert;
             vert.position = new Vector3(screen.xMin + p.x * screen.width / 1080f, screen.yMax - p.y * screen.height / 600f, 0f);
             vert.color = tint;
@@ -888,15 +952,22 @@ namespace Mahjong.Unity.UI.Prototype
             int i = 0;
             while (i < n)
             {
-                if (i == sel)
+                if (i == sel || IsHandSlotHidden(i) || (SelectionMotion != null && SelectionMotion.Lift(i, SelectionNow) > .001f))
                 {
+                    if (i != sel && !IsHandSlotHidden(i))
+                    {
+                        Span<Vector2> points = stackalloc Vector2[6];
+                        if (TryGetOwnTileOutlinePoints(i, points, false))
+                            Standing(points[5].x, points[0].y, 1, false, i, lifted: false, overrideTile: null, disabled: IsSlotDisabled(i));
+                    }
                     i++;
                     continue;
                 }
 
                 bool disabled = IsSlotDisabled(i);
                 int runStart = i;
-                while (i < n && i != sel && IsSlotDisabled(i) == disabled)
+                while (i < n && i != sel && !IsHandSlotHidden(i) &&
+                    (SelectionMotion == null || SelectionMotion.Lift(i, SelectionNow) <= .001f) && IsSlotDisabled(i) == disabled)
                 {
                     i++;
                 }
@@ -908,19 +979,19 @@ namespace Mahjong.Unity.UI.Prototype
                 }
             }
 
-            if (sel >= 0 && sel < n &&
-                TryComputeOwnTileOutline(sel, n, Model.Drawn >= 0, sel, out Vector2 sTopLeft, out _, out _, out Vector2 sFaceLeft, out _, out _))
+            Span<Vector2> selectedPoints = stackalloc Vector2[6];
+            if (sel >= 0 && sel < n && !IsHandSlotHidden(sel) && TryGetOwnTileOutlinePoints(sel, selectedPoints, false))
             {
-                Standing(sFaceLeft.x, sTopLeft.y, 1, false, sel, lifted: true, overrideTile: null, disabled: IsSlotDisabled(sel));
+                Standing(selectedPoints[5].x, selectedPoints[0].y, 1, false, sel, lifted: true, overrideTile: null, disabled: IsSlotDisabled(sel));
             }
 
-            if (Model.Drawn >= 0 &&
-                TryComputeOwnTileOutline(n, n, true, sel, out Vector2 dTopLeft, out _, out _, out Vector2 dFaceLeft, out _, out _))
+            Span<Vector2> drawnPoints = stackalloc Vector2[6];
+            if (Model.Drawn >= 0 && !IsHandSlotHidden(n) && TryGetOwnTileOutlinePoints(n, drawnPoints, false))
             {
                 bool up = sel == n;
                 Standing(
-                    dFaceLeft.x,
-                    dTopLeft.y,
+                    drawnPoints[5].x,
+                    drawnPoints[0].y,
                     1,
                     false,
                     n,
@@ -1031,12 +1102,12 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 float x = 755 - 26.6f * n;
                 Standing(x, 14, n, true, slot: 0, knownSlotFaces: knownSlots);
-                if (hasDraw) Standing(x - 38.6f, 14, 1, true, slot: n, knownSlotFaces: knownSlots);
+                if (hasDraw && PublicDraw?.ScreenSeat != s) Standing(x - 38.6f, 14, 1, true, slot: n, knownSlotFaces: knownSlots);
                 return;
             }
-            if (s == 3 && hasDraw) Side(s, n + .55f, 1, knownSlots, slotBase: n);
+            if (s == 3 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1, knownSlots, slotBase: n);
             Side(s, 0, n, knownSlots, slotBase: 0);
-            if (s == 1 && hasDraw) Side(s, n + .55f, 1, knownSlots, slotBase: n);
+            if (s == 1 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1, knownSlots, slotBase: n);
         }
 
         private static Vector2 Rotate(int s, float u, float v)
@@ -1346,7 +1417,15 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (Motions == null) return false;
             foreach (V3MotionTrack track in Motions.Tracks)
-                if (track.Plan.ScreenSeat == seat && track.Plan.RiverIndex == index) return true;
+                if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.ScreenSeat == seat && track.Plan.RiverIndex == index) return true;
+            return false;
+        }
+
+        private bool IsHandSlotHidden(int index)
+        {
+            if (Motions == null) return false;
+            foreach (V3MotionTrack track in Motions.Tracks)
+                if ((track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw) && track.Plan.RiverIndex == index) return true;
             return false;
         }
 
@@ -1450,6 +1529,7 @@ namespace Mahjong.Unity.UI.Prototype
             mesh = vh;
             screen = rectTransform.rect;
             group = -1;
+            _motionVertexOffset = Vector2.zero;
             _lineFeatherScale = 1f;
             LastSweepQuadCount = 0;
             LastDoraSlotCount = 0;
@@ -1470,7 +1550,8 @@ namespace Mahjong.Unity.UI.Prototype
                     Vector2 ta = new Vector2(pose.TopA.X, pose.TopA.Y), tb = new Vector2(pose.TopB.X, pose.TopB.Y);
                     Vector2 bc = new Vector2(pose.BottomC.X, pose.BottomC.Y), bd = new Vector2(pose.BottomD.X, pose.BottomD.Y);
                     Vector2 ma = Vector2.Lerp(ta, a, .4f), mb = Vector2.Lerp(tb, b, .4f);
-                    float standing = 1f - sample.Progress;
+                    bool handReorder = track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw;
+                    float standing = handReorder ? 1f : 1f - sample.Progress;
                     Color startSeam = new Color(Seam.r, Seam.g, Seam.b, Seam.a * standing);
                     Color cap = Color.Lerp(Edge, Color.white, .86f);
                     float disabledWeight = track.Plan.StartDisabled ? standing : 0f;
@@ -1487,9 +1568,9 @@ namespace Mahjong.Unity.UI.Prototype
                     Vector2 da = new Vector2(pose.DepthA.X, pose.DepthA.Y), db = new Vector2(pose.DepthB.X, pose.DepthB.Y);
                     Vector2 TopAt(int i) => i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
                     Vector2 DepthAt(int i) => i == 0 ? da : i == 1 ? db : i == 2 ? bc : bd;
-                    float detailScale = Mathf.Lerp(Skin.scales[0], Skin.scales[track.Plan.ScreenSeat + 4], sample.Progress);
+                    float detailScale = handReorder ? Skin.scales[0] : Mathf.Lerp(Skin.scales[0], Skin.scales[track.Plan.ScreenSeat + 4], sample.Progress);
                     _lineFeatherScale = detailScale;
-                    for (int edge = 0; edge < 4; edge++)
+                    for (int edge = 0; !handReorder && edge < 4; edge++)
                     {
                         int next = (edge + 1) % 4;
                         Vector2 x = TopAt(edge), y = TopAt(next), z = DepthAt(edge);
@@ -1506,11 +1587,11 @@ namespace Mahjong.Unity.UI.Prototype
                     Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, Mathf.Lerp(.065f, .05f, sample.Progress)));
                     Glyph(a, b, c, d, track.Plan.Face, tint: Color.Lerp(Color.white, new Color(.62f, .65f, .70f, 1f), disabledWeight));
                     if (IsShinyTile(track.Plan.Face)) SweepQuad(a, b, c, d, intensity: Mathf.Lerp(1f, .55f, disabledWeight));
-                    float handMark = track.Plan.StartMarkOpacity(sample.Progress);
-                    float riverMark = track.Plan.EndMarkOpacity(sample.Progress);
+                    float handMark = handReorder ? (track.Plan.EndMarked ? 1f : 0f) : track.Plan.StartMarkOpacity(sample.Progress);
+                    float riverMark = handReorder ? 0f : track.Plan.EndMarkOpacity(sample.Progress);
                     if (handMark > 0f) DrawHandMarkOverlay(a, b, c, d, handMark, detailScale);
                     if (riverMark > 0f) DrawTileMarkOverlay(a, b, c, d, riverMark, detailScale);
-                    if (sample.Progress > 0f)
+                    if (!handReorder && sample.Progress > 0f)
                         Outline(a, b, c, d, new Color(Seam.r, Seam.g, Seam.b, Seam.a * sample.Progress), .65f * detailScale);
                     Line(ta, tb, Color.Lerp(backCap, Seam, .35f) * new Color(1f, 1f, 1f, standing), .8f * detailScale);
                     Line(a, b, new Color(1f, 1f, 1f, .6f * standing), detailScale);
@@ -1520,6 +1601,32 @@ namespace Mahjong.Unity.UI.Prototype
                     Line(tb, b, startSeam, .64f * detailScale);
                     Line(b, c, startSeam, 1.12f * detailScale);
                 }
+                if (PublicDraw != null && PublicDraw.Active(MotionNow))
+                {
+                    V3MotionPose back = PublicDraw.Sample(MotionNow);
+                    int seat = PublicDraw.ScreenSeat;
+                    if (TryOpponentDrawFace(seat, out V3MotionPose end))
+                    {
+                        _motionVertexOffset = new Vector2(back.A.X - end.A.X, back.A.Y - end.A.Y);
+                        group = seat;
+                        int n = Model.Public[seat].Count - 1;
+                        if (seat == 2) Standing(755f - 26.6f * n - 38.6f, 14f, 1, true);
+                        else Side(seat, n + .55f, 1);
+                        group = -1;
+                        _motionVertexOffset = Vector2.zero;
+                        LastMotionTileCount++;
+                    }
+                }
+                if (LandingFlash is V3MotionPose flash && LandingFlashOpacity > 0f)
+                    Outline(new Vector2(flash.A.X, flash.A.Y), new Vector2(flash.B.X, flash.B.Y),
+                        new Vector2(flash.C.X, flash.C.Y), new Vector2(flash.D.X, flash.D.Y),
+                        new Color(Gold.r, Gold.g, Gold.b, Gold.a * LandingFlashOpacity), 2.2f);
+                return;
+            }
+            if (HandOnlyLayer)
+            {
+                if (RenderOwnHand) { group = 0; Own(); }
+                group = -1;
                 return;
             }
             Center();
@@ -1536,7 +1643,15 @@ namespace Mahjong.Unity.UI.Prototype
                     Opponent(s, Model.Public[s]);
                 }
             }
-            if (RenderOwnHand)
+            group = -1;
+            if (Model.LatestDiscardSeat >= 0 && Model.LatestDiscardSeat < 4 && Model.LatestDiscardIndex >= 0 &&
+                !IsRiverSlotHidden(Model.LatestDiscardSeat, Model.LatestDiscardIndex) &&
+                TryRiverFace(Model.LatestDiscardSeat, Model.LatestDiscardIndex, out V3MotionPose latest))
+            {
+                Outline(new Vector2(latest.A.X, latest.A.Y), new Vector2(latest.B.X, latest.B.Y),
+                    new Vector2(latest.C.X, latest.C.Y), new Vector2(latest.D.X, latest.D.Y), Gold, 1.4f);
+            }
+            if (RenderOwnHand && !HideOwnHand)
             {
                 group = 0;
                 Own();

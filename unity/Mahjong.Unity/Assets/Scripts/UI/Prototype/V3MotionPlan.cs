@@ -4,7 +4,102 @@ using System.Collections.Generic;
 namespace Mahjong.Unity.UI.Prototype
 {
     public enum V3MotionMode { Normal, Reduced, Off }
-    public enum V3MotionKind { Discard, Draw, RinshanDraw, Chi, Pon, Kan, Riichi, Ron, Tsumo }
+    public enum V3MotionKind { Discard, Draw, RinshanDraw, Chi, Pon, Kan, Riichi, Ron, Tsumo, HandReorder }
+
+    /// <summary>A public anonymous tile back; deliberately contains no hidden entity or face.</summary>
+    public sealed class V3PublicDrawMotion
+    {
+        public V3PublicDrawMotion(int screenSeat, V3MotionPose start, V3MotionPose end, long startedMilliseconds, long durationMilliseconds)
+        {
+            if (screenSeat < 1 || screenSeat > 3 || startedMilliseconds < 0 || durationMilliseconds <= 0)
+                throw new ArgumentOutOfRangeException();
+            ScreenSeat = screenSeat; Start = start; End = end;
+            StartedMilliseconds = startedMilliseconds; DurationMilliseconds = durationMilliseconds;
+        }
+        public int ScreenSeat { get; }
+        public V3MotionPose Start { get; }
+        public V3MotionPose End { get; }
+        public long StartedMilliseconds { get; }
+        public long DurationMilliseconds { get; }
+        public bool Active(long now) => now < StartedMilliseconds || now - StartedMilliseconds < DurationMilliseconds;
+        public V3MotionPose Sample(long now)
+        {
+            float t = now <= StartedMilliseconds ? 0f : now - StartedMilliseconds >= DurationMilliseconds ? 1f :
+                (float)(now - StartedMilliseconds) / DurationMilliseconds;
+            return V3MotionPose.Lerp(Start, End, t * t * (3f - 2f * t));
+        }
+    }
+
+    /// <summary>Retargetable local selection offsets in design units; no game state is stored.</summary>
+    public sealed class V3SelectionMotion
+    {
+        private readonly float[] _from = new float[14];
+        private readonly float[] _to = new float[14];
+        private long _start;
+        private long _duration;
+        public bool Active(long now) => _duration > 0 && now >= _start && now - _start < _duration;
+        public float Lift(int slot, long now)
+        {
+            if (slot < 0 || slot >= _to.Length) return 0f;
+            if (_duration <= 0 || now >= _start + _duration) return _to[slot];
+            if (now <= _start) return _from[slot];
+            float t = (float)(now - _start) / _duration;
+            t = t * t * (3f - 2f * t);
+            return _from[slot] + (_to[slot] - _from[slot]) * t;
+        }
+        public void Retarget(int selected, float height, long now, long duration)
+        {
+            if (height < 0 || duration < 0) throw new ArgumentOutOfRangeException();
+            for (int i = 0; i < _to.Length; i++) _from[i] = Lift(i, now);
+            for (int i = 0; i < _to.Length; i++) _to[i] = i == selected ? height : 0f;
+            _start = now; _duration = duration;
+        }
+        public void Clear()
+        {
+            Array.Clear(_from, 0, _from.Length); Array.Clear(_to, 0, _to.Length);
+            _start = 0; _duration = 0;
+        }
+    }
+
+    /// <summary>
+    /// Pairs the visible physical entities on either side of an already confirmed
+    /// own discard. Slot lists are in display order and include the drawn tile,
+    /// if present. This does not establish authorization or confirm an event.
+    /// </summary>
+    public static class V3HandTransition
+    {
+        public static bool TryPair(IReadOnlyList<uint> before, IReadOnlyList<uint> after,
+            uint discarded, out int discardedSlot, out int[] previousSlots)
+        {
+            discardedSlot = -1;
+            previousSlots = Array.Empty<int>();
+            if (before == null || after == null || discarded > 135 || before.Count != after.Count + 1)
+                return false;
+
+            var slots = new Dictionary<uint, int>();
+            for (int i = 0; i < before.Count; i++)
+            {
+                uint tile = before[i];
+                if (tile > 135 || slots.ContainsKey(tile)) return false;
+                slots.Add(tile, i);
+            }
+            if (!slots.TryGetValue(discarded, out int removed)) return false;
+            slots.Remove(discarded);
+
+            var paired = new int[after.Count];
+            for (int i = 0; i < after.Count; i++)
+            {
+                uint tile = after[i];
+                if (!slots.TryGetValue(tile, out int source)) return false;
+                paired[i] = source;
+                slots.Remove(tile);
+            }
+            if (slots.Count != 0) return false;
+            discardedSlot = removed;
+            previousSlots = paired;
+            return true;
+        }
+    }
     public static class V3MotionContour
     {
         public static bool Visible(V3MotionPoint a, V3MotionPoint b, V3MotionPoint depthA, bool exposed)
@@ -77,7 +172,7 @@ namespace Mahjong.Unity.UI.Prototype
             if (durationMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(durationMilliseconds));
             if (riverIndex < 0) throw new ArgumentOutOfRangeException(nameof(riverIndex));
             if (face < 0 || face > 36) throw new ArgumentOutOfRangeException(nameof(face));
-            if (kind < V3MotionKind.Discard || kind > V3MotionKind.Tsumo) throw new ArgumentOutOfRangeException(nameof(kind));
+            if (kind < V3MotionKind.Discard || kind > V3MotionKind.HandReorder) throw new ArgumentOutOfRangeException(nameof(kind));
             TileId = tileId; ScreenSeat = screenSeat; EventSeq = eventSeq; EventOrdinal = eventOrdinal;
             Start = start; End = end; DurationMilliseconds = durationMilliseconds;
             RiverIndex = riverIndex; Face = face; Marked = marked; EndMarked = endMarked ?? marked;
@@ -107,7 +202,8 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (elapsedMilliseconds <= 0) return new V3MotionSample(Start, 0f, true);
             if (elapsedMilliseconds >= DurationMilliseconds) return new V3MotionSample(End, 1f, false);
-            float t = (float)((double)elapsedMilliseconds / DurationMilliseconds);
+            long delay = Kind == V3MotionKind.HandReorder && DurationMilliseconds > 80 ? 80 : 0;
+            float t = elapsedMilliseconds <= delay ? 0f : (float)((double)(elapsedMilliseconds - delay) / (DurationMilliseconds - delay));
             float eased = t * t * (3f - 2f * t);
             return new V3MotionSample(V3MotionPose.Lerp(Start, End, eased), t, true);
         }
@@ -136,9 +232,29 @@ namespace Mahjong.Unity.UI.Prototype
                 (plan.EventSeq < _lastSequence || (plan.EventSeq == _lastSequence && plan.EventOrdinal <= _lastOrdinal)))) return false;
             foreach (V3MotionTrack track in _tracks)
                 if (track.Plan.TileId == plan.TileId ||
-                    (track.Plan.ScreenSeat == plan.ScreenSeat && track.Plan.RiverIndex == plan.RiverIndex)) return false;
+                    (IsHandDestination(track.Plan.Kind) == IsHandDestination(plan.Kind) &&
+                     track.Plan.ScreenSeat == plan.ScreenSeat && track.Plan.RiverIndex == plan.RiverIndex)) return false;
             _tracks.Add(new V3MotionTrack(plan, startedMilliseconds));
             _lastSequence = plan.EventSeq; _lastOrdinal = plan.EventOrdinal; _hasCoordinate = true;
+            return true;
+        }
+        /// <summary>Adds another entity belonging to the most recently accepted discard.</summary>
+        public bool TryAddCompanion(V3MotionPlan plan, long startedMilliseconds)
+        {
+            if (plan == null) throw new ArgumentNullException(nameof(plan));
+            if (startedMilliseconds < 0) throw new ArgumentOutOfRangeException(nameof(startedMilliseconds));
+            if (plan.Kind != V3MotionKind.HandReorder || !_hasCoordinate ||
+                plan.EventSeq != _lastSequence || plan.EventOrdinal != _lastOrdinal || _tracks.Count >= _capacity) return false;
+            bool hasParent = false;
+            foreach (V3MotionTrack track in _tracks)
+            {
+                if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.EventSeq == plan.EventSeq &&
+                    track.Plan.EventOrdinal == plan.EventOrdinal && track.StartedMilliseconds == startedMilliseconds) hasParent = true;
+                if (track.Plan.TileId == plan.TileId ||
+                    (track.Plan.Kind == V3MotionKind.HandReorder && track.Plan.RiverIndex == plan.RiverIndex)) return false;
+            }
+            if (!hasParent) return false;
+            _tracks.Add(new V3MotionTrack(plan, startedMilliseconds));
             return true;
         }
         public bool Advance(long nowMilliseconds)
@@ -152,6 +268,8 @@ namespace Mahjong.Unity.UI.Prototype
         }
         public void Cancel() { _tracks.Clear(); }
         public void Clear() { Cancel(); _hasCoordinate = false; _lastSequence = 0; _lastOrdinal = 0; }
+        private static bool IsHandDestination(V3MotionKind kind) =>
+            kind == V3MotionKind.HandReorder || kind == V3MotionKind.Draw;
     }
 
     public sealed class V3MotionTrack

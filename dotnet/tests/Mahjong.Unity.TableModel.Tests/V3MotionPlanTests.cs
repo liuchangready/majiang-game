@@ -4,8 +4,78 @@ using Xunit;
 
 namespace Mahjong.Unity.TableModel.Tests
 {
+    public sealed class V3HandTransitionTests
+    {
+        [Fact]
+        public void PairsPhysicalEntitiesAcrossInsertionAndPostMeldGap()
+        {
+            Assert.True(V3HandTransition.TryPair(new uint[] { 16, 17, 20, 52 },
+                new uint[] { 16, 52, 20 }, 17, out int discarded, out int[] slots));
+            Assert.Equal(1, discarded);
+            Assert.Equal(new[] { 0, 3, 2 }, slots);
+
+            Assert.True(V3HandTransition.TryPair(new uint[] { 1, 2, 3 },
+                new uint[] { 1, 3 }, 2, out discarded, out slots));
+            Assert.Equal(1, discarded);
+            Assert.Equal(new[] { 0, 2 }, slots);
+
+            Assert.True(V3HandTransition.TryPair(new uint[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 },
+                new uint[] { 0, 1, 2, 3, 5, 6, 7, 8, 9, 10 }, 4, out discarded, out slots));
+            Assert.Equal(4, discarded);
+            Assert.Equal(new[] { 0, 1, 2, 3, 5, 6, 7, 8, 9, 10 }, slots);
+        }
+
+        [Fact]
+        public void RejectsAmbiguousOrUnrelatedProjectionsWithoutLeakingPartialMapping()
+        {
+            Assert.False(V3HandTransition.TryPair(new uint[] { 1, 1, 2 },
+                new uint[] { 1, 2 }, 1, out int discarded, out int[] slots));
+            Assert.Equal(-1, discarded);
+            Assert.Empty(slots);
+            Assert.False(V3HandTransition.TryPair(new uint[] { 1, 2, 3 },
+                new uint[] { 1, 4 }, 2, out discarded, out slots));
+            Assert.Equal(-1, discarded);
+            Assert.Empty(slots);
+            Assert.False(V3HandTransition.TryPair(new uint[] { 1, 2, 3 },
+                new uint[] { 1, 1 }, 2, out _, out _));
+            Assert.False(V3HandTransition.TryPair(new uint[] { 1, 2, 136 },
+                new uint[] { 1, 2 }, 136, out _, out _));
+        }
+    }
     public sealed class V3MotionPlanTests
     {
+        [Fact]
+        public void SelectionRetargetsFromTheVisiblePositionAndSettlesOnCancellation()
+        {
+            var motion = new V3SelectionMotion();
+            motion.Retarget(2, 25, 1000, 90);
+            Assert.Equal(0f, motion.Lift(2, 1000));
+            Assert.Equal(12.5f, motion.Lift(2, 1045));
+            motion.Retarget(5, 25, 1045, 90);
+            Assert.Equal(12.5f, motion.Lift(2, 1045));
+            Assert.Equal(0f, motion.Lift(5, 1045));
+            Assert.Equal(6.25f, motion.Lift(2, 1090));
+            Assert.Equal(12.5f, motion.Lift(5, 1090));
+            motion.Retarget(-1, 25, 1090, 90);
+            Assert.Equal(12.5f, motion.Lift(5, 1090));
+            Assert.Equal(0f, motion.Lift(5, 1180));
+            Assert.False(motion.Active(1180));
+            motion.Retarget(1, 9, 1180, 0);
+            Assert.Equal(9f, motion.Lift(1, 1180));
+            motion.Clear();
+            Assert.Equal(0f, motion.Lift(1, 1180));
+        }
+
+        [Fact]
+        public void PublicDrawIsAnonymousAndFinishesAtItsOwnEndpoint()
+        {
+            var draw = new V3PublicDrawMotion(2, Pose(0), Pose(20), 1000, 120);
+            Assert.True(draw.Active(1119));
+            Assert.False(draw.Active(1120));
+            Assert.Equal(10f, draw.Sample(1060).A.X);
+            Assert.Equal(20f, draw.Sample(1120).A.X);
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3PublicDrawMotion(0, Pose(0), Pose(1), 0, 120));
+        }
         [Fact]
         public void RiverContourIncludesExposedLeftAndRightButNotInternalWalls()
         {
@@ -22,6 +92,41 @@ namespace Mahjong.Unity.TableModel.Tests
         private static V3MotionPose Pose(float x) => new V3MotionPose(
             new V3MotionPoint(x, 1), new V3MotionPoint(x + 1, 2),
             new V3MotionPoint(x + 2, 3), new V3MotionPoint(x + 3, 4));
+
+        [Fact]
+        public void ConfirmedDiscardCanOwnDistinctCompanionSlotsUntilTheirDelayedEndpoint()
+        {
+            var scheduler = new V3MotionScheduler(4);
+            var discard = new V3MotionPlan(4, 0, 12, 0, Pose(0), Pose(100));
+            var merge = new V3MotionPlan(13, 0, 12, 0, Pose(20), Pose(40), 250, 4, 3,
+                kind: V3MotionKind.HandReorder);
+            Assert.False(scheduler.TryAddCompanion(merge, 1000));
+            Assert.True(scheduler.TryAdd(discard, 1000));
+            Assert.False(scheduler.TryAddCompanion(merge, 1001));
+            Assert.True(scheduler.TryAddCompanion(merge, 1000));
+            Assert.False(scheduler.TryAddCompanion(merge, 1000));
+            Assert.Equal(20, merge.Sample(80).Pose.A.X);
+            Assert.Equal(30, merge.Sample(165).Pose.A.X);
+            Assert.True(merge.Sample(249).DynamicOwnsTile);
+            Assert.False(merge.Sample(250).DynamicOwnsTile);
+            Assert.True(scheduler.Advance(1180));
+            Assert.Single(scheduler.Tracks);
+            Assert.True(scheduler.Advance(1250));
+            Assert.Empty(scheduler.Tracks);
+        }
+
+        [Fact]
+        public void RiverAndHandSlotsHaveSeparateConflictDomainsButEntitiesRemainExclusive()
+        {
+            var scheduler = new V3MotionScheduler();
+            var river = new V3MotionPlan(4, 0, 12, 0, Pose(0), Pose(1), riverIndex: 3);
+            var hand = new V3MotionPlan(5, 0, 13, 0, Pose(0), Pose(1), riverIndex: 3, kind: V3MotionKind.Draw);
+            Assert.True(scheduler.TryAdd(river, 0));
+            Assert.True(scheduler.TryAdd(hand, 0));
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(6, 0, 14, 0, Pose(0), Pose(1), riverIndex: 3), 0));
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(4, 0, 14, 0, Pose(0), Pose(1), riverIndex: 4, kind: V3MotionKind.Draw), 0));
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(7, 0, 14, 0, Pose(0), Pose(1), riverIndex: 3, kind: V3MotionKind.Draw), 0));
+        }
 
         [Fact]
         public void SamplingIsRepeatableAndHandsOffAtExactEndpoint()
