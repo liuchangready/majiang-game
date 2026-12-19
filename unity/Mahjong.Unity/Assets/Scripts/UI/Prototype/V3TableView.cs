@@ -28,6 +28,11 @@ namespace Mahjong.Unity.UI.Prototype
         private V3TableGraphic? _motionGraphic;
         private readonly V3MotionScheduler _motions = new V3MotionScheduler(16);
         private V3PublicDrawMotion? _publicDrawMotion;
+        private long _openingStarted = -1;
+        private uint[]? _openingEntities, _openingIndicators;
+        private uint? _openingDrawn;
+        private readonly int[] _openingCounts = new int[4];
+        private int _openingViewer, _openingDealer;
         private readonly V3SelectionMotion _selectionMotion = new V3SelectionMotion();
         private Rect _motionRect;
         private Rect _selectionRect;
@@ -95,7 +100,69 @@ namespace Mahjong.Unity.UI.Prototype
         public V3TableRenderState? CurrentState => _currentState;
         public bool IsInitialized => _initialized;
         public V3MotionMode MotionMode => _motionMode;
-        public bool HasActiveMotion => _motions.Tracks.Count != 0 || _publicDrawMotion != null;
+        public bool OpeningActive => _openingStarted >= 0;
+        public int OpeningStartedCount { get; private set; }
+        public bool HasActiveMotion => _motions.Tracks.Count != 0 || _publicDrawMotion != null || _openingStarted >= 0;
+
+        /// <summary>Starts only after the presenter has consumed a verified fresh-round grant.</summary>
+        public bool BeginOpeningPresentation(IReadOnlyList<uint>? initialHand = null)
+        {
+            if (_motionMode != V3MotionMode.Normal || _currentState == null || !_currentState.IsPrivateAuthorized ||
+                _graphic == null || _handGraphic == null || _currentState.DealerSeat < 0 || _currentState.DealerSeat > 3 ||
+                _currentState.ViewerSeat < 0 || _currentState.ViewerSeat > 3 || _currentState.Remaining != 69 ||
+                _currentState.Hand.Count != 13 || _currentState.HandTileIds.Count != 13 || _currentState.DoraIndicators.Count != 1 ||
+                _currentState.DoraIndicatorIds.Count != 1 || (_currentState.Drawn >= 0) != (_currentState.DealerSeat == 0) ||
+                _currentState.DrawnTileId.HasValue != (_currentState.DealerSeat == 0) || HasActiveMotion) return false;
+            var unique = new HashSet<uint>();
+            foreach (uint id in _currentState.HandTileIds) if (id > 135 || !unique.Add(id)) return false;
+            if (_currentState.DrawnTileId.HasValue && !unique.Add(_currentState.DrawnTileId.Value)) return false;
+            if (_currentState.DoraIndicatorIds[0] > 135 || !unique.Add(_currentState.DoraIndicatorIds[0])) return false;
+            for (int seat = 0; seat < 4; seat++)
+                if (_currentState.Public[seat].Count != (seat == _currentState.DealerSeat ? 14 : 13)) return false;
+            int[]? sources = null;
+            if (initialHand != null && initialHand.Count == 13 && _currentState.HandTileIds.Count == 13)
+            {
+                var sourceSlots = new Dictionary<uint, int>();
+                for (int i = 0; i < initialHand.Count; i++)
+                    if (initialHand[i] > 135 || sourceSlots.ContainsKey(initialHand[i])) { sourceSlots.Clear(); break; }
+                    else sourceSlots.Add(initialHand[i], i);
+                if (sourceSlots.Count == 13)
+                {
+                    var mapped = new int[13];
+                    bool valid = true;
+                    for (int i = 0; i < mapped.Length; i++)
+                    {
+                        if (!sourceSlots.TryGetValue(_currentState.HandTileIds[i], out int source)) { valid = false; break; }
+                        mapped[i] = source; sourceSlots.Remove(_currentState.HandTileIds[i]);
+                    }
+                    if (valid && sourceSlots.Count == 0) sources = mapped;
+                }
+            }
+            _graphic.OpeningSources = _handGraphic.OpeningSources = sources;
+            _openingEntities = _currentState.HandTileIds.ToArray();
+            _openingIndicators = _currentState.DoraIndicatorIds.ToArray();
+            _openingDrawn = _currentState.DrawnTileId;
+            _openingViewer = _currentState.ViewerSeat; _openingDealer = _currentState.DealerSeat;
+            for (int seat = 0; seat < 4; seat++) _openingCounts[seat] = _currentState.Public[seat].Count;
+            _openingStarted = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            OpeningStartedCount++;
+            _motionRect = _graphic.rectTransform.rect;
+            SampleOpening(_openingStarted);
+            SyncOwnHandSlots(_currentState);
+            return true;
+        }
+
+        private void SampleOpening(long now)
+        {
+            if (_openingStarted < 0 || _graphic == null || _handGraphic == null || _currentState == null) return;
+            long elapsed = Math.Max(0, now - _openingStarted);
+            if (V3OpeningTiming.IsComplete(elapsed)) { FastForwardMotion(); return; }
+            _graphic.OpeningElapsed = _handGraphic.OpeningElapsed = elapsed;
+            _graphic.OpeningDealer = _handGraphic.OpeningDealer = _currentState.DealerSeat;
+            SetDoraFlip(0, _openingStarted + 480, now);
+            _graphic.SetVerticesDirty();
+            _handGraphic.SetVerticesDirty();
+        }
         public int MotionStartedCount { get; private set; }
         public uint? ActiveMotionTileId => _motions.Tracks.Count != 0 ? _motions.Tracks[0].Plan.TileId : (uint?)null;
         public int ActiveMotionRiverIndex => _motions.Tracks.Count != 0 ? _motions.Tracks[0].Plan.RiverIndex : -1;
@@ -293,6 +360,21 @@ namespace Mahjong.Unity.UI.Prototype
                     oldSkin.scales[0] == state.Skin.scales[0] && oldSkin.scales[4] == state.Skin.scales[4] &&
                     oldSkin.offsets[0] == state.Skin.offsets[0] && oldSkin.offsets[4] == state.Skin.offsets[4];
                 bool valid = state.IsPrivateAuthorized && sameGeometry && _motionGraphic != null;
+                if (_openingStarted >= 0)
+                {
+                    if (_openingEntities == null || _openingIndicators == null || state.ViewerSeat != _openingViewer || state.DealerSeat != _openingDealer ||
+                        state.DrawnTileId != _openingDrawn || state.HandTileIds.Count != _openingEntities.Length ||
+                        state.DoraIndicatorIds.Count != _openingIndicators.Length) valid = false;
+                    else
+                    {
+                        for (int i = 0; i < state.HandTileIds.Count; i++)
+                            if (state.HandTileIds[i] != _openingEntities[i]) valid = false;
+                        for (int i = 0; i < state.DoraIndicatorIds.Count; i++)
+                            if (state.DoraIndicatorIds[i] != _openingIndicators[i]) valid = false;
+                        for (int i = 0; i < 4; i++)
+                            if (state.Public[i].Count != _openingCounts[i]) valid = false;
+                    }
+                }
                 if (_publicDrawMotion != null && (!state.Public[_publicDrawMotion.ScreenSeat].SplitDraw ||
                     state.Public[_publicDrawMotion.ScreenSeat].Count != _currentState?.Public[_publicDrawMotion.ScreenSeat].Count)) valid = false;
                 if (_publicDrawMotion != null)
@@ -900,12 +982,17 @@ namespace Mahjong.Unity.UI.Prototype
 
         public void FastForwardMotion()
         {
+            bool hadOpening = _openingStarted >= 0;
+            _openingStarted = -1;
+            _openingEntities = null; _openingIndicators = null; _openingDrawn = null;
+            if (_graphic != null) { _graphic.OpeningElapsed = -1; _graphic.OpeningDealer = -1; _graphic.OpeningSources = null; }
+            if (_handGraphic != null) { _handGraphic.OpeningElapsed = -1; _handGraphic.OpeningDealer = -1; _handGraphic.OpeningSources = null; }
             if (_wallPassiveGroup != null && !_wallPassiveGroup.blocksRaycasts) CloseWallCore(false);
             ClearWinHighlight();
             _riichiStickEnd = 0;
             _doraFlipEnd = 0; _pendingDoraFlips.Clear(); SetDoraFlip(-1, 0, 0);
             if (_graphic != null && _graphic.RiichiMovingSeat >= 0) { _graphic.RiichiMovingSeat = -1; _graphic.SetVerticesDirty(); }
-            bool hadMotion = HasActiveMotion || _landingFlashEnd != 0;
+            bool hadMotion = hadOpening || HasActiveMotion || _landingFlashEnd != 0;
             _motions.Cancel();
             _publicDrawMotion = null;
             _landingFlashStart = 0; _landingFlashEnd = 0;
@@ -966,6 +1053,7 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (_graphic == null || _motionGraphic == null) return;
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            if (_openingStarted >= 0) SampleOpening(now);
             TickWallDismiss();
             if (_markPulseIds.Count > 0 && (!_markExpiryFade || _markExpiryAnimating))
             {
@@ -1367,7 +1455,11 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 for (int i = 0; i < _ownSlotButtons.Length; i++)
                 {
-                    if (_ownSlotButtons[i] != null) _ownSlotButtons[i]!.gameObject.SetActive(false);
+                    if (_ownSlotButtons[i] != null)
+                    {
+                        _ownSlotButtons[i]!.interactable = false;
+                        _ownSlotButtons[i]!.gameObject.SetActive(false);
+                    }
                     if (_ownSlotMarkBadges[i] != null) _ownSlotMarkBadges[i]!.SetActive(false);
                 }
                 return;
@@ -1392,7 +1484,7 @@ namespace Mahjong.Unity.UI.Prototype
                         ? (i < state.HandDisabled.Count && state.HandDisabled[i])
                         : state.DrawnDisabled;
                     btn.gameObject.SetActive(true);
-                    btn.interactable = !disabled;
+                    btn.interactable = !disabled && _openingStarted < 0;
                     if (badge != null)
                     {
                         bool marked = i < handCount
@@ -1401,7 +1493,7 @@ namespace Mahjong.Unity.UI.Prototype
                         bool preselected = i < handCount
                             ? (i < state.HandPreselected.Count && state.HandPreselected[i])
                             : state.DrawnPreselected;
-                        badge.SetActive(marked || preselected);
+                        badge.SetActive(_openingStarted < 0 && (marked || preselected));
                         if (marked || preselected)
                         {
                             uint? id = i < handCount && i < state.HandTileIds.Count ? state.HandTileIds[i] :

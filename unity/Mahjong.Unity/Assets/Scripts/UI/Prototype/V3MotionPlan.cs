@@ -6,6 +6,40 @@ namespace Mahjong.Unity.UI.Prototype
     public enum V3MotionMode { Normal, Reduced, Off }
     public enum V3MotionKind { Discard, Draw, RinshanDraw, Chi, Pon, Kan, Riichi, Ron, Tsumo, HandReorder, BeamIn, BeamOut, SleeveDraw, SleeveRinshan }
 
+    /// <summary>
+    /// Stateless timing for an already authorized opening. It contains no tiles,
+    /// game commands or authorization; the caller must supply a verified dealer and
+    /// discard the presentation as soon as a decision takes priority.
+    /// </summary>
+    public static class V3OpeningTiming
+    {
+        public const long DurationMilliseconds = 700;
+
+        public static int VisibleCount(int screenSeat, int dealerScreenSeat, long elapsedMilliseconds)
+        {
+            if (screenSeat < 0 || screenSeat > 3) throw new ArgumentOutOfRangeException(nameof(screenSeat));
+            if (dealerScreenSeat < 0 || dealerScreenSeat > 3) throw new ArgumentOutOfRangeException(nameof(dealerScreenSeat));
+            int count = elapsedMilliseconds < 160 ? 0 : elapsedMilliseconds < 240 ? 4 :
+                elapsedMilliseconds < 320 ? 8 : elapsedMilliseconds < 400 ? 12 : 13;
+            return count == 13 && screenSeat == dealerScreenSeat && elapsedMilliseconds >= 480 ? 14 : count;
+        }
+
+        public static float DealOffset(int slot, long elapsedMilliseconds)
+        {
+            if (slot < 0 || slot > 13) throw new ArgumentOutOfRangeException(nameof(slot));
+            long start = slot < 4 ? 160 : slot < 8 ? 240 : slot < 12 ? 320 : slot == 12 ? 400 : 480;
+            long duration = slot == 13 ? 85 : 75;
+            if (elapsedMilliseconds <= start) return 32f;
+            if (elapsedMilliseconds >= start + duration) return 0f;
+            float t = (float)(elapsedMilliseconds - start) / duration;
+            t = t * t * (3f - 2f * t);
+            return 32f * (1f - t);
+        }
+
+        public static bool IndicatorFaceVisible(long elapsedMilliseconds) => elapsedMilliseconds >= 560;
+        public static bool IsComplete(long elapsedMilliseconds) => elapsedMilliseconds >= DurationMilliseconds;
+    }
+
     /// <summary>A public anonymous tile back; deliberately contains no hidden entity or face.</summary>
     public sealed class V3PublicDrawMotion
     {

@@ -1,6 +1,8 @@
 using System;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Threading;
+using Mahjong.Client;
 using Mahjong.Domain;
 using Mahjong.Domain.Stacking;
 using Xunit;
@@ -9,6 +11,47 @@ namespace Mahjong.LocalHost.Tests
 {
     public sealed class OpeningShuffleLocalHostTests
     {
+        [Fact]
+        public async Task FreshOpeningOriginIsSingleUseAndColdRecoveryIsNotFresh()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            ITableChannel first = await harness.OpenChannelAsync(ct);
+            var origin = Assert.IsAssignableFrom<ILocalFreshOpeningSource>(first);
+            Assert.True(origin.TryConsumeFreshOpening(out ulong version, out ulong sequence));
+            Assert.Equal(0UL, version);
+            Assert.Equal(0UL, sequence);
+            Assert.False(origin.TryConsumeFreshOpening(out _, out _));
+            Assert.True(origin.IsInitialOpeningConnection);
+            await first.CloseAsync(new TableChannelCloseReason("ORIGIN_TEST_TRANSIENT", false), ct);
+            Assert.False(origin.IsInitialOpeningConnection);
+            await first.CloseAsync(new TableChannelCloseReason("ORIGIN_TEST_DONE", true), ct);
+
+            ITableChannel recovered = await harness.OpenChannelAsync(ct);
+            var recoveryOrigin = Assert.IsAssignableFrom<ILocalFreshOpeningSource>(recovered);
+            Assert.False(recoveryOrigin.TryConsumeFreshOpening(out _, out _));
+            Assert.False(recoveryOrigin.TryConsumeFreshOpening(out _, out _));
+            await recovered.CloseAsync(new TableChannelCloseReason("ORIGIN_TEST_RECOVERED", true), ct);
+        }
+
+        [Fact]
+        public void PreparationReturnsAuthorityRejectionReasonsWithoutAcceptingInvalidChoices()
+        {
+            var clock = new ManualClock();
+            var preparation = new LocalOpeningPreparation(clock, 42);
+            Assert.Equal(LocalOpeningSubmitResult.InvalidTarget, preparation.SubmitHuman((ShuffleTarget)255, false));
+            Assert.Equal(3, preparation.ReadyCount);
+            Assert.Equal(LocalOpeningSubmitResult.Accepted, preparation.SubmitHuman(null, false));
+            Assert.Equal(LocalOpeningSubmitResult.AlreadySubmitted, preparation.SubmitHuman(null, false));
+            preparation.FinalizeSelections();
+            Assert.Equal(LocalOpeningSubmitResult.Frozen, preparation.SubmitHuman(null, false));
+
+            var expired = new LocalOpeningPreparation(clock, 42);
+            clock.MonotonicMillis += 10_000;
+            Assert.Equal(LocalOpeningSubmitResult.Expired, expired.SubmitHuman(null, false));
+            Assert.Equal(3, expired.ReadyCount);
+        }
+
         [Fact]
         public void FourSeatPreparationEndsEarlyOrAtTenSecondDeadline()
         {

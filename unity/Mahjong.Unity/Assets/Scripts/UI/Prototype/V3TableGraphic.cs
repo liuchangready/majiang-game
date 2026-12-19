@@ -15,6 +15,9 @@ namespace Mahjong.Unity.UI.Prototype
         public bool RenderOwnHand = true;
         internal V3MotionScheduler? Motions;
         internal long MotionNow;
+        internal long OpeningElapsed = -1;
+        internal int OpeningDealer = -1;
+        internal int[]? OpeningSources;
         internal int RiichiMovingSeat = -1;
         internal long RiichiStickStart;
         internal long RiichiStickNow;
@@ -52,6 +55,10 @@ namespace Mahjong.Unity.UI.Prototype
         public int LastMarkPulseCount { get; private set; }
         public int LastHiddenMeldGroupCount { get; private set; }
         public int LastHiddenRiverSlotCount { get; private set; }
+        private readonly int[] _lastOpeningSeatTiles = new int[4];
+        public IReadOnlyList<int> LastOpeningSeatTiles => _lastOpeningSeatTiles;
+        public int LastOpeningWallBacks { get; private set; }
+        public bool LastOpeningIndicatorFaceVisible { get; private set; }
         public bool HasSweepMaterial => tileMaterial != null;
 
         protected override void Awake()
@@ -1025,6 +1032,33 @@ namespace Mahjong.Unity.UI.Prototype
         private void Own()
         {
             int n = Model.Hand.Count;
+            if (OpeningElapsed >= 0)
+            {
+                int visible = V3OpeningTiming.VisibleCount(0, OpeningDealer, OpeningElapsed);
+                for (int slot = 0; slot < n; slot++)
+                {
+                    int source = OpeningSources != null && slot < OpeningSources.Length ? OpeningSources[slot] : slot;
+                    if (source >= visible) continue;
+                    if (!TryComputeOwnTileOutline(slot, n, Model.Drawn >= 0, -1, out Vector2 top, out _, out _, out Vector2 face, out _, out _)) continue;
+                    if (!TryComputeOwnTileOutline(source, n, Model.Drawn >= 0, -1, out Vector2 sourceTop, out _, out _, out Vector2 sourceFace, out _, out _)) continue;
+                    float progress = Mathf.Clamp01((OpeningElapsed - 480f) / 220f);
+                    progress = progress * progress * (3f - 2f * progress);
+                    float x = Mathf.Lerp(sourceFace.x, face.x, progress);
+                    float y = Mathf.Lerp(sourceTop.y, top.y, progress);
+                    if (Math.Abs(source - slot) >= 3) y -= 64f * Mathf.Sin(progress * Mathf.PI);
+                    bool disabled = slot < Model.HandDisabled.Count && Model.HandDisabled[slot];
+                    Standing(x, y - V3OpeningTiming.DealOffset(source, OpeningElapsed), 1, false, slot, disabled: disabled);
+                    _lastOpeningSeatTiles[0]++;
+                }
+                if (Model.Drawn >= 0 && visible > n && TryComputeOwnTileOutline(n, n, true, -1, out Vector2 drawTop, out _, out _, out Vector2 drawFace, out _, out _))
+                {
+                    Standing(drawFace.x, drawTop.y - V3OpeningTiming.DealOffset(13, OpeningElapsed), 1, false, n,
+                        overrideTile: Model.Drawn, disabled: Model.DrawnDisabled, markedOverride: Model.DrawnMarked,
+                        preselectedOverride: Model.DrawnPreselected);
+                    _lastOpeningSeatTiles[0]++;
+                }
+                return;
+            }
             int sel = Model.Selected;
             bool IsSlotDisabled(int idx) => idx >= 0 && idx < Model.HandDisabled.Count && Model.HandDisabled[idx];
 
@@ -1174,6 +1208,26 @@ namespace Mahjong.Unity.UI.Prototype
         private void Opponent(int s, V3PublicSeat seat)
         {
             if (seat.Count <= 0) return;
+            if (OpeningElapsed >= 0)
+            {
+                int visible = V3OpeningTiming.VisibleCount(s, OpeningDealer, OpeningElapsed);
+                int main = Math.Min(13, visible);
+                bool extra = visible > 13;
+                _lastOpeningSeatTiles[s] = main + (extra ? 1 : 0);
+                if (s == 2)
+                {
+                    float x = 755 - 26.6f * 13;
+                    Standing(x, 14, main, true);
+                    if (extra) Standing(x - 38.6f, 14, 1, true);
+                }
+                else
+                {
+                    if (s == 3 && extra) Side(s, 13.55f, 1);
+                    Side(s, 0, main);
+                    if (s == 1 && extra) Side(s, 13.55f, 1);
+                }
+                return;
+            }
             bool hasDraw = seat.SplitDraw && seat.Count > 0;
             int n = Math.Max(0, seat.Count - (hasDraw ? 1 : 0));
             IReadOnlyList<int>? knownSlots = seat.KnownHandSlotFaces.Count > 0 ? seat.KnownHandSlotFaces : null;
@@ -1187,6 +1241,29 @@ namespace Mahjong.Unity.UI.Prototype
             if (s == 3 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1, knownSlots, slotBase: n);
             Side(s, 0, n, knownSlots, slotBase: 0);
             if (s == 1 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1, knownSlots, slotBase: n);
+        }
+
+        private void OpeningWall()
+        {
+            if (OpeningElapsed < 0 || OpeningElapsed >= 180) return;
+            float approach = Mathf.Clamp01(OpeningElapsed / 180f);
+            float alpha = OpeningElapsed <= 102 ? 1f : 1f - (OpeningElapsed - 102f) / 78f;
+            Color back = Back; back.a *= alpha;
+            Color rim = Edge; rim.a *= alpha;
+            for (int s = 0; s < 4; s++)
+            {
+                bool side = s == 1 || s == 3;
+                float outward = side ? 201f + 36f * (1f - approach) : 111f + 12f * (1f - approach);
+                for (int j = -8; j <= 8; j++)
+                {
+                    float pitch = side ? 13.5f : 20f;
+                    Vector2 pos = new Vector2(540, 267) + Rotate(s, j * pitch, outward);
+                    Vector2 u = Rotate(s, pitch * .46f, 0), v = Rotate(s, 0, side ? 10f : 13f);
+                    Quad(pos - u - v, pos + u - v, pos + u + v, pos - u + v, back);
+                    Outline(pos - u - v, pos + u - v, pos + u + v, pos - u + v, rim);
+                    LastOpeningWallBacks++;
+                }
+            }
         }
 
         private static Vector2 Rotate(int s, float u, float v)
@@ -1611,6 +1688,7 @@ namespace Mahjong.Unity.UI.Prototype
                     tx += (tileW - currentWidth) * .5f;
                     if (progress < .5f) tile = -1;
                 }
+                if (OpeningElapsed >= 0 && i == 0) LastOpeningIndicatorFaceVisible = tile >= 0;
                 var a = new Vector2(tx, ty);
                 var b = new Vector2(tx + currentWidth, ty);
                 var c = new Vector2(tx + currentWidth, ty + tileH);
@@ -1641,6 +1719,9 @@ namespace Mahjong.Unity.UI.Prototype
 
         protected override void OnPopulateMesh(VertexHelper vh)
         {
+            Array.Clear(_lastOpeningSeatTiles, 0, _lastOpeningSeatTiles.Length);
+            LastOpeningWallBacks = 0;
+            LastOpeningIndicatorFaceVisible = false;
             vh.Clear();
             mesh = vh;
             screen = rectTransform.rect;
@@ -1764,6 +1845,7 @@ namespace Mahjong.Unity.UI.Prototype
                 return;
             }
             Center();
+            OpeningWall();
             if (WinningSeat >= 0 && WinningSeat < 4)
             {
                 Vector2 p = WindPoint(WinningSeat);

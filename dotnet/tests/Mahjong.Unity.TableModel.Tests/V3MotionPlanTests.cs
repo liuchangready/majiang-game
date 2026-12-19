@@ -4,6 +4,40 @@ using Xunit;
 
 namespace Mahjong.Unity.TableModel.Tests
 {
+    public sealed class V3OpeningTimingTests
+    {
+        [Theory]
+        [InlineData(0)] [InlineData(1)] [InlineData(2)] [InlineData(3)]
+        public void FourBatchesAndDealerExtraAreSampledWithoutChangingState(int dealer)
+        {
+            long[] times = { 0, 160, 240, 320, 400, 480, 565, 700 };
+            int[] expected = { 0, 4, 8, 12, 13, 13, 13, 13 };
+            for (int i = 0; i < times.Length; i++)
+            for (int seat = 0; seat < 4; seat++)
+                Assert.Equal(expected[i] + (times[i] >= 480 && seat == dealer ? 1 : 0),
+                    V3OpeningTiming.VisibleCount(seat, dealer, times[i]));
+            Assert.Equal(53, V3OpeningTiming.VisibleCount(0, dealer, 700) +
+                V3OpeningTiming.VisibleCount(1, dealer, 700) + V3OpeningTiming.VisibleCount(2, dealer, 700) +
+                V3OpeningTiming.VisibleCount(3, dealer, 700));
+        }
+
+        [Fact]
+        public void SamplingIsTimeBasedAndRejectsInvalidSeatsAndSlots()
+        {
+            Assert.Equal(32f, V3OpeningTiming.DealOffset(0, 160));
+            Assert.Equal(0f, V3OpeningTiming.DealOffset(0, 235));
+            Assert.InRange(V3OpeningTiming.DealOffset(13, 520), 0.01f, 31.99f);
+            Assert.Equal(0f, V3OpeningTiming.DealOffset(13, 565));
+            Assert.False(V3OpeningTiming.IndicatorFaceVisible(559));
+            Assert.True(V3OpeningTiming.IndicatorFaceVisible(560));
+            Assert.False(V3OpeningTiming.IsComplete(699));
+            Assert.True(V3OpeningTiming.IsComplete(700));
+            Assert.Throws<ArgumentOutOfRangeException>(() => V3OpeningTiming.VisibleCount(4, 0, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => V3OpeningTiming.VisibleCount(0, -1, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => V3OpeningTiming.DealOffset(14, 0));
+        }
+    }
+
     public sealed class V3HandTransitionTests
     {
         [Fact]

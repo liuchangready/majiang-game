@@ -15,6 +15,10 @@ namespace Mahjong.Unity.UI
         private ShuffleTarget? _target;
         private bool _seeThrough;
         private bool _finishing;
+        private bool _submitted;
+        private bool _closed;
+        private bool _rejected;
+        private LocalLiteOpeningRejection _rejection;
         private Text? _status;
         private bool _statusChinese;
         private Button? _targetButton;
@@ -136,25 +140,58 @@ namespace Mahjong.Unity.UI
 
         private void CycleTarget()
         {
-            if (_finishing || _targetButton == null ||
+            if (_finishing || _submitted || _closed || _targetButton == null ||
                 !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_targetButton.gameObject)) return;
+            _rejected = false;
+            _rejection = LocalLiteOpeningRejection.None;
             _target = LocalLiteOpeningShuffleChoice.Next(_target);
             Render();
         }
 
         private void ToggleSeeThrough()
         {
-            if (_finishing || _seeThroughButton == null ||
+            if (_finishing || _submitted || _closed || _seeThroughButton == null ||
                 !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_seeThroughButton.gameObject)) return;
+            _rejected = false;
+            _rejection = LocalLiteOpeningRejection.None;
             _seeThrough = !_seeThrough;
             Render();
         }
 
         private void Confirm()
         {
-            if (_finishing || _confirmButton == null || _preparation == null ||
+            if (_finishing || _submitted || _closed || _confirmButton == null || _preparation == null ||
                 !UiInputLifecycle.Instance.ConsumeClickOrSubmit(_confirmButton.gameObject)) return;
-            if (_preparation.SubmitOwn(_target, _seeThrough)) Finish();
+            if (_preparation.SubmitOwn(_target, _seeThrough))
+            {
+                _submitted = true;
+                _rejected = false;
+                if (_targetButton != null) _targetButton.interactable = false;
+                if (_seeThroughButton != null) _seeThroughButton.interactable = false;
+                _confirmButton.interactable = false;
+                RenderStatus();
+                if (_preparation.CanFinalize) Finish();
+            }
+            else
+            {
+                _rejection = (_preparation as ILocalLiteOpeningPreparationFeedback)?.LastRejection ?? LocalLiteOpeningRejection.Unknown;
+                if (_rejection == LocalLiteOpeningRejection.InvalidTarget) _target = null;
+                if (_preparation.CanFinalize)
+                {
+                    Finish();
+                    return;
+                }
+                _rejected = true;
+                if (_rejection == LocalLiteOpeningRejection.AlreadySubmitted || _rejection == LocalLiteOpeningRejection.Frozen ||
+                    _rejection == LocalLiteOpeningRejection.Expired)
+                {
+                    _closed = true;
+                    _confirmButton.interactable = false;
+                    if (_targetButton != null) _targetButton.interactable = false;
+                    if (_seeThroughButton != null) _seeThroughButton.interactable = false;
+                }
+                Render();
+            }
         }
 
         private void Render()
@@ -174,6 +211,22 @@ namespace Mahjong.Unity.UI
             _status.text = _statusChinese
                 ? "开局千术准备  " + seconds + " 秒  ·  已完成 " + _preparation.ReadyCount + "/4"
                 : "Opening choice  " + seconds + "s  ·  Ready " + _preparation.ReadyCount + "/4";
+            ShuffleTarget? validTarget = _target.HasValue && ShuffleTargetRules.IsDefined(_target.Value) ? _target : null;
+            int estimate = new ShuffleSelection(validTarget, _seeThrough).Cost();
+            _status.text += _statusChinese ? "  ·  预计 " + estimate + " 点" : "  ·  Estimated " + estimate;
+            if (_submitted) _status.text += _statusChinese ? "  ·  选择已提交，正在准备开局" : "  ·  Choice submitted; preparing round";
+            else if (_rejected)
+            {
+                string reason = _rejection switch
+                {
+                    LocalLiteOpeningRejection.InvalidTarget => _statusChinese ? "目标无效，请重新选择" : "Invalid target; choose again",
+                    LocalLiteOpeningRejection.Expired => _statusChinese ? "准备已超时" : "Preparation expired",
+                    LocalLiteOpeningRejection.AlreadySubmitted => _statusChinese ? "选择已提交" : "Choice already submitted",
+                    LocalLiteOpeningRejection.Frozen => _statusChinese ? "准备已结束" : "Preparation closed",
+                    _ => _statusChinese ? "提交未被接受" : "Choice not accepted"
+                };
+                _status.text += "  ·  " + reason;
+            }
         }
 
         private void Finish()

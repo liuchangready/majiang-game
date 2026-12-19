@@ -13,6 +13,12 @@ using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
 {
+    /// <summary>One-shot observation that this channel opened a newly created local authority.</summary>
+    public interface ILocalFreshOpeningSource
+    {
+        bool TryConsumeFreshOpening(out ulong initialStateVersion, out ulong initialEventSeq);
+        bool IsInitialOpeningConnection { get; }
+    }
     public enum LocalTableErrorKind
     {
         Unknown = 0,

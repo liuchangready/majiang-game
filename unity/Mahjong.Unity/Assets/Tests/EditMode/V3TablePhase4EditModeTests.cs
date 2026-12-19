@@ -7,6 +7,7 @@ using Mahjong.Contracts;
 using Mahjong.Unity.Table;
 using Mahjong.Unity.UI;
 using Mahjong.Unity.UI.Prototype;
+using Mahjong.Unity.UI.Session;
 using NUnit.Framework;
 using TMPro;
 using UnityEngine;
@@ -18,6 +19,152 @@ namespace Mahjong.Unity.Tests.EditMode
     [TestFixture]
     public sealed class V3TablePhase4EditModeTests
     {
+        [Test]
+        public void OpeningGrantRequiresExactBindingControlAndCompleteFirstProjection()
+        {
+            var room = new RoomId("room1");
+            var binding = new TableSessionBinding(new SessionId("s1"), room, "table", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("scope1"), "account", ProtocolRole.Player, room, 0, 1000),
+                new StreamBaseline(new StateVersion(0), new EventSeq(0), new StreamCursor(new StreamVersion(0), new ProjectionSeq(0))));
+            var grant = new V3OpeningGrant("match", "round", 1, new SessionBindingView(binding), 1, 0, 0, () => true);
+            Assert.IsTrue(grant.Allows(OpeningProjection()));
+            Assert.IsFalse(grant.Allows(OpeningProjection(round: "other")));
+            Assert.IsFalse(grant.Allows(OpeningProjection(version: 1)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(controlEpoch: 2)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(authorized: false)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(wall: 68)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(indicator: false)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(publicSeatMissing: true)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(phase: PlayerGamePhase.ResponseWindow)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(phase: PlayerGamePhase.KanDraw)));
+            Assert.IsFalse(grant.Allows(OpeningProjection(finished: true)));
+            var revoked = new V3OpeningGrant("match", "round", 1, new SessionBindingView(binding), 1, 0, 0, () => false);
+            Assert.IsFalse(revoked.Allows(OpeningProjection()));
+            var unknown = new V3OpeningGrant("match", "round", 1, new SessionBindingView(binding), 1, 0, 0);
+            Assert.IsFalse(unknown.Allows(OpeningProjection()));
+        }
+
+        private static PlayerTableViewState OpeningProjection(string round = "round", ulong version = 0,
+            ulong controlEpoch = 1, bool authorized = true, uint wall = 69, bool indicator = true, bool publicSeatMissing = false,
+            PlayerGamePhase phase = PlayerGamePhase.Discard, bool finished = false)
+        {
+            var identity = new PlayerTableIdentity(1, "s1", "room1", round, PlayerTableRole.Player, 0,
+                1, 1, 1, version, 0, 0, 0, authorized, "scope1");
+            var board = new PlayerBoardState(true, phase, 0, 0, 0, 0, 1, 1, wall,
+                indicator ? new uint[] { 120 } : Array.Empty<uint>(), Array.Empty<PlayerTableScore>(), null, false, finished,
+                "", Array.Empty<PlayerTableScore>(), Array.Empty<int>(), "");
+            var seats = new PlayerSeatState[4];
+            for (int seat = 0; seat < 4; seat++)
+                seats[seat] = new PlayerSeatState(seat, !(publicSeatMissing && seat == 2), (uint)(seat == 1 ? 14 : 13),
+                    false, Array.Empty<PlayerDiscardState>(), Array.Empty<PlayerMeldState>(), false);
+            var tiles = new uint[13]; for (uint i = 0; i < tiles.Length; i++) tiles[i] = i;
+            var own = new PlayerOwnState(0, round, tiles, null, Array.Empty<uint>(), Array.Empty<uint>(), false, null,
+                Array.Empty<PlayerLegalActionState>(), null, new PlayerControlState(controlEpoch, false, 1));
+            return new PlayerTableViewState(identity, TableConnectionState.Ready, board, seats, own,
+                Array.Empty<PlayerClockState>(), false, Array.Empty<string>());
+        }
+
+        [TestCase(0)] [TestCase(1)] [TestCase(2)] [TestCase(3)]
+        public void OpeningViewSamplesTimeAndFastForwardRestoresFinalState(int dealer)
+        {
+            V3TableView view = CreateV3View(out _, out RectTransform rect, out _);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, ViewerSeat = 0, DealerSeat = dealer, Remaining = 69 };
+            uint[] entities = { 0, 4, 8, 12, 16, 17, 19, 20, 24, 28, 32, 36, 40 };
+            foreach (uint id in entities) { state.Hand.Add(TileFaceMapper.ToV3FaceIndex(id)); state.HandTileIds.Add(id); state.HandMarked.Add(id == 19); }
+            state.AuthorizedMarkedIds.Add(19);
+            if (dealer == 0) { state.Drawn = TileFaceMapper.ToV3FaceIndex(60); state.DrawnTileId = 60; }
+            for (int seat = 0; seat < 4; seat++) { state.Public[seat].Count = seat == dealer ? 14 : 13; state.Public[seat].SplitDraw = seat == dealer; }
+            state.DoraIndicators.Add(TileFaceMapper.ToV3FaceIndex(100));
+            state.DoraIndicatorIds.Add(100);
+            view.ApplyState(state);
+            Assert.IsTrue(view.BeginOpeningPresentation());
+            Assert.IsTrue(view.OpeningActive);
+            var start = typeof(V3TableView).GetField("_openingStarted", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var sample = typeof(V3TableView).GetMethod("SampleOpening", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var elapsed = typeof(V3TableGraphic).GetField("OpeningElapsed", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            start.SetValue(view, 1000L);
+            foreach (long t in new long[] { 0, 160, 400, 480, 559, 560, 565 })
+            {
+                sample.Invoke(view, new object[] { 1000L + t });
+                Assert.AreEqual(t, elapsed.GetValue(view.Graphic));
+                Assert.AreEqual(t < 160 ? 0 : t < 400 ? 4 : t < 480 ? 13 : dealer == 0 ? 14 : 13,
+                    V3OpeningTiming.VisibleCount(0, dealer, t));
+                Assert.AreEqual(13, state.HandTileIds.Count);
+                CollectionAssert.AreEqual(entities, state.HandTileIds);
+                Assert.AreNotEqual(state.Hand[4], state.Hand[6], "The red five and ordinary five keep their physical identities.");
+                Assert.IsTrue(state.HandMarked[6]);
+                Assert.AreEqual(69, state.Remaining);
+                foreach (Vector2 size in new[] { new Vector2(1280, 720), new Vector2(1600, 720) })
+                {
+                    rect.sizeDelta = size;
+                    Canvas.ForceUpdateCanvases();
+                    using var mesh = new VertexHelper();
+                    PopulateMethod.Invoke(view.Graphic, new object[] { mesh });
+                    Assert.Greater(mesh.currentVertCount, 0);
+                    for (int seat = 0; seat < 4; seat++)
+                        Assert.AreEqual(V3OpeningTiming.VisibleCount(seat, dealer, t), view.Graphic!.LastOpeningSeatTiles[seat]);
+                    Assert.AreEqual(t < 180 ? 68 : 0, view.Graphic!.LastOpeningWallBacks);
+                    Assert.AreEqual(t >= 560, view.Graphic.LastOpeningIndicatorFaceVisible);
+                }
+            }
+            sample.Invoke(view, new object[] { 1700L });
+            Assert.IsFalse(view.OpeningActive);
+            Assert.AreEqual(-1L, elapsed.GetValue(view.Graphic));
+            foreach (Vector2 size in new[] { new Vector2(1280, 720), new Vector2(1600, 720) })
+            {
+                rect.sizeDelta = size;
+                Canvas.ForceUpdateCanvases();
+                view.ApplyState(state);
+                Assert.IsTrue(view.Graphic!.TryGetOwnTileNormalizedAnchors(0, out Vector2 expectedMin, out Vector2 expectedMax));
+                Assert.IsTrue(view.BeginOpeningPresentation());
+                Assert.IsFalse(view.GetOwnSlotButton(0)!.interactable);
+                view.FastForwardMotion();
+                var hit = (RectTransform)view.GetOwnSlotButton(0)!.transform;
+                Assert.Less(Vector2.Distance(expectedMin, hit.anchorMin), .0001f);
+                Assert.Less(Vector2.Distance(expectedMax, hit.anchorMax), .0001f);
+                Assert.IsTrue(view.GetOwnSlotButton(0)!.interactable);
+            }
+            view.SetMotionMode(V3MotionMode.Off);
+            Assert.IsFalse(view.BeginOpeningPresentation());
+        }
+
+        [Test]
+        public void OpeningReorderPairsAuthorizedEntitiesAndFallsBackOnAmbiguousOrder()
+        {
+            V3TableView view = CreateV3View(out _, out _, out _);
+            uint[] sorted = { 0, 4, 8, 12, 16, 17, 19, 20, 24, 28, 32, 36, 40 };
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, ViewerSeat = 0, DealerSeat = 1, Remaining = 69 };
+            foreach (uint id in sorted) { state.HandTileIds.Add(id); state.Hand.Add(TileFaceMapper.ToV3FaceIndex(id)); state.HandMarked.Add(id == 19); }
+            state.AuthorizedMarkedIds.Add(19);
+            state.DoraIndicators.Add(TileFaceMapper.ToV3FaceIndex(100));
+            state.DoraIndicatorIds.Add(100);
+            for (int i = 0; i < 4; i++) state.Public[i].Count = i == 1 ? 14 : 13;
+            view.ApplyState(state);
+            uint[] initial = new uint[13];
+            for (int i = 0; i < 13; i++) initial[i] = sorted[(i + 3) % 13];
+            Assert.IsTrue(view.BeginOpeningPresentation(initial));
+            var sourceField = typeof(V3TableGraphic).GetField("OpeningSources", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var slots = (int[])sourceField.GetValue(view.Graphic)!;
+            for (int i = 0; i < 13; i++) Assert.AreEqual((i + 10) % 13, slots[i]);
+            Assert.AreEqual(3, slots[6]);
+            Assert.IsTrue(state.HandMarked[6]);
+            view.FastForwardMotion();
+            Assert.IsNull(sourceField.GetValue(view.Graphic));
+
+            uint[] duplicate = (uint[])initial.Clone(); duplicate[0] = duplicate[1];
+            Assert.IsTrue(view.BeginOpeningPresentation(duplicate));
+            Assert.IsNull(sourceField.GetValue(view.Graphic), "An unproven order uses final slots rather than invented pairing.");
+            view.FastForwardMotion();
+            Assert.IsTrue(view.BeginOpeningPresentation(sorted));
+            slots = (int[])sourceField.GetValue(view.Graphic)!;
+            for (int i = 0; i < 13; i++) Assert.AreEqual(i, slots[i], "Manual order must not be rearranged.");
+            (state.HandTileIds[0], state.HandTileIds[1]) = (state.HandTileIds[1], state.HandTileIds[0]);
+            (state.Hand[0], state.Hand[1]) = (state.Hand[1], state.Hand[0]);
+            view.ApplyState(state);
+            Assert.IsFalse(view.OpeningActive, "A changed manual order must finish the old animation without mixing identities.");
+        }
+
         private static readonly MethodInfo PopulateMethod = typeof(V3TableGraphic).GetMethod(
             "OnPopulateMesh",
             BindingFlags.NonPublic | BindingFlags.Instance,

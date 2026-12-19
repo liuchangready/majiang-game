@@ -42,6 +42,9 @@ namespace Mahjong.LocalHost
         private readonly LocalTableDriver _driver;
         private readonly LocalTableRoom? _room;
         private readonly bool _ownsAuthority;
+        internal bool WasFreshlyCreated { get; private set; }
+        internal ulong FreshStateVersion { get; private set; }
+        internal ulong FreshEventSeq { get; private set; }
         private readonly LocalTableConnectionTicket? _roomTicket;
         private readonly LocalViewerRole _role;
         private readonly AsyncFrameQueue _outbound = new AsyncFrameQueue();
@@ -150,8 +153,10 @@ namespace Mahjong.LocalHost
             bool[] riichiFuriten = store.LoadRiichiFuriten();
             try
             {
+                bool freshAuthority = !store.Exists;
                 var facts = new LocalSnapshotFacts(environment, clock, options);
                 TableActor actor;
+                ulong freshVersion = 0, freshEvents = 0;
                 if (store.Exists)
                 {
                     TableCheckpoint checkpoint = await store.LoadCheckpointAsync(options.RoomId, cancellationToken)
@@ -189,6 +194,8 @@ namespace Mahjong.LocalHost
                 {
                     RoundStateMachine round = options.InitialRound ?? facts.CreateInitialRound(options);
                     TableCheckpoint checkpoint = facts.CreateInitialCheckpoint(options, round);
+                    freshVersion = checkpoint.StateVersion.Value;
+                    freshEvents = checkpoint.LastEventSeq.Value;
                     SeatControllerKind[] controllers = ControllersFromSeatPlan(options);
                     room?.InitializeControl(controllers, alreadyStarted: false);
                     await store.CreateRoomAsync(checkpoint, cancellationToken).ConfigureAwait(false);
@@ -219,6 +226,9 @@ namespace Mahjong.LocalHost
                     pendingCapture,
                     room,
                     ownsAuthority: true);
+                runtime.WasFreshlyCreated = freshAuthority;
+                runtime.FreshStateVersion = freshVersion;
+                runtime.FreshEventSeq = freshEvents;
                 if (pendingCapture)
                 {
                     try
@@ -266,6 +276,9 @@ namespace Mahjong.LocalHost
             _riichiFuriten = authority._riichiFuriten;
             _room = room;
             _ownsAuthority = false;
+            WasFreshlyCreated = authority.WasFreshlyCreated;
+            FreshStateVersion = authority.FreshStateVersion;
+            FreshEventSeq = authority.FreshEventSeq;
             _roomTicket = ticket;
             _role = ticket.Role;
             _seat = ticket.SeatId;

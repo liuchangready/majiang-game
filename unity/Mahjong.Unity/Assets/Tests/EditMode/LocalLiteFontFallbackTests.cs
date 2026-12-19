@@ -16,6 +16,154 @@ namespace Mahjong.Unity.Tests.EditMode
 {
     public sealed class LocalLiteFontFallbackTests
     {
+        private sealed class PendingOpeningChoice : ILocalLiteOpeningPreparation, ILocalLiteOpeningPreparationFeedback
+        {
+            public long RemainingMilliseconds { get; set; } = 10000;
+            public int ReadyCount => 3;
+            public bool CanFinalize { get; set; }
+            public bool Accept { get; set; }
+            public LocalLiteOpeningRejection LastRejection { get; set; } = LocalLiteOpeningRejection.Unknown;
+            public int Calls { get; private set; }
+            public bool SubmitOwn(ShuffleTarget? target, bool seeThrough) { Calls++; return Accept; }
+        }
+
+        [Test]
+        public void OpeningChoice_RealRouterAdapterReportsInvalidTargetAndFinalizesWhenAllSeatsReady()
+        {
+            UiInputLifecycle.ResetForTest();
+            FontFallbackResolver.WindowsSystemFontProviderForTest = (_, _) => null;
+            var root = new GameObject("RealOpeningChoice", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var authority = Mahjong.LocalHost.LocalOpeningPreparation.Begin();
+                var adapterType = typeof(AppRouter).GetNestedType("PreparedOpening", BindingFlags.NonPublic)!;
+                var choice = (ILocalLiteOpeningPreparation)System.Activator.CreateInstance(adapterType, authority)!;
+                int ready = 0;
+                var dialog = LocalLiteOpeningPreparationDialog.Show(MakeButton(root.transform, "Template", "template"), choice, () => ready++);
+                var target = typeof(LocalLiteOpeningPreparationDialog).GetField("_target", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                target.SetValue(dialog, (ShuffleTarget)255);
+                var update = typeof(LocalLiteOpeningPreparationDialog).GetMethod("Update", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                Assert.DoesNotThrow(() => update.Invoke(dialog, null));
+                Button confirm = dialog.transform.Find("OpeningChoiceConfirm")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                Assert.DoesNotThrow(() => confirm.onClick.Invoke());
+                Assert.AreEqual(LocalLiteOpeningRejection.InvalidTarget, ((ILocalLiteOpeningPreparationFeedback)choice).LastRejection);
+                Assert.AreEqual(3, choice.ReadyCount);
+                Assert.IsNull(target.GetValue(dialog));
+                Assert.IsTrue(confirm.interactable);
+                Assert.DoesNotThrow(() => update.Invoke(dialog, null));
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
+                Assert.AreEqual(4, choice.ReadyCount);
+                Assert.IsTrue(choice.CanFinalize);
+                Assert.AreEqual(1, ready);
+                Assert.IsFalse(choice.SubmitOwn(null, false));
+                Assert.AreEqual(LocalLiteOpeningRejection.AlreadySubmitted,
+                    ((ILocalLiteOpeningPreparationFeedback)choice).LastRejection);
+            }
+            finally
+            {
+                FontFallbackResolver.WindowsSystemFontProviderForTest = null;
+                UiInputLifecycle.ResetForTest();
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
+        [TestCase(LocalLiteOpeningRejection.InvalidTarget, "Invalid target", true)]
+        [TestCase(LocalLiteOpeningRejection.Frozen, "Preparation closed", false)]
+        [TestCase(LocalLiteOpeningRejection.Expired, "Preparation expired", false)]
+        [TestCase(LocalLiteOpeningRejection.AlreadySubmitted, "Choice already submitted", false)]
+        public void OpeningChoice_ReportsAuthorityRejectionAndOnlyRetryableChoiceRemainsEnabled(
+            LocalLiteOpeningRejection rejection, string expected, bool retryable)
+        {
+            UiInputLifecycle.ResetForTest();
+            FontFallbackResolver.WindowsSystemFontProviderForTest = (_, _) => null;
+            var root = new GameObject("OpeningChoiceRejection", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var choice = new PendingOpeningChoice { LastRejection = rejection };
+                var dialog = LocalLiteOpeningPreparationDialog.Show(MakeButton(root.transform, "Template", "template"), choice, () => Assert.Fail("Must not finalize"));
+                Button confirm = dialog.transform.Find("OpeningChoiceConfirm")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
+                StringAssert.Contains(expected, dialog.transform.Find("OpeningChoiceStatus")!.GetComponent<Text>().text);
+                Assert.AreEqual(retryable, confirm.interactable);
+                if (!retryable)
+                {
+                    UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                    confirm.onClick.Invoke();
+                    Assert.AreEqual(1, choice.Calls);
+                }
+            }
+            finally
+            {
+                FontFallbackResolver.WindowsSystemFontProviderForTest = null;
+                UiInputLifecycle.ResetForTest();
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
+        [Test]
+        public void OpeningChoice_RejectionCanBeRetriedAndAcceptedChoiceWaitsOnce()
+        {
+            UiInputLifecycle.ResetForTest();
+            FontFallbackResolver.WindowsSystemFontProviderForTest = (_, _) => null;
+            var root = new GameObject("OpeningChoicePending", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var choice = new PendingOpeningChoice();
+                int ready = 0;
+                var dialog = LocalLiteOpeningPreparationDialog.Show(MakeButton(root.transform, "Template", "template"), choice, () => ready++);
+                Button confirm = dialog.transform.Find("OpeningChoiceConfirm")!.GetComponent<Button>();
+                Text status = dialog.transform.Find("OpeningChoiceStatus")!.GetComponent<Text>();
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
+                Assert.AreEqual(1, choice.Calls);
+                StringAssert.Contains("not accepted", status.text);
+                Assert.IsTrue(confirm.interactable);
+                choice.Accept = true;
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
+                Assert.AreEqual(2, choice.Calls);
+                Assert.IsFalse(confirm.interactable);
+                StringAssert.Contains("preparing round", status.text);
+                UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
+                confirm.onClick.Invoke();
+                Assert.AreEqual(2, choice.Calls);
+                Assert.AreEqual(0, ready);
+                choice.CanFinalize = true;
+                Invoke(dialog, "Update");
+                Assert.AreEqual(1, ready);
+            }
+            finally
+            {
+                FontFallbackResolver.WindowsSystemFontProviderForTest = null;
+                UiInputLifecycle.ResetForTest();
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
+        [Test]
+        public void OpeningChoice_TimeoutUsesExistingFinalizePathWithoutSubmitting()
+        {
+            UiInputLifecycle.ResetForTest();
+            var root = new GameObject("OpeningChoiceTimeout", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var choice = new PendingOpeningChoice { RemainingMilliseconds = 0, CanFinalize = true };
+                int ready = 0;
+                var dialog = LocalLiteOpeningPreparationDialog.Show(MakeButton(root.transform, "Template", "template"), choice, () => ready++);
+                Invoke(dialog, "Update");
+                Assert.AreEqual(1, ready);
+                Assert.AreEqual(0, choice.Calls);
+            }
+            finally
+            {
+                UiInputLifecycle.ResetForTest();
+                UnityEngine.Object.DestroyImmediate(root);
+            }
+        }
+
         [Test]
         public void Phase5Wall_BundledFontCoversAllDynamicLabelsAndTileNames()
         {
@@ -193,6 +341,11 @@ namespace Mahjong.Unity.Tests.EditMode
                 UiInputLifecycle.Instance.NotifySubmit(opening.gameObject);
                 opening.onClick.Invoke();
                 AssertVisibleLabel(opening.gameObject, "Opening shuffle: Kokushi (30)");
+                StringAssert.Contains("Estimated 30", dialog.Find("OpeningChoiceStatus")!.GetComponent<Text>().text);
+                Button seeThrough = dialog.Find("OpeningSeeThroughChoice")!.GetComponent<Button>();
+                UiInputLifecycle.Instance.NotifySubmit(seeThrough.gameObject);
+                seeThrough.onClick.Invoke();
+                StringAssert.Contains("Estimated 40", dialog.Find("OpeningChoiceStatus")!.GetComponent<Text>().text);
                 Button confirm = dialog.Find("OpeningChoiceConfirm")!.GetComponent<Button>();
                 UiInputLifecycle.Instance.NotifySubmit(confirm.gameObject);
                 confirm.onClick.Invoke();
