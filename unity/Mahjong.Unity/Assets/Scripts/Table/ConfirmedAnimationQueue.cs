@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Mahjong.Contracts;
 
 namespace Mahjong.Unity.Table
 {
@@ -238,7 +239,12 @@ namespace Mahjong.Unity.Table
             ConfirmedEventVisibility visibility,
             int ownerSeat,
             int seat,
-            uint? tileId)
+            uint? tileId,
+            MeldView? meld = null,
+            ProtocolMeldType? kanType = null,
+            int sourceSeat = -1,
+            bool isChankan = false,
+            ulong commandVersion = 0)
         {
             if (eventSeq == 0)
             {
@@ -267,11 +273,17 @@ namespace Mahjong.Unity.Table
             OwnerSeat = ownerSeat;
             Seat = seat;
             TileId = tileId;
+            Meld = meld;
+            KanType = kanType;
+            SourceSeat = sourceSeat;
+            IsChankan = isChankan;
+            CommandVersion = commandVersion;
         }
 
         public ulong EventSeq { get; }
 
         public uint EventOrdinal { get; }
+        public ulong CommandVersion { get; }
 
         public ConfirmedVisibleEventKind Kind { get; }
 
@@ -283,6 +295,10 @@ namespace Mahjong.Unity.Table
         public int Seat { get; }
 
         public uint? TileId { get; }
+        public MeldView? Meld { get; }
+        public ProtocolMeldType? KanType { get; }
+        public int SourceSeat { get; }
+        public bool IsChankan { get; }
     }
 
     public sealed class TableAnimationAudience

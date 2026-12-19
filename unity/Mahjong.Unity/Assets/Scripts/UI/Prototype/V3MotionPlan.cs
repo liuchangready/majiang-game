@@ -68,6 +68,87 @@ namespace Mahjong.Unity.UI.Prototype
     /// </summary>
     public static class V3HandTransition
     {
+        public static bool TryPairClosedKan(IReadOnlyList<uint> before, IReadOnlyList<uint> after,
+            IReadOnlyList<uint> group, out int[] groupSources, out int[] remainingSources)
+        {
+            groupSources = Array.Empty<int>(); remainingSources = Array.Empty<int>();
+            if (before == null || after == null || group == null || group.Count != 4 || before.Count != after.Count + 4) return false;
+            var slots = new Dictionary<uint, int>();
+            for (int i = 0; i < before.Count; i++)
+            {
+                uint id = before[i];
+                if (id > 135 || slots.ContainsKey(id)) return false;
+                slots.Add(id, i);
+            }
+            var sources = new int[4];
+            for (int i = 0; i < 4; i++)
+            {
+                if (!slots.TryGetValue(group[i], out int slot)) return false;
+                sources[i] = slot; slots.Remove(group[i]);
+            }
+            var remaining = new int[after.Count];
+            for (int i = 0; i < after.Count; i++)
+            {
+                if (!slots.TryGetValue(after[i], out int slot)) return false;
+                remaining[i] = slot; slots.Remove(after[i]);
+            }
+            if (slots.Count != 0) return false;
+            groupSources = sources; remainingSources = remaining; return true;
+        }
+
+        /// <summary>
+        /// Pairs a confirmed open call by physical identity. Group order is the
+        /// already resolved display order; -1 denotes the called river tile.
+        /// This does not authorize a call or infer an opponent's concealed slots.
+        /// </summary>
+        public static bool TryPairOpenCall(IReadOnlyList<uint> before, IReadOnlyList<uint> after,
+            IReadOnlyList<uint> group, uint called, out int[] groupSources, out int[] remainingSources)
+        {
+            groupSources = Array.Empty<int>();
+            remainingSources = Array.Empty<int>();
+            if (before == null || after == null || group == null || called > 135 ||
+                (group.Count != 3 && group.Count != 4) || before.Count != after.Count + group.Count - 1)
+                return false;
+
+            var slots = new Dictionary<uint, int>();
+            for (int i = 0; i < before.Count; i++)
+            {
+                uint id = before[i];
+                if (id > 135 || id == called || slots.ContainsKey(id)) return false;
+                slots.Add(id, i);
+            }
+            var sources = new int[group.Count];
+            bool foundCalled = false;
+            for (int i = 0; i < group.Count; i++)
+            {
+                uint id = group[i];
+                if (id == called)
+                {
+                    if (foundCalled) return false;
+                    foundCalled = true;
+                    sources[i] = -1;
+                }
+                else
+                {
+                    if (!slots.TryGetValue(id, out int slot)) return false;
+                    sources[i] = slot;
+                    slots.Remove(id);
+                }
+            }
+            if (!foundCalled) return false;
+            var remaining = new int[after.Count];
+            for (int i = 0; i < after.Count; i++)
+            {
+                if (!slots.TryGetValue(after[i], out int slot)) return false;
+                remaining[i] = slot;
+                slots.Remove(after[i]);
+            }
+            if (slots.Count != 0) return false;
+            groupSources = sources;
+            remainingSources = remaining;
+            return true;
+        }
+
         public static bool TryPair(IReadOnlyList<uint> before, IReadOnlyList<uint> after,
             uint discarded, out int discardedSlot, out int[] previousSlots)
         {
@@ -164,7 +245,8 @@ namespace Mahjong.Unity.UI.Prototype
         public V3MotionPlan(uint tileId, int screenSeat, ulong eventSeq, uint eventOrdinal,
             V3MotionPose start, V3MotionPose end, long durationMilliseconds = 180,
             int riverIndex = 0, int face = 0, bool marked = false, V3MotionKind kind = V3MotionKind.Discard,
-            bool? endMarked = null, bool startDisabled = false)
+            bool? endMarked = null, bool startDisabled = false, int meldGroup = -1, int meldSlot = -1, bool endSideways = false,
+            int? endFace = null)
         {
             if (tileId > 135) throw new ArgumentOutOfRangeException(nameof(tileId));
             if (screenSeat < 0 || screenSeat > 3) throw new ArgumentOutOfRangeException(nameof(screenSeat));
@@ -172,12 +254,16 @@ namespace Mahjong.Unity.UI.Prototype
             if (durationMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(durationMilliseconds));
             if (riverIndex < 0) throw new ArgumentOutOfRangeException(nameof(riverIndex));
             if (face < 0 || face > 36) throw new ArgumentOutOfRangeException(nameof(face));
+            if (endFace.HasValue && (endFace.Value < -1 || endFace.Value > 36)) throw new ArgumentOutOfRangeException(nameof(endFace));
             if (kind < V3MotionKind.Discard || kind > V3MotionKind.HandReorder) throw new ArgumentOutOfRangeException(nameof(kind));
             TileId = tileId; ScreenSeat = screenSeat; EventSeq = eventSeq; EventOrdinal = eventOrdinal;
             Start = start; End = end; DurationMilliseconds = durationMilliseconds;
             RiverIndex = riverIndex; Face = face; Marked = marked; EndMarked = endMarked ?? marked;
             Kind = kind;
             StartDisabled = startDisabled;
+            MeldGroup = meldGroup; MeldSlot = meldSlot;
+            EndSideways = endSideways;
+            EndFace = endFace ?? face;
         }
 
         public uint TileId { get; }
@@ -193,6 +279,15 @@ namespace Mahjong.Unity.UI.Prototype
         public bool EndMarked { get; }
         public V3MotionKind Kind { get; }
         public bool StartDisabled { get; }
+        public int MeldGroup { get; }
+        public int MeldSlot { get; }
+        public bool EndSideways { get; }
+        public int EndFace { get; }
+        public float GlyphTurn(float progress)
+        {
+            float t = Math.Max(0f, Math.Min(1f, (progress - .35f) / .65f));
+            return t * t * (3f - 2f * t);
+        }
 
         public float StartMarkOpacity(float progress) => Marked && EndMarked ? 1f - Math.Max(0f, Math.Min(1f, progress)) : 0f;
         public float EndMarkOpacity(float progress) => EndMarked ? Math.Max(0f, Math.Min(1f, progress)) : 0f;
@@ -243,15 +338,18 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (plan == null) throw new ArgumentNullException(nameof(plan));
             if (startedMilliseconds < 0) throw new ArgumentOutOfRangeException(nameof(startedMilliseconds));
-            if (plan.Kind != V3MotionKind.HandReorder || !_hasCoordinate ||
+            if ((plan.Kind != V3MotionKind.HandReorder && plan.Kind != V3MotionKind.Chi &&
+                 plan.Kind != V3MotionKind.Pon && plan.Kind != V3MotionKind.Kan) || !_hasCoordinate ||
                 plan.EventSeq != _lastSequence || plan.EventOrdinal != _lastOrdinal || _tracks.Count >= _capacity) return false;
             bool hasParent = false;
             foreach (V3MotionTrack track in _tracks)
             {
-                if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.EventSeq == plan.EventSeq &&
+                if ((track.Plan.Kind == V3MotionKind.Discard || track.Plan.Kind == V3MotionKind.Chi ||
+                     track.Plan.Kind == V3MotionKind.Pon || track.Plan.Kind == V3MotionKind.Kan) && track.Plan.EventSeq == plan.EventSeq &&
                     track.Plan.EventOrdinal == plan.EventOrdinal && track.StartedMilliseconds == startedMilliseconds) hasParent = true;
                 if (track.Plan.TileId == plan.TileId ||
-                    (track.Plan.Kind == V3MotionKind.HandReorder && track.Plan.RiverIndex == plan.RiverIndex)) return false;
+                    (plan.Kind == V3MotionKind.HandReorder && track.Plan.Kind == V3MotionKind.HandReorder && track.Plan.RiverIndex == plan.RiverIndex) ||
+                    (plan.MeldGroup >= 0 && track.Plan.MeldGroup == plan.MeldGroup && track.Plan.MeldSlot == plan.MeldSlot && track.Plan.ScreenSeat == plan.ScreenSeat)) return false;
             }
             if (!hasParent) return false;
             _tracks.Add(new V3MotionTrack(plan, startedMilliseconds));
@@ -269,7 +367,7 @@ namespace Mahjong.Unity.UI.Prototype
         public void Cancel() { _tracks.Clear(); }
         public void Clear() { Cancel(); _hasCoordinate = false; _lastSequence = 0; _lastOrdinal = 0; }
         private static bool IsHandDestination(V3MotionKind kind) =>
-            kind == V3MotionKind.HandReorder || kind == V3MotionKind.Draw;
+            kind == V3MotionKind.HandReorder || kind == V3MotionKind.Draw || kind == V3MotionKind.RinshanDraw;
     }
 
     public sealed class V3MotionTrack

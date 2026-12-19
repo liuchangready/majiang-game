@@ -79,7 +79,8 @@ namespace Mahjong.Unity.Table
             ConfirmedVisibleEvent? match = null;
             foreach (ConfirmedVisibleEvent item in events)
             {
-                if (item.Kind != ConfirmedVisibleEventKind.TileDrawn || item.Visibility != ConfirmedEventVisibility.Private ||
+                if ((item.Kind != ConfirmedVisibleEventKind.TileDrawn && item.Kind != ConfirmedVisibleEventKind.RinshanDraw) ||
+                    item.Visibility != ConfirmedEventVisibility.Private ||
                     item.OwnerSeat != current.Identity.Seat || item.Seat != current.Identity.Seat || item.TileId != tile ||
                     item.EventSeq <= previous.Identity.EventSeq || item.EventSeq > current.Identity.EventSeq) continue;
                 if (match != null) return null;

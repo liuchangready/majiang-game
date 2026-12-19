@@ -54,6 +54,12 @@ namespace Mahjong.Unity.UI.Prototype
             Strip(side ? 72 : 138, 11, 4, C(0x0a101c), C(0x657182));
             Strip(side ? 70 : 136, 9, 3.5f, C(0x080c17), C(0x202332));
             if (!Model.Public[s].Riichi) return;
+            if (RiichiMovingSeat == s)
+            {
+                float t = Mathf.Clamp01((RiichiStickNow - RiichiStickStart) / 160f);
+                t = t * t * (3f - 2f * t);
+                center += Rotate(s, 0, -20f * (1f - t));
+            }
             Strip(side ? 62 : 85, 6.5f, 1.2f, C(0xffffff), C(0xdddccc));
             Dot(center.x, center.y, 2.5f, C(0xdc293a));
         }

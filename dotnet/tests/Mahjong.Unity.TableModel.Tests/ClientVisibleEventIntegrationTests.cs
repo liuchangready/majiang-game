@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
@@ -395,16 +396,23 @@ namespace Mahjong.Unity.TableModel.Tests
             Assert.True(mapping.Accepted, mapping.Code);
             Assert.Equal(18, mapping.AnimatedEvents.Count);
             Assert.Equal(4, mapping.StateOnlyEvents.Count);
+            foreach (var ev in mapping.AnimatedEvents)
+                Assert.Equal(args.VisibleEventBatch.Events.Single(source => source.EventSeq == ev.EventSeq && source.EventOrdinal == ev.EventOrdinal).CommandVersion, ev.CommandVersion);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.TileDealt);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.TileDrawn);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.RinshanDraw);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.TileDiscarded);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.ChiDeclared);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.PonDeclared);
+            Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.PonDeclared &&
+                e.Meld != null && e.Meld.CalledTileId == 12 && e.Meld.FromSeat == 1 && e.Meld.TileIds.Count == 3 && e.SourceSeat == 1);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.KanDeclared);
+            Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.KanDeclared &&
+                e.KanType == ProtocolMeldType.OpenKan && e.Meld != null && e.Meld.TileIds.Count == 4);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.RiichiDeclared);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.TsumoWin);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.RonWin);
+            Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.RonWin && e.SourceSeat == 1 && !e.IsChankan);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.DoraRevealed);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.CheatPointsChanged);
             Assert.Contains(mapping.AnimatedEvents, e => e.Kind == ConfirmedVisibleEventKind.DrawGame);
