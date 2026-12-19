@@ -5,6 +5,14 @@ using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
 {
+    public enum LocalOpeningSubmitResult
+    {
+        Accepted,
+        Expired,
+        InvalidTarget,
+        AlreadySubmitted,
+        Frozen
+    }
     /// <summary>
     /// One local round's authority-owned, ten-second opening choice window.
     /// Computer seats commit automatically; the UI may submit only seat zero through
@@ -60,15 +68,20 @@ namespace Mahjong.LocalHost
             get { lock (_gate) return CountReady() == 4 || _clock.MonotonicMillis >= _deadline; }
         }
 
-        public bool TrySubmitHuman(ShuffleTarget? target, bool seeThrough)
+        public bool TrySubmitHuman(ShuffleTarget? target, bool seeThrough) =>
+            SubmitHuman(target, seeThrough) == LocalOpeningSubmitResult.Accepted;
+
+        public LocalOpeningSubmitResult SubmitHuman(ShuffleTarget? target, bool seeThrough)
         {
             lock (_gate)
             {
-                if (_frozen || _submitted[0] || _clock.MonotonicMillis >= _deadline) return false;
-                if (target.HasValue && !ShuffleTargetRules.IsDefined(target.Value)) return false;
+                if (_frozen) return LocalOpeningSubmitResult.Frozen;
+                if (_submitted[0]) return LocalOpeningSubmitResult.AlreadySubmitted;
+                if (_clock.MonotonicMillis >= _deadline) return LocalOpeningSubmitResult.Expired;
+                if (target.HasValue && !ShuffleTargetRules.IsDefined(target.Value)) return LocalOpeningSubmitResult.InvalidTarget;
                 _selections[0] = new ShuffleSelection(target, seeThrough);
                 _submitted[0] = true;
-                return true;
+                return LocalOpeningSubmitResult.Accepted;
             }
         }
 

@@ -42,7 +42,7 @@ namespace Mahjong.Unity.App
                     router,
                     sessionView,
                     sessionCoordinator,
-                    () => router.OpenSettlement());
+                    () => router.OpenSettlement(), router.TakeOpeningGrant(sessionCoordinator));
             }
         }
 

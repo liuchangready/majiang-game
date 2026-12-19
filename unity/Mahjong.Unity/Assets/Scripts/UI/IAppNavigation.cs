@@ -106,6 +106,14 @@ namespace Mahjong.Unity.UI
         bool SubmitOwn(Mahjong.Domain.Stacking.ShuffleTarget? target, bool seeThrough);
     }
 
+    public enum LocalLiteOpeningRejection { None, Expired, InvalidTarget, AlreadySubmitted, Frozen, Unknown }
+
+    /// <summary>Optional authority-provided rejection reason; contains no other seat's choice.</summary>
+    public interface ILocalLiteOpeningPreparationFeedback
+    {
+        LocalLiteOpeningRejection LastRejection { get; }
+    }
+
     public interface ILocalLitePreparationNavigation
     {
         ILocalLiteOpeningPreparation BeginOpeningPreparation();

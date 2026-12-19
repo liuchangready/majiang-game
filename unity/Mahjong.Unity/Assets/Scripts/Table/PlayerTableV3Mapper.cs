@@ -3,9 +3,57 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Mahjong.Unity.UI.Prototype;
+using Mahjong.Unity.UI.Session;
 
 namespace Mahjong.Unity.Table
 {
+    /// <summary>Ephemeral presentation permission for one fresh authority and one binding.</summary>
+    public sealed class V3OpeningGrant
+    {
+        public V3OpeningGrant(string matchId, string roundId, long generation, SessionBindingView binding, ulong controlEpoch, ulong version, ulong sequence, Func<bool>? valid = null)
+        {
+            MatchId = matchId; RoundId = roundId; Generation = generation;
+            Binding = binding ?? throw new ArgumentNullException(nameof(binding));
+            ControlEpoch = controlEpoch; Version = version; Sequence = sequence; _valid = valid;
+        }
+        public string MatchId { get; }
+        public string RoundId { get; }
+        public long Generation { get; }
+        public SessionBindingView Binding { get; }
+        public ulong ControlEpoch { get; }
+        public ulong Version { get; }
+        public ulong Sequence { get; }
+        private readonly Func<bool>? _valid;
+        public bool IsStillValid => _valid != null && _valid();
+
+        public bool Allows(PlayerTableViewState view) => AllowsOpeningFacts(view, false);
+
+        public bool AllowsOpeningFacts(PlayerTableViewState view, bool allowDecision)
+        {
+            var id = view.Identity; var own = view.Own; var board = view.Board;
+            if (!IsStillValid || string.IsNullOrEmpty(MatchId) || string.IsNullOrEmpty(RoundId) || id.Generation != Generation ||
+                id.Role != PlayerTableRole.Player || !id.IsPrivateAuthorized || id.Seat != Binding.SeatId || id.StateVersion != Version || id.EventSeq != Sequence ||
+                id.SessionId != Binding.SessionId || id.RoomId != Binding.RoomId || id.ScopeId != Binding.ScopeId ||
+                id.ConnectionEpoch != Binding.ConnectionEpoch || id.OwnerEpoch != Binding.OwnerEpoch ||
+                id.BindingEpoch != Binding.BindingEpoch || id.RoundId != RoundId || own == null || own.RoundId != RoundId ||
+                own.Control == null || own.Control.ControlledByComputer || own.Control.ControlEpoch != ControlEpoch || (!allowDecision && own.Decision != null) || view.Paused ||
+                view.ConnectionState != Mahjong.Client.TableConnectionState.Ready || board.Paused || board.SessionFinished || own.DiscardHistory.Count != 0 ||
+                !board.HasData || board.DealerSeat < 0 || board.DealerSeat > 3 || board.CurrentSeat != board.DealerSeat ||
+                board.WallRemaining != 69 || board.DoraIndicators.Count != 1 || board.LastDiscard != null ||
+                (board.Phase != PlayerGamePhase.Discard && board.Phase != PlayerGamePhase.CheatWindow) ||
+                own.ClosedTiles.Count != 13 || own.DrawnTileId.HasValue != (id.Seat == board.DealerSeat)) return false;
+            var tiles = new HashSet<uint>();
+            foreach (uint tile in own.ClosedTiles) if (tile > 135 || !tiles.Add(tile)) return false;
+            if (own.DrawnTileId.HasValue && !tiles.Add(own.DrawnTileId.Value)) return false;
+            for (int seat = 0; seat < 4; seat++)
+            {
+                PlayerSeatState? state = view.Seat(seat);
+                if (state == null || !state.HasPublicData || state.Riichi || state.HandCount != (uint)(seat == board.DealerSeat ? 14 : 13) ||
+                    state.Discards.Count != 0 || state.Melds.Count != 0) return false;
+            }
+            return true;
+        }
+    }
     /// <summary>
     /// Converts an authoritative <see cref="PlayerTableViewState"/> projection into
     /// a <see cref="V3TableRenderState"/> in the Table assembly without creating any

@@ -7,6 +7,7 @@ using Mahjong.LocalHost;
 using Mahjong.Domain.Stacking;
 using Mahjong.Domain;
 using Mahjong.Unity.UI;
+using Mahjong.Unity.Table;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -39,6 +40,29 @@ namespace Mahjong.Unity.App
         private bool _settlementOpening;
         private string? _lastAutoOpenedSettlementRoundId;
         private LocalLiteRoundSettlementSummary? _lastRoundSettlementSummary;
+        private SessionCoordinator? _openingSession;
+        private string? _openingMatchId, _openingRoundId;
+        private ulong _openingVersion, _openingSequence;
+        public int FreshOpeningOriginsObserved { get; private set; }
+        public int OpeningGrantsDelivered { get; private set; }
+
+        public V3OpeningGrant? TakeOpeningGrant(SessionCoordinator? session)
+        {
+            SessionCoordinator? expected = _openingSession;
+            string? match = _openingMatchId, round = _openingRoundId;
+            _openingSession = null; _openingMatchId = null; _openingRoundId = null;
+            var current = session?.Current;
+            var binding = current?.Binding;
+            var control = current?.PlayerSnapshot?.PrivateView?.Control;
+            if (session == null || !ReferenceEquals(session, expected) || !session.IsInitialOpeningConnection || binding == null ||
+                control == null || control.ControlledByComputer ||
+                string.IsNullOrEmpty(match) || string.IsNullOrEmpty(round) ||
+                !ReferenceEquals(_composition.SessionCoordinator, session) || _composition.CurrentProductMatch?.MatchId != match ||
+                _composition.CurrentProductMatch?.RoundId != round) return null;
+            OpeningGrantsDelivered++;
+            return new V3OpeningGrant(match!, round!, session.Generation, binding, control.ControlEpoch, _openingVersion, _openingSequence,
+                () => session.IsInitialOpeningConnection && ReferenceEquals(_composition.SessionCoordinator, session));
+        }
 
         public event Action<SceneId>? SceneLoaded;
 
@@ -179,7 +203,7 @@ namespace Mahjong.Unity.App
             try
             {
                 await _composition.BeginProductMatchAsync(length, CancellationToken.None);
-                LocalGameStartResult result = await StartLocalGameCoreAsync(null, characterId, null, selections);
+                LocalGameStartResult result = await StartLocalGameCoreAsync(null, characterId, null, selections, true);
                 if (result.Status != LocalGameStartStatus.Started && _composition.SessionCoordinator == null)
                     await _composition.EndProductMatchAsync(CancellationToken.None);
                 return result;
@@ -207,7 +231,7 @@ namespace Mahjong.Unity.App
             ShutdownResult closed = await _composition.ShutdownAsync("NEXT_MATCH_ROUND");
             if (!closed.MenuAllowed) return TerminalStartResult();
             LocalGameStartResult result = await StartLocalGameCoreAsync(
-                null, _lastCharacterId, null, selections);
+                null, _lastCharacterId, null, selections, true);
             if (result.Status == LocalGameStartStatus.Started) _currentRoundRecorded = false;
             return result;
         }
@@ -257,7 +281,7 @@ namespace Mahjong.Unity.App
 
         private async Task<LocalGameStartResult> StartLocalGameCoreAsync(
             string? scenarioId, string characterId, ShuffleTarget? target,
-            IReadOnlyList<ShuffleSelection?>? selections)
+            IReadOnlyList<ShuffleSelection?>? selections, bool freshMatchRequest = false)
         {
             if (characterId != "player" && characterId != "octopus")
                 return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
@@ -282,6 +306,7 @@ namespace Mahjong.Unity.App
 
             long generationAtStart = Interlocked.Read(ref _navigationGeneration);
             SceneId sceneAtStart = _currentScene;
+            bool keepOpeningGrant = false;
             try
             {
             if (_composition.Config.localLiteMode)
@@ -314,7 +339,17 @@ namespace Mahjong.Unity.App
                 try
                 {
                     await _composition.PrepareLocalLiteGameAsync(scenarioId, characterId, target, selections, CancellationToken.None);
-                    await _composition.OpenLocalSessionAsync(CancellationToken.None);
+                    SessionCoordinator opened = await _composition.OpenLocalSessionAsync(CancellationToken.None);
+                    LocalMatchSnapshot? freshMatch = _composition.CurrentProductMatch;
+                    _openingSession = null; _openingMatchId = null; _openingRoundId = null;
+                    if (freshMatchRequest && selections != null && freshMatch != null &&
+                        opened.TryConsumeFreshOpening(out _openingVersion, out _openingSequence))
+                    {
+                        FreshOpeningOriginsObserved++;
+                        _openingSession = opened;
+                        _openingMatchId = freshMatch.MatchId;
+                        _openingRoundId = freshMatch.RoundId;
+                    }
                 }
                 catch (LocalTableUnavailableException)
                 {
@@ -407,10 +442,13 @@ namespace Mahjong.Unity.App
                 if (_composition.Config.localLiteMode)
                     LocalLiteRunContext.RecordStage(scenarioId, "table");
 
+                keepOpeningGrant = true;
+
                 return LocalGameStartResult.Started();
             }
             finally
             {
+                if (!keepOpeningGrant) { _openingSession = null; _openingMatchId = null; _openingRoundId = null; }
                 // Only the owner that acquired the gate may release it.
                 Volatile.Write(ref _startInFlight, 0);
             }
@@ -468,6 +506,7 @@ namespace Mahjong.Unity.App
         /// </summary>
         public async Task<SceneLoadOutcome> TryLoadAsync(SceneId sceneId)
         {
+            _openingSession = null; _openingMatchId = null; _openingRoundId = null;
             Interlocked.Increment(ref _navigationGeneration);
 
             if (_isTransitioning)
@@ -548,6 +587,7 @@ namespace Mahjong.Unity.App
 
         public async Task<bool> ReturnToMenuAsync()
         {
+            _openingSession = null; _openingMatchId = null; _openingRoundId = null;
             // A menu intent invalidates any in-flight local start before shutdown
             // begins, even if the scene name later returns to Lobby.
             Interlocked.Increment(ref _navigationGeneration);
@@ -629,7 +669,7 @@ namespace Mahjong.Unity.App
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
-        private sealed class PreparedOpening : ILocalLiteOpeningPreparation
+        private sealed class PreparedOpening : ILocalLiteOpeningPreparation, ILocalLiteOpeningPreparationFeedback
         {
             private readonly LocalOpeningPreparation _authority;
 
@@ -638,8 +678,21 @@ namespace Mahjong.Unity.App
             public long RemainingMilliseconds => _authority.RemainingMilliseconds;
             public int ReadyCount => _authority.ReadyCount;
             public bool CanFinalize => _authority.CanFinalize;
-            public bool SubmitOwn(ShuffleTarget? target, bool seeThrough) =>
-                _authority.TrySubmitHuman(target, seeThrough);
+            public LocalLiteOpeningRejection LastRejection { get; private set; }
+            public bool SubmitOwn(ShuffleTarget? target, bool seeThrough)
+            {
+                LocalOpeningSubmitResult result = _authority.SubmitHuman(target, seeThrough);
+                LastRejection = result switch
+                {
+                    LocalOpeningSubmitResult.Accepted => LocalLiteOpeningRejection.None,
+                    LocalOpeningSubmitResult.Expired => LocalLiteOpeningRejection.Expired,
+                    LocalOpeningSubmitResult.InvalidTarget => LocalLiteOpeningRejection.InvalidTarget,
+                    LocalOpeningSubmitResult.AlreadySubmitted => LocalLiteOpeningRejection.AlreadySubmitted,
+                    LocalOpeningSubmitResult.Frozen => LocalLiteOpeningRejection.Frozen,
+                    _ => LocalLiteOpeningRejection.Unknown
+                };
+                return result == LocalOpeningSubmitResult.Accepted;
+            }
             public IReadOnlyList<ShuffleSelection?> Freeze() => _authority.FinalizeSelections();
         }
 

@@ -696,7 +696,7 @@ namespace Mahjong.Unity.App
         }
 #endif
 
-        private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource, ILocalWallPositionSource
+        private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource, ILocalWallPositionSource, ILocalFreshOpeningSource
         {
             private readonly ITableChannel _inner;
 
@@ -709,6 +709,12 @@ namespace Mahjong.Unity.App
             public string SessionTicket { get; }
 
             public bool IsOpen => _inner.IsOpen;
+            public bool IsInitialOpeningConnection => _inner is ILocalFreshOpeningSource source && source.IsInitialOpeningConnection;
+            public bool TryConsumeFreshOpening(out ulong version, out ulong sequence)
+            {
+                version = 0; sequence = 0;
+                return _inner is ILocalFreshOpeningSource source && source.TryConsumeFreshOpening(out version, out sequence);
+            }
 
             public bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
                 ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out Mahjong.Contracts.LocalWallPositionView? positions)

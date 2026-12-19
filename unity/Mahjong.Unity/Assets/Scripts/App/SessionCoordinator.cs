@@ -102,6 +102,14 @@ namespace Mahjong.Unity.App
         }
 
         public long Generation => _currentGeneration;
+        public bool IsInitialOpeningConnection => !_shutdownRequested && !_quarantined &&
+            _channel is Mahjong.LocalHost.ILocalFreshOpeningSource source && source.IsInitialOpeningConnection;
+
+        public bool TryConsumeFreshOpening(out ulong version, out ulong sequence)
+        {
+            version = 0; sequence = 0;
+            return _channel is Mahjong.LocalHost.ILocalFreshOpeningSource source && source.TryConsumeFreshOpening(out version, out sequence);
+        }
 
         /// <summary>
         /// Highest snapshot acceptance sequence assigned before owner capture.

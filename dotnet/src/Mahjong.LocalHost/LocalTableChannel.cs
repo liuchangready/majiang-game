@@ -22,7 +22,7 @@ namespace Mahjong.LocalHost
     /// owns the local runtime only after the first successful open. Permanent closure is an
     /// atomic, single-flight cleanup that later callers await rather than duplicate.
     /// </summary>
-    internal sealed class LocalTableChannel : ITableChannel, ILocalWallPositionSource
+    internal sealed class LocalTableChannel : ITableChannel, ILocalWallPositionSource, ILocalFreshOpeningSource
     {
         private readonly object _gate = new object();
         private readonly LocalTableHostOptions _options;
@@ -40,6 +40,26 @@ namespace Mahjong.LocalHost
         private int _reopenWaiters;
         private long _reopenGeneration;
         private string _closeReason = ProtocolErrorCode.LocalClosed;
+        private bool _openingOriginConsumed;
+        public bool IsInitialOpeningConnection
+        {
+            get { lock (_gate) return _room == null && _state == LocalChannelState.Open && _runtime != null && _runtime.WasFreshlyCreated && _reopenGeneration == 0; }
+        }
+
+        public bool TryConsumeFreshOpening(out ulong initialStateVersion, out ulong initialEventSeq)
+        {
+            lock (_gate)
+            {
+                initialStateVersion = 0;
+                initialEventSeq = 0;
+                if (_openingOriginConsumed) return false;
+                _openingOriginConsumed = true;
+                if (_room != null || _state != LocalChannelState.Open || _runtime == null || !_runtime.WasFreshlyCreated || _reopenGeneration != 0) return false;
+                initialStateVersion = _runtime.FreshStateVersion;
+                initialEventSeq = _runtime.FreshEventSeq;
+                return true;
+            }
+        }
 
         public LocalTableChannel(LocalTableHostOptions options)
         {

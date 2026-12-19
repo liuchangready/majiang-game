@@ -233,6 +233,10 @@ namespace Mahjong.Unity.Table
         private ITableCommandSink? _commandSink;
         private IAppNavigation? _navigation;
         private ISessionView? _sessionView;
+        private V3OpeningGrant? _openingGrant;
+        private V3OpeningGrant? _activeOpeningGrant;
+        private V3OpeningGrant? _revokedOpeningGrant;
+        public int OpeningGrantEvaluations { get; private set; }
         private Action? _onViewSettlement;
         private PlayerTableViewState? _latestView;
         private SessionViewState? _latestSessionView;
@@ -468,6 +472,30 @@ namespace Mahjong.Unity.Table
             }
 
             UpdateCountdown();
+            if (_activeOpeningGrant != null && (_v3TableView?.OpeningActive != true || !_activeOpeningGrant.IsStillValid))
+            {
+                if (!_activeOpeningGrant.IsStillValid)
+                {
+                    _revokedOpeningGrant = _activeOpeningGrant;
+                    _v3TableView?.FastForwardMotion();
+                    var current = _latestView;
+                    var old = _activeOpeningGrant.Binding;
+                    bool belongsToOldBinding = current == null ||
+                        (current.Identity.Generation == _activeOpeningGrant.Generation &&
+                         current.Identity.SessionId == old.SessionId && current.Identity.RoomId == old.RoomId &&
+                         current.Identity.ScopeId == old.ScopeId && current.Identity.ConnectionEpoch == old.ConnectionEpoch &&
+                         current.Identity.BindingEpoch == old.BindingEpoch && current.Identity.OwnerEpoch == old.OwnerEpoch &&
+                         (current.Own?.Control == null || current.Own.Control.ControlEpoch <= _activeOpeningGrant.ControlEpoch));
+                    if (belongsToOldBinding)
+                    {
+                        ScrubPrivateDisplay();
+                        _latestView = null; _latestSessionView = null;
+                        _interactionState.ClearSelection();
+                        _forceAnimationBaseline = true;
+                    }
+                }
+                _activeOpeningGrant = null;
+            }
             if (_sleeveMotionReceipt != null && _clientClock.MonotonicMilliseconds >= _sleeveMotionReceipt.Deadline) _sleeveMotionReceipt = null;
             if (_beamMotionReceipt != null && _clientClock.MonotonicMilliseconds >= _beamMotionReceipt.Deadline)
             { _beamMotionReceipt = null; _v3TableView?.CloseWall(); }
@@ -671,7 +699,8 @@ namespace Mahjong.Unity.Table
             ITableCommandSink? commandSink,
             IAppNavigation? navigation,
             ISessionView? sessionView,
-            Action? onOpenSettlement = null)
+            Action? onOpenSettlement = null,
+            V3OpeningGrant? openingGrant = null)
         {
             Unbind();
 
@@ -683,6 +712,7 @@ namespace Mahjong.Unity.Table
             _commandSink = commandSink;
             _navigation = navigation;
             _sessionView = sessionView;
+            _openingGrant = openingGrant;
             if (_hasLifecycleAcceptedFence)
             {
                 string nextSessionId = _sessionView?.Current?.Binding?.SessionId ?? string.Empty;
@@ -735,6 +765,9 @@ namespace Mahjong.Unity.Table
 
         public void Unbind()
         {
+            _openingGrant = null;
+            _activeOpeningGrant = null;
+            _revokedOpeningGrant = null;
             RecordLifecycleFence();
             if (_sessionView != null)
             {
@@ -767,10 +800,11 @@ namespace Mahjong.Unity.Table
             IAppNavigation navigation,
             ISessionView? sessionView,
             ITableCommandSink? commandSink,
-            Action? onOpenSettlement = null)
+            Action? onOpenSettlement = null,
+            V3OpeningGrant? openingGrant = null)
         {
             _onViewSettlement = onOpenSettlement;
-            Bind(commandSink, navigation, sessionView);
+            Bind(commandSink, navigation, sessionView, openingGrant: openingGrant);
         }
 
         private void OnDestroy()
@@ -1196,6 +1230,26 @@ namespace Mahjong.Unity.Table
         public void OnSessionViewChanged(object? sender, SessionViewState state)
         {
             if (state == null) return;
+            if (_revokedOpeningGrant != null)
+            {
+                var old = _revokedOpeningGrant.Binding;
+                var incoming = state.Binding;
+                bool oldBinding = incoming != null && state.Generation == _revokedOpeningGrant.Generation &&
+                    incoming.SessionId == old.SessionId && incoming.RoomId == old.RoomId && incoming.ScopeId == old.ScopeId &&
+                    incoming.ConnectionEpoch == old.ConnectionEpoch && incoming.BindingEpoch == old.BindingEpoch && incoming.OwnerEpoch == old.OwnerEpoch;
+                var privateView = state.PlayerSnapshot?.PrivateView;
+                var control = privateView?.Control;
+                bool knownOldPrivate = privateView != null &&
+                    ((control != null && control.ControlEpoch <= _revokedOpeningGrant.ControlEpoch) ||
+                     (control == null && state.PlayerSnapshot!.StateVersion <= _revokedOpeningGrant.Version &&
+                      state.PlayerSnapshot.EventSeq <= _revokedOpeningGrant.Sequence));
+                if (state.State == TableConnectionState.Ready && oldBinding && knownOldPrivate)
+                    return;
+            }
+            bool isProjection = state.PlayerSnapshot != null || state.PublicSnapshot != null;
+            V3OpeningGrant? opening = isProjection ? _openingGrant : null;
+            if (isProjection) _openingGrant = null;
+            if (opening != null) OpeningGrantEvaluations++;
             if (IsSupersededByAcceptedAuthority(state))
             {
                 return;
@@ -1233,6 +1287,14 @@ namespace Mahjong.Unity.Table
                     return; // Drop stale snapshot rollback
                 }
             }
+
+            // A newer lifecycle can revoke the old binding without carrying a
+            // replacement binding. Advance the interaction fence before applying
+            // that loss; older and same-generation identities still use the normal
+            // monotonic and accepted-authority checks above.
+            if (_latestView != null && !nextView.Identity.IsPrivateAuthorized &&
+                nextView.Identity.Generation > _latestView.Identity.Generation)
+                _interactionState.OnBaselineReset(nextView.Identity.Generation);
 
             // Pre-check interaction state fence: if interaction state would reject, abort BEFORE mutating animation queue!
             if (WouldInteractionStateReject(_interactionState, nextView))
@@ -1694,6 +1756,10 @@ namespace Mahjong.Unity.Table
                 !(activeMeldMotion && (sameDecision || sameStateDecisionArrival)) &&
                 !(activeSleeveMotion && prevView != null && prevView.Identity.StateVersion == nextView.Identity.StateVersion &&
                   prevView.Identity.EventSeq == nextView.Identity.EventSeq && (sameDecision || sameStateDecisionArrival));
+            if (_v3TableView?.OpeningActive == true && prevView != null &&
+                (prevView.Identity.StateVersion != nextView.Identity.StateVersion || prevView.Identity.EventSeq != nextView.Identity.EventSeq ||
+                 !SameBindingIdentity(prevView.Identity, nextView.Identity) || prevView.Identity.RoundId != nextView.Identity.RoundId))
+                _v3TableView.FastForwardMotion();
             if (_v3TableView?.HasActiveMotion == true)
             {
                 if (isBaselineTransition || authorizationLost || decisionPreemptedMotion ||
@@ -2042,7 +2108,16 @@ namespace Mahjong.Unity.Table
             _responseWasWindow = prevView?.Board.Phase == PlayerGamePhase.ResponseWindow;
             _allowSleeveReveal = !isBaselineTransition && !authorizationLost && !nextView.Paused &&
                 nextView.Own?.Control != null && !nextView.Own.Control.ControlledByComputer;
+            // A fresh authority proves the dealer's extra tile even when a decision
+            // already exists and therefore suppresses the opening animation.
+            if (opening != null && state.State == TableConnectionState.Ready && opening.AllowsOpeningFacts(nextView, true))
+                _publicSeatSplitDrawHints[nextView.Board.DealerSeat] = true;
             RenderView(nextView);
+            if (opening != null && !AnimationsSuspended && !_sessionViewDetachedForLifecycle &&
+                state.State == TableConnectionState.Ready && IsV3TableActive && opening.Allows(nextView))
+            {
+                if (_v3TableView?.BeginOpeningPresentation(nextView.Own!.ClosedTiles) == true) _activeOpeningGrant = opening;
+            }
             _allowSleeveReveal = false;
             if (!authorizationLost && !controlEpochChanged && !ownerEpochChanged &&
                 !nextView.Paused && !AnimationsSuspended && IsV3TableActive && _v3TableView != null)
@@ -6500,7 +6575,9 @@ namespace Mahjong.Unity.Table
             PlayerTableViewState current,
             ClientVisibleEventMapping? mapping)
         {
-            if (isBaseline || !current.Board.HasData)
+            if (!current.Board.HasData || (isBaseline && (previous == null ||
+                !SameBindingIdentity(previous.Identity, current.Identity) ||
+                previous.Identity.RoundId != current.Identity.RoundId)))
             {
                 for (int s = 0; s < 4; s++) _publicSeatSplitDrawHints[s] = null;
                 return;
