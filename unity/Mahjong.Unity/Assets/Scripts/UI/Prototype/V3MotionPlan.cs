@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace Mahjong.Unity.UI.Prototype
 {
     public enum V3MotionMode { Normal, Reduced, Off }
-    public enum V3MotionKind { Discard, Draw, RinshanDraw, Chi, Pon, Kan, Riichi, Ron, Tsumo, HandReorder }
+    public enum V3MotionKind { Discard, Draw, RinshanDraw, Chi, Pon, Kan, Riichi, Ron, Tsumo, HandReorder, BeamIn, BeamOut, SleeveDraw, SleeveRinshan }
 
     /// <summary>A public anonymous tile back; deliberately contains no hidden entity or face.</summary>
     public sealed class V3PublicDrawMotion
@@ -68,6 +68,47 @@ namespace Mahjong.Unity.UI.Prototype
     /// </summary>
     public static class V3HandTransition
     {
+        /// <summary>
+        /// Pairs an already authorized, confirmed exchange using physical IDs.
+        /// This only checks conservation and display slots; callers must verify
+        /// the receipt, offer, candidate, binding and both actual wall slots.
+        /// </summary>
+        public static bool TryPairExchange(IReadOnlyList<uint> before, IReadOnlyList<uint> after,
+            uint outgoing, uint incoming, out int outgoingSlot, out int incomingSlot, out int[] remainingSources)
+        {
+            outgoingSlot = -1; incomingSlot = -1; remainingSources = Array.Empty<int>();
+            if (before == null || after == null || before.Count != after.Count ||
+                outgoing > 135 || incoming > 135 || outgoing == incoming) return false;
+            var slots = new Dictionary<uint, int>();
+            for (int i = 0; i < before.Count; i++)
+            {
+                uint id = before[i];
+                if (id > 135 || id == incoming || slots.ContainsKey(id)) return false;
+                slots.Add(id, i);
+            }
+            if (!slots.TryGetValue(outgoing, out int removed)) return false;
+            slots.Remove(outgoing);
+            int added = -1;
+            var remaining = new int[after.Count];
+            for (int i = 0; i < after.Count; i++)
+            {
+                uint id = after[i];
+                if (id == incoming)
+                {
+                    if (added >= 0) return false;
+                    added = i; remaining[i] = -1;
+                }
+                else
+                {
+                    if (!slots.TryGetValue(id, out int source)) return false;
+                    remaining[i] = source; slots.Remove(id);
+                }
+            }
+            if (added < 0 || slots.Count != 0) return false;
+            outgoingSlot = removed; incomingSlot = added; remainingSources = remaining;
+            return true;
+        }
+
         public static bool TryPairClosedKan(IReadOnlyList<uint> before, IReadOnlyList<uint> after,
             IReadOnlyList<uint> group, out int[] groupSources, out int[] remainingSources)
         {
@@ -253,9 +294,9 @@ namespace Mahjong.Unity.UI.Prototype
             if (eventSeq == 0) throw new ArgumentOutOfRangeException(nameof(eventSeq));
             if (durationMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(durationMilliseconds));
             if (riverIndex < 0) throw new ArgumentOutOfRangeException(nameof(riverIndex));
-            if (face < 0 || face > 36) throw new ArgumentOutOfRangeException(nameof(face));
+            if (face < (kind == V3MotionKind.BeamIn ? -1 : 0) || face > 36) throw new ArgumentOutOfRangeException(nameof(face));
             if (endFace.HasValue && (endFace.Value < -1 || endFace.Value > 36)) throw new ArgumentOutOfRangeException(nameof(endFace));
-            if (kind < V3MotionKind.Discard || kind > V3MotionKind.HandReorder) throw new ArgumentOutOfRangeException(nameof(kind));
+            if (kind < V3MotionKind.Discard || kind > V3MotionKind.SleeveRinshan) throw new ArgumentOutOfRangeException(nameof(kind));
             TileId = tileId; ScreenSeat = screenSeat; EventSeq = eventSeq; EventOrdinal = eventOrdinal;
             Start = start; End = end; DurationMilliseconds = durationMilliseconds;
             RiverIndex = riverIndex; Face = face; Marked = marked; EndMarked = endMarked ?? marked;
@@ -300,7 +341,22 @@ namespace Mahjong.Unity.UI.Prototype
             long delay = Kind == V3MotionKind.HandReorder && DurationMilliseconds > 80 ? 80 : 0;
             float t = elapsedMilliseconds <= delay ? 0f : (float)((double)(elapsedMilliseconds - delay) / (DurationMilliseconds - delay));
             float eased = t * t * (3f - 2f * t);
-            return new V3MotionSample(V3MotionPose.Lerp(Start, End, eased), t, true);
+            V3MotionPose pose = V3MotionPose.Lerp(Start, End, eased);
+            if (Kind == V3MotionKind.BeamIn || Kind == V3MotionKind.BeamOut)
+            {
+                float arc = (float)Math.Sin(Math.PI * t) * (Kind == V3MotionKind.BeamIn ? -18f : 18f);
+                V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X, p.Y + arc);
+                pose = new V3MotionPose(Shift(pose.A), Shift(pose.B), Shift(pose.C), Shift(pose.D),
+                    Shift(pose.TopA), Shift(pose.TopB), Shift(pose.BottomC), Shift(pose.BottomD), Shift(pose.DepthA), Shift(pose.DepthB));
+            }
+            else if (Kind == V3MotionKind.SleeveDraw || Kind == V3MotionKind.SleeveRinshan)
+            {
+                float lift = -(float)Math.Sin(Math.PI * t) * 18f;
+                V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X, p.Y + lift);
+                pose = new V3MotionPose(Shift(pose.A), Shift(pose.B), Shift(pose.C), Shift(pose.D),
+                    Shift(pose.TopA), Shift(pose.TopB), Shift(pose.BottomC), Shift(pose.BottomD), Shift(pose.DepthA), Shift(pose.DepthB));
+            }
+            return new V3MotionSample(pose, t, true);
         }
     }
 
@@ -339,13 +395,13 @@ namespace Mahjong.Unity.UI.Prototype
             if (plan == null) throw new ArgumentNullException(nameof(plan));
             if (startedMilliseconds < 0) throw new ArgumentOutOfRangeException(nameof(startedMilliseconds));
             if ((plan.Kind != V3MotionKind.HandReorder && plan.Kind != V3MotionKind.Chi &&
-                 plan.Kind != V3MotionKind.Pon && plan.Kind != V3MotionKind.Kan) || !_hasCoordinate ||
+                 plan.Kind != V3MotionKind.Pon && plan.Kind != V3MotionKind.Kan && plan.Kind != V3MotionKind.BeamOut) || !_hasCoordinate ||
                 plan.EventSeq != _lastSequence || plan.EventOrdinal != _lastOrdinal || _tracks.Count >= _capacity) return false;
             bool hasParent = false;
             foreach (V3MotionTrack track in _tracks)
             {
                 if ((track.Plan.Kind == V3MotionKind.Discard || track.Plan.Kind == V3MotionKind.Chi ||
-                     track.Plan.Kind == V3MotionKind.Pon || track.Plan.Kind == V3MotionKind.Kan) && track.Plan.EventSeq == plan.EventSeq &&
+                     track.Plan.Kind == V3MotionKind.Pon || track.Plan.Kind == V3MotionKind.Kan || track.Plan.Kind == V3MotionKind.BeamIn) && track.Plan.EventSeq == plan.EventSeq &&
                     track.Plan.EventOrdinal == plan.EventOrdinal && track.StartedMilliseconds == startedMilliseconds) hasParent = true;
                 if (track.Plan.TileId == plan.TileId ||
                     (plan.Kind == V3MotionKind.HandReorder && track.Plan.Kind == V3MotionKind.HandReorder && track.Plan.RiverIndex == plan.RiverIndex) ||
@@ -367,7 +423,8 @@ namespace Mahjong.Unity.UI.Prototype
         public void Cancel() { _tracks.Clear(); }
         public void Clear() { Cancel(); _hasCoordinate = false; _lastSequence = 0; _lastOrdinal = 0; }
         private static bool IsHandDestination(V3MotionKind kind) =>
-            kind == V3MotionKind.HandReorder || kind == V3MotionKind.Draw || kind == V3MotionKind.RinshanDraw;
+            kind == V3MotionKind.HandReorder || kind == V3MotionKind.Draw || kind == V3MotionKind.RinshanDraw || kind == V3MotionKind.BeamIn ||
+            kind == V3MotionKind.SleeveDraw || kind == V3MotionKind.SleeveRinshan;
     }
 
     public sealed class V3MotionTrack

@@ -67,12 +67,20 @@ namespace Mahjong.Unity.Tests.PlayMode
             _mockNav = new MockNavigation();
         }
 
-        [TearDown]
-        public void TearDown()
+        [UnityTearDown]
+        public IEnumerator TearDown()
         {
             if (_coordinator != null)
             {
-                _ = _coordinator.ShutdownAsync("TEST_TEARDOWN");
+                Task<ShutdownResult> shutdown = _coordinator.ShutdownAsync("TEST_TEARDOWN");
+                float deadline = Time.realtimeSinceStartup + 15f;
+                while (!shutdown.IsCompleted && Time.realtimeSinceStartup < deadline)
+                {
+                    _dispatcher?.Update();
+                    yield return null;
+                }
+                Assert.IsTrue(shutdown.IsCompleted, "The previous test session must finish shutdown before another test binds.");
+                if (shutdown.IsFaulted) throw shutdown.Exception!;
             }
         }
 
@@ -1026,7 +1034,9 @@ namespace Mahjong.Unity.Tests.PlayMode
             while (!pump.IsCompleted) yield return null;
             for (int i = 0; i < 25; i++) { _dispatcher!.Update(); yield return null; }
             Assert.AreEqual(0, GetUnresolvedOutboxCount(), "probe requires Client accepted receipt; state=" + _session.State + " error=" + _session.LastError);
-            Assert.IsNull(_presenter.InteractionState.Pending, "real Client ReceiptResolved must reach UI");
+            Assert.IsNull(_presenter.InteractionState.Pending, "real Client ReceiptResolved must reach UI; dispatcher generation=" +
+                _dispatcher.CurrentGeneration + " queued=" + _dispatcher.PendingCount + " dropped=" + _dispatcher.DroppedOldGenerationCount +
+                " handlerErrors=" + _dispatcher.HandlerExceptionCount);
         }
 
         [UnityTest]

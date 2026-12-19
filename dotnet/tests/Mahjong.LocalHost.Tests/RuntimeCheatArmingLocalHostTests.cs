@@ -365,7 +365,18 @@ namespace Mahjong.LocalHost.Tests
         }
 
         [Fact]
-        public async Task AC14_RiichiManualSleeveBloomShowsTsumoOptionAndCompletesManualTsumo()
+        public Task AC14_RiichiManualSleeveBloomShowsTsumoOptionAndCompletesManualTsumo() =>
+            PlayRiichiTurnAsync(17, useSleeve: true);
+
+        [Theory]
+        [InlineData(133, false)]
+        [InlineData(133, true)]
+        [InlineData(17, false)]
+        [InlineData(127, false)]
+        public Task RiichiDiscardsOnlyForcedDrawAndWaitsForWinKanOrSleeve(int tile, bool useSleeve) =>
+            PlayRiichiTurnAsync(tile, useSleeve);
+
+        private static async Task PlayRiichiTurnAsync(int nextTile, bool useSleeve)
         {
             await using var harness = new P41Harness();
             harness.Options.CheatLifecycleMode = CheatLifecycleMode.RuntimeArming;
@@ -375,7 +386,8 @@ namespace Mahjong.LocalHost.Tests
             const string roundId = "lh-rt-riichi";
             int[] hand = { 0, 1, 2, 68, 69, 70, 108, 109, 110, 124, 125, 126, 16 };
             int[] slots = { 0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48 };
-            var fixedOrder = new Dictionary<int, int> { { 52, 135 }, { 56, 17 } }; // Discard 135 to Riichi; next draw for seat 0 is slot 56 = 5m(17) -> Tsumo!
+            // Seat zero declares with 135. Slot 56 can win (17), kan (127) or only discard (133).
+            var fixedOrder = new Dictionary<int, int> { { 52, 135 }, { 56, nextTile } };
             for (int i = 0; i < slots.Length; i++) fixedOrder.Add(slots[i], hand[i]);
             var remaining = new Queue<int>(Enumerable.Range(0, TileId.Count).Except(fixedOrder.Values));
             RecordedRandomDraw wall = RecordedRandomDraw.Create(roundId + "-w",
@@ -409,6 +421,13 @@ namespace Mahjong.LocalHost.Tests
                         string.IsNullOrEmpty(riichiOpt.OptionId) ? null : riichiOpt.OptionId, new uint[] { 135 }),
                     "r-dec", true, pumpCts.Token);
 
+                if (!useSleeve)
+                {
+                    runtime.DriverForTest.Start();
+                    await CheckRiichiResultAsync();
+                    return;
+                }
+
                 // Arms SleeveBloom while waiting on opponent discards.
                 var postRiichiCheat = session.PlayerSnapshot!.PrivateView.Cheat;
                 await SubmitAndWaitAsync(session, CommandKind.ArmDrawCheat,
@@ -433,14 +452,19 @@ namespace Mahjong.LocalHost.Tests
                     $"imm={diagCheat.SleeveBloom.ImmediateOffer?.OfferId} first={diagCheat.SleeveBloom.ImmediateOffer?.FirstTile.Value} bal={diagCheat.Ledger.BalanceOf(0)} " +
                     $"ord0={diagCheat.Arming.NextDrawOrdinal(0)} armed0={diagCheat.Arming.ArmedKind(0)} skip0={diagCheat.Arming.SkipReason(0)} " +
                     $"driver={runtime.DriverForTest.DescribeDriverForTest()}");
-                Assert.Equal(17U, offer!.FirstTileId);
-                Assert.True(offer.FirstCanTsumo);
+                Assert.Equal((uint)nextTile, offer!.FirstTileId);
+                Assert.Equal(nextTile == 17, offer.FirstCanTsumo);
 
                 // Manually choose First -> Tsumo candidate remains open for manual submission!
                 PlayerSnapshot afterPick = await SubmitAndWaitAsync(session, CommandKind.SubmitSleeveBloomChoice,
                     CommandPayloadFactory.SubmitSleeveBloomChoice(offer.OfferId, SleeveBloomChoice.First),
                     "r-pick-1", true, pumpCts.Token);
                 Assert.Null(afterPick.PrivateView.Cheat.SleeveBloom);
+                if (nextTile == 133)
+                {
+                    await CheckRiichiResultAsync();
+                    return;
+                }
                 Assert.NotEqual(WireGamePhase.RoundEnd, afterPick.PublicView.Board.Phase);
 
                 for (int i = 0; i < 100 && session.PlayerSnapshot!.PrivateView.Decision == null; i++)
@@ -457,6 +481,30 @@ namespace Mahjong.LocalHost.Tests
                     "r-tsumo", true, pumpCts.Token);
                 Assert.Equal(WireGamePhase.RoundEnd, won.PublicView.Board.Phase);
                 Assert.True(won.PublicView.Board.Scores[0].Score > 25_000L);
+
+                async Task CheckRiichiResultAsync()
+                {
+                    var driver = runtime.DriverForTest;
+                    for (int i = 0; i < 40; i++)
+                    {
+                        await driver.WaitForIterationAfterForTest(driver.CompletedIterationsForTest, pumpCts.Token);
+                        var state = actor.GetRoundStateForHost();
+                        if (nextTile == 133)
+                        {
+                            if (!state.Events.Any(e => e.Seat == 0 && e.Type == RoundEventType.TileDiscarded &&
+                                e.Tile?.Value == nextTile)) continue;
+                            Assert.True(state.IsRiichi(0));
+                            Assert.Null(actor.GetPendingDecisionId(0));
+                            return;
+                        }
+                        if (state.CurrentSeat != 0 || state.Tiles.DrawnTile?.Tile.Value != nextTile ||
+                            actor.GetPendingDecisionId(0) == null) continue;
+                        var options = LocalCandidateProvider.DeriveTurnCandidates(state, 0, null, null);
+                        Assert.Contains(options, x => x.Kind == (nextTile == 17 ? LegalActionKind.Tsumo : LegalActionKind.Kan));
+                        return;
+                    }
+                    Assert.Fail(driver.DescribeDriverForTest());
+                }
             }
             finally
             {

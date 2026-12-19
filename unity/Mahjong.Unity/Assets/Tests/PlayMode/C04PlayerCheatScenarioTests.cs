@@ -8,17 +8,21 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
+using Mahjong.Ai;
 using Mahjong.Contracts;
+using Mahjong.LocalHost;
 using Mahjong.Unity.App;
 using Mahjong.Unity.Platform;
 using Mahjong.Unity.Table;
 using Mahjong.Unity.UI;
+using Mahjong.Unity.UI.Prototype;
 using Mahjong.Unity.UI.Session;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
 using UnityEngine.UI;
+using UnityEngine.EventSystems;
 
 namespace Mahjong.Unity.Tests.PlayMode
 {
@@ -40,6 +44,7 @@ namespace Mahjong.Unity.Tests.PlayMode
         private DispatcherPump? _pump;
         private readonly List<Receipt> _receipts = new List<Receipt>();
         private bool _waitOk;
+        private string _advanceDiagnostic = string.Empty;
         private Receipt? _lastReceipt;
         private int _receiptMark;
         private C04PhysicalSnapshot? _snapshot;
@@ -100,6 +105,528 @@ namespace Mahjong.Unity.Tests.PlayMode
             catch
             {
             }
+        }
+
+        [UnityTest]
+        public IEnumerator RealLocalHostOffTurnSleeveReservationDeliversOnceAndAllowsDiscard()
+        {
+            yield return RunRealLocalHostOffTurnSleeveReservation(false);
+        }
+
+        [UnityTest]
+        public IEnumerator RealLocalHostReservedSleeveFlightAndLandingHitTheSameAuthorizedEntity()
+        {
+            yield return RunRealLocalHostOffTurnSleeveReservation(true);
+        }
+
+        private IEnumerator RunRealLocalHostOffTurnSleeveReservation(bool selectReserved)
+        {
+            yield return OpenAsync(C04PlayerCheatScenario.AuthorizedThreeCheats, true, new ControlledResponsePolicy());
+            yield return WaitView(v => v.Identity.IsPrivateAuthorized && v.Own?.Cheat != null && v.Own.Decision != null, 30f);
+            Assert.IsTrue(_waitOk);
+            _presenter!.ConfigureLocalLitePresentation(true);
+            _presenter.SetUseV3Table(true);
+            yield return null;
+            Assert.IsTrue(_presenter.IsV3TableActive, "V3 table must be active for the visible sleeve choice.");
+            var v3 = UnityEngine.Object.FindFirstObjectByType<V3TableView>();
+            Assert.IsNotNull(v3);
+            var initial = _presenter.LatestView!;
+            uint first = ConfirmedInHandDiscardCandidate(initial, initial.Own!.ClosedTiles.First(id => (id >> 2) != 0));
+            int firstSlot = v3.CurrentState!.HandTileIds.IndexOf(first);
+            if (firstSlot < 0 && v3.CurrentState.DrawnTileId == first) firstSlot = v3.CurrentState.Hand.Count;
+            Assert.GreaterOrEqual(firstSlot, 0);
+            var firstButton = v3.GetOwnSlotButton(firstSlot)!;
+            RaycastClick(firstButton.gameObject);
+            yield return null;
+            _receiptMark = _receipts.Count;
+            RaycastClick(FindButton("DiscardButton").gameObject);
+            yield return WaitReceipt(CommandKind.SubmitAction, 15f);
+            Assert.IsTrue(_waitOk); Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+
+            float deadline = Time.realtimeSinceStartup + 90f;
+            bool activated = false;
+            string windowDiagnostic = "no view";
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                var view = _presenter.LatestView;
+                if (view?.Board.Phase == PlayerGamePhase.RoundEnd) Assert.Fail("Round ended before the legal off-turn window.");
+                if (view != null) windowDiagnostic = "phase=" + view.Board.Phase + " ownTurn=" +
+                    (view.Board.CurrentSeat == view.Identity.Seat) + " decision=" + (view.Own?.Decision != null) +
+                    " window=" + !string.IsNullOrEmpty(view.Own?.Cheat?.WindowId) +
+                    " sleeveEnabled=" + FindButton("SleeveBloomButton").interactable +
+                    " pending=" + (_presenter.InteractionState.Pending != null);
+                if (view?.Own?.Decision != null && !string.IsNullOrEmpty(view.Own.Cheat?.WindowId) && view.Board.CurrentSeat != view.Identity.Seat &&
+                    FindButton("SleeveBloomButton").interactable)
+                {
+                    _receiptMark = _receipts.Count;
+                    RaycastClick(FindButton("SleeveBloomButton").gameObject);
+                    activated = true;
+                    break;
+                }
+                if (view?.Own?.Decision != null && view.Board.CurrentSeat == view.Identity.Seat &&
+                    (view.Board.Phase == PlayerGamePhase.CheatWindow || view.Board.Phase == PlayerGamePhase.Discard))
+                {
+                    uint tile = ConfirmedInHandDiscardCandidate(view, view.Own.DrawnTileId ?? view.Own.ClosedTiles[0]);
+                    int slot = v3.CurrentState!.HandTileIds.IndexOf(tile);
+                    if (slot < 0 && v3.CurrentState.DrawnTileId == tile) slot = v3.CurrentState.Hand.Count;
+                    Assert.GreaterOrEqual(slot, 0);
+                    var button = v3.GetOwnSlotButton(slot)!;
+                    RaycastClick(button.gameObject);
+                    yield return null;
+                    RaycastClick(FindButton("DiscardButton").gameObject);
+                    yield return null;
+                }
+                yield return null;
+            }
+            Assert.IsTrue(activated, "Real host must expose a legal off-turn sleeve window: " + windowDiagnostic);
+            yield return WaitReceipt(CommandKind.SubmitSleeveBloomOffTurn, 15f);
+            Assert.IsTrue(_waitOk, "off-turn activation receipt"); Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+            yield return WaitView(v => v.Own?.Cheat?.OffTurnSleeveBloom?.SecondTileId != null, 15f);
+            Assert.IsTrue(_waitOk, "off-turn private candidate offer");
+            uint reserved = _presenter.LatestView!.Own!.Cheat!.OffTurnSleeveBloom!.SecondTileId!.Value;
+            Assert.IsFalse(_presenter.LatestView.Own.ClosedTiles.Contains(reserved));
+            Assert.IsFalse(_presenter.LatestView.Own.DrawnTileId == reserved);
+            var sleeveTracks = new HashSet<V3MotionPlan>();
+            var ordinaryTracks = new HashSet<V3MotionPlan>();
+            var choiceOrder = new List<string>();
+            bool reservationObserved = false;
+            bool choiceReceiptObserved = false;
+            void ObserveTracks()
+            {
+                for (int i = 0; i < v3.ActiveMotionCount; i++)
+                {
+                    var motion = v3.GetActiveMotion(i);
+                    if (motion.TileId != reserved) continue;
+                    if (motion.Kind == V3MotionKind.SleeveDraw) sleeveTracks.Add(motion);
+                    if (motion.Kind == V3MotionKind.Draw) ordinaryTracks.Add(motion);
+                }
+            }
+            EventHandler<SessionViewState> observePublication = (_, __) =>
+            {
+                ObserveTracks();
+                if (!reservationObserved && _presenter.LatestView?.Own?.Cheat?.SleeveBloomReservation?.TileId == reserved)
+                { reservationObserved = true; choiceOrder.Add("reservation-projection"); }
+            };
+            EventHandler<TableReceiptResolvedEventArgs> observeChoiceReceipt = (_, args) =>
+            {
+                if (!choiceReceiptObserved && args.Command.Kind == CommandKind.SubmitSleeveBloomOffTurnChoice &&
+                    args.Resolution.ReceiptStatus == ReceiptStatus.Applied)
+                { choiceReceiptObserved = true; choiceOrder.Add("applied-receipt"); }
+            };
+            _coordinator!.Changed += observePublication;
+            _coordinator.ReceiptResolved += observeChoiceReceipt;
+            RaycastClick(FindButton("SleeveBloomButton").gameObject);
+            yield return null;
+            _receiptMark = _receipts.Count;
+            GameObject? candidateCard = GameObject.Find("V3SleevePreviewCard_1");
+            Assert.IsNotNull(candidateCard, "Authorized V3 candidate card must be visible.");
+            RaycastClick(candidateCard!);
+            yield return WaitReceipt(CommandKind.SubmitSleeveBloomOffTurnChoice, 15f);
+            Assert.IsTrue(_waitOk, "off-turn choice receipt"); Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+            yield return WaitView(v => v.Own?.Cheat?.SleeveBloomReservation?.TileId == reserved, 15f);
+            Assert.IsTrue(_waitOk, "authority confirms reservation");
+            Assert.IsFalse(_presenter.LatestView!.Own!.ClosedTiles.Contains(reserved));
+            Assert.IsFalse(_presenter.LatestView.Own.DrawnTileId == reserved);
+            Assert.IsTrue(reservationObserved && choiceReceiptObserved, "Both the actual reservation projection and choice receipt must be observed.");
+            TestContext.WriteLine("Off-turn choice arrival order: " + string.Join(" -> ", choiceOrder));
+            ObserveTracks();
+            Assert.AreEqual(0, sleeveTracks.Count, "Reservation must not start delivery before the ordinary draw.");
+            Assert.AreEqual(0, ordinaryTracks.Count, "Reservation must not start an ordinary draw early.");
+            deadline = Time.realtimeSinceStartup + 90f;
+            bool delivered = false;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                ObserveTracks();
+                var view = _presenter.LatestView;
+                if (view?.Own?.DrawnTileId == reserved && view.Own.Cheat?.SleeveBloomReservation == null && view.Own.Decision != null)
+                { delivered = true; break; }
+                if (view?.Own?.Cheat?.SleeveBloomReservation != null)
+                {
+                    Assert.IsFalse(view.Own.ClosedTiles.Contains(reserved), "Reservation cannot enter the hand early.");
+                    Assert.IsFalse(view.Own.DrawnTileId == reserved);
+                }
+                if (view?.Own?.Decision != null && view.Own.Decision.Candidates.Any(a => a.Action == PlayerActionKind.Pass) &&
+                    FindButton("PassButton").interactable)
+                {
+                    yield return null; // The freshly opened response control is laid out on the next rendered frame.
+                    var current = _presenter.LatestView;
+                    if (current?.Own?.Decision != null && current.Own.Decision.Candidates.Any(a => a.Action == PlayerActionKind.Pass))
+                        RaycastClick(FindButton("PassButton").gameObject);
+                    yield return null;
+                }
+                yield return null;
+            }
+            Assert.IsTrue(delivered, "The next authorized ordinary draw delivers the reservation.");
+            Assert.AreEqual(1, sleeveTracks.Count, "Delivery has exactly one sleeve motion instance.");
+            Assert.AreEqual(0, ordinaryTracks.Count, "Delivery must not also play the ordinary draw motion.");
+            if (selectReserved)
+            {
+                var deliveredView = _presenter.LatestView!;
+                Assert.IsTrue(deliveredView.Own!.DrawnTileId == reserved, "The delivered entity must still be the selected reservation.");
+                Assert.IsTrue(deliveredView.Own.Decision!.Candidates.Any(a => a.Action == PlayerActionKind.DiscardTile && a.TileIds.Contains(reserved)),
+                    "The reserved entity itself must be an authorized discard, without a fallback.");
+                bool reachableDuringFlight = false;
+                bool firstFlightSample = true;
+                float flightDeadline = Time.realtimeSinceStartup + 1f;
+                while (Time.realtimeSinceStartup < flightDeadline && v3.ActiveMotionCount > 0)
+                {
+                    ObserveTracks();
+                    reachableDuringFlight |= InspectReservedFlight(v3, reserved, firstFlightSample);
+                    firstFlightSample = false;
+                    if (reachableDuringFlight) break;
+                    yield return null;
+                }
+                Assert.IsTrue(reachableDuringFlight, "A visible, unobscured part of the moving reserved entity must have the foremost hit before landing.");
+                while (v3.ActiveMotionCount > 0 && Time.realtimeSinceStartup < flightDeadline)
+                { ObserveTracks(); yield return null; }
+                Assert.AreEqual(0, v3.ActiveMotionCount, "The same authorized entity must reach its static hand slot.");
+            }
+            yield return null; // Let Unity lay out the newly projected hit rectangles for this frame.
+            ObserveTracks();
+            var after = _presenter.LatestView!;
+            uint later = selectReserved ? reserved : ConfirmedInHandDiscardCandidate(after, after.Own!.ClosedTiles[0]);
+            if (selectReserved) Assert.IsTrue(after.Own!.DrawnTileId == reserved && after.Own.Decision!.Candidates.Any(
+                a => a.Action == PlayerActionKind.DiscardTile && a.TileIds.Contains(reserved)), "The actual reserved entity remains legal at input.");
+            int laterSlot;
+            if (selectReserved)
+            {
+                Assert.IsTrue(v3.CurrentState!.DrawnTileId == reserved, "The actual reserved entity occupies the V3 drawn slot.");
+                Assert.IsFalse(v3.CurrentState.HandTileIds.Contains(reserved), "The reserved entity must not also occupy a closed-hand slot.");
+                laterSlot = v3.CurrentState.Hand.Count;
+            }
+            else
+            {
+                laterSlot = v3.CurrentState!.HandTileIds.IndexOf(later);
+                if (laterSlot < 0 && v3.CurrentState.DrawnTileId == later) laterSlot = v3.CurrentState.Hand.Count;
+            }
+            Assert.GreaterOrEqual(laterSlot, 0);
+            var laterButton = v3.GetOwnSlotButton(laterSlot)!;
+            RaycastClick(laterButton.gameObject);
+            yield return null;
+            _receiptMark = _receipts.Count;
+            RaycastClick(FindButton("DiscardButton").gameObject);
+            yield return WaitReceipt(CommandKind.SubmitAction, 15f);
+            Assert.IsTrue(_waitOk, "subsequent legal discard receipt"); Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+            float afterAction = Time.realtimeSinceStartup + .5f;
+            while (Time.realtimeSinceStartup < afterAction) { ObserveTracks(); yield return null; }
+            _coordinator.Changed -= observePublication;
+            _coordinator.ReceiptResolved -= observeChoiceReceipt;
+            Assert.AreEqual(1, sleeveTracks.Count, "Subsequent operation must not replay the sleeve delivery.");
+            Assert.AreEqual(0, ordinaryTracks.Count, "Subsequent operation must not replay an ordinary draw for the reservation.");
+        }
+
+        private static bool InspectReservedFlight(V3TableView view, uint reserved, bool logInitial)
+        {
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var scheduler = (V3MotionScheduler)typeof(V3TableView).GetField("_motions", flags)!.GetValue(view)!;
+            V3MotionTrack track = scheduler.Tracks.Single(t => t.Plan.TileId == reserved && t.Plan.Kind == V3MotionKind.SleeveDraw);
+            var board = view.Graphic!;
+            var moving = view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>();
+            var nowField = typeof(V3TableGraphic).GetField("MotionNow", flags)!;
+            long boardNow = (long)nowField.GetValue(board)!;
+            long movingNow = (long)nowField.GetValue(moving)!;
+            int slot = view.CurrentState!.Hand.Count;
+            var outline = new Vector2[6];
+            Assert.IsTrue(board.TryGetOwnTileOutlinePoints(slot, outline));
+            Vector2 center = (outline[2] + outline[3] + outline[4] + outline[5]) / 4f;
+            Rect rect = board.rectTransform.rect;
+            Vector3 local = new Vector3(rect.xMin + center.x * rect.width / 1080f, rect.yMax - center.y * rect.height / 600f);
+            Canvas canvas = board.GetComponentInParent<Canvas>();
+            Camera? camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            Vector2 screen = RectTransformUtility.WorldToScreenPoint(camera, board.rectTransform.TransformPoint(local));
+            Canvas.ForceUpdateCanvases();
+            var pointer = new PointerEventData(EventSystem.current) { position = screen };
+            var hits = new List<RaycastResult>(); EventSystem.current.RaycastAll(pointer, hits);
+            GameObject? target = view.GetOwnSlotObject(slot);
+            GameObject? top = hits.Count == 0 ? null : hits[0].gameObject;
+            bool isTarget = top != null && target != null && (top == target || top.transform.IsChildOf(target.transform));
+            bool isSleeveButton = top != null && top.name == "SleeveBloomButton";
+            bool isOwnSlot = top != null && top.name.StartsWith("V3OwnTileSlot_", StringComparison.Ordinal);
+            if (logInitial) TestContext.WriteLine("Reserved flight initial: ageBoard=" + (boardNow - track.StartedMilliseconds) +
+                "ms ageMesh=" + (movingNow - track.StartedMilliseconds) + "ms dynamicMesh=" + track.Sample(movingNow).DynamicOwnsTile +
+                " targetTop=" + isTarget + " sleeveButtonTop=" + isSleeveButton + " ownSlotTop=" + isOwnSlot +
+                " topHasButton=" + (top != null && top.GetComponent<Button>() != null) +
+                " topInteractable=" + (top != null && top.GetComponent<Button>() != null && top.GetComponent<Button>().IsInteractable()) + " hits=" + hits.Count);
+            Assert.AreEqual(movingNow, boardNow, "The hit polygon and visible moving mesh must use the same sample time.");
+            Assert.IsTrue(track.Sample(movingNow).DynamicOwnsTile, "The test must inspect a real in-flight frame.");
+            V3MotionPose pose = track.Sample(movingNow).Pose;
+            var expected = new[] { pose.TopA, pose.TopB, pose.B, pose.C, pose.D, pose.A };
+            for (int i = 0; i < expected.Length; i++)
+                Assert.Less(Vector2.Distance(outline[i], new Vector2(expected[i].X, expected[i].Y)), .01f,
+                    "Hit polygon and visible moving outline must share the same sampled pose.");
+            Assert.IsFalse(moving.raycastTarget, "The animation mesh cannot intercept other controls.");
+            if (isSleeveButton)
+                Assert.IsTrue(top!.GetComponent<Button>().IsInteractable(), "The usable sleeve control retains priority where it overlaps the moving tile.");
+
+            // The source is the real sleeve button. Its own hit must win where the two
+            // overlap; search the visible face for an unoccluded point without changing
+            // the canvas, hit filters, sample clock, or button priority.
+            for (int y = 1; y <= 5; y++) for (int x = 1; x <= 5; x++)
+            {
+                float u = x / 6f, v = y / 6f;
+                Vector2 point = Vector2.Lerp(Vector2.Lerp(outline[5], outline[2], u), Vector2.Lerp(outline[4], outline[3], u), v);
+                Vector3 p = new Vector3(rect.xMin + point.x * rect.width / 1080f, rect.yMax - point.y * rect.height / 600f);
+                Vector2 candidate = RectTransformUtility.WorldToScreenPoint(camera, board.rectTransform.TransformPoint(p));
+                if (!board.IsPointInsideOwnTileScreenPoint(slot, candidate, camera)) continue;
+                var candidatePointer = new PointerEventData(EventSystem.current) { position = candidate };
+                var candidateHits = new List<RaycastResult>(); EventSystem.current.RaycastAll(candidatePointer, candidateHits);
+                if (candidateHits.Count > 0 && target != null &&
+                    (candidateHits[0].gameObject == target || candidateHits[0].gameObject.transform.IsChildOf(target.transform)))
+                {
+                    TestContext.WriteLine("Reserved flight: unobscured actual hit at " + (movingNow - track.StartedMilliseconds) + "ms.");
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // C04's existing legal deal has a dealer pair and a matching entity in seat two.
+        // This policy sees only the acting computer's legal actions; it passes responses and
+        // chooses that matching discard when offered, leaving all adjudication to LocalHost.
+        private sealed class ControlledResponsePolicy : ILocalOrdinaryPolicy
+        {
+            public Task<LocalOrdinaryPolicyResult> ChooseOptionAsync(AiObservation observation, string? seatRequest,
+                string? seatRequestError, CancellationToken cancellationToken)
+            {
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                    if (observation.LegalActions[i].Kind == Mahjong.Domain.LegalActionKind.Pass)
+                        return Task.FromResult(new LocalOrdinaryPolicyResult(i, false));
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                {
+                    var option = observation.LegalActions[i];
+                    if (option.Kind == Mahjong.Domain.LegalActionKind.Discard && option.Tile.HasValue && option.Tile.Value.TypeIndex == 0)
+                        return Task.FromResult(new LocalOrdinaryPolicyResult(i, false));
+                }
+                for (int i = 0; i < observation.LegalActions.Count; i++)
+                    if (observation.LegalActions[i].Kind == Mahjong.Domain.LegalActionKind.Discard)
+                        return Task.FromResult(new LocalOrdinaryPolicyResult(i, false));
+                return Task.FromResult(new LocalOrdinaryPolicyResult(0, false));
+            }
+        }
+
+        private static void RaycastClick(GameObject target)
+        {
+            UiInputLifecycle.Instance.OnResume(); UiInputLifecycle.Instance.OnFocusGained();
+            Canvas.ForceUpdateCanvases();
+            var canvas = target.GetComponentInParent<Canvas>();
+            Assert.IsNotNull(canvas);
+            var rect = (RectTransform)target.transform;
+            var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            var pointer = new PointerEventData(EventSystem.current)
+            {
+                position = RectTransformUtility.WorldToScreenPoint(camera, rect.TransformPoint(rect.rect.center)),
+                pointerId = -1, button = PointerEventData.InputButton.Left, eligibleForClick = true
+            };
+            var hits = new List<RaycastResult>(); EventSystem.current.RaycastAll(pointer, hits);
+            // A control may be clipped by its parent or partly covered by another control;
+            // locate an actual foremost point on the same control, never a different target.
+            if (hits.Count == 0 || (hits[0].gameObject != target && !hits[0].gameObject.transform.IsChildOf(target.transform)))
+            {
+                bool found = false;
+                for (int y = 1; y <= 5 && !found; y++) for (int x = 1; x <= 5 && !found; x++)
+                {
+                    Vector2 local = new Vector2(Mathf.Lerp(rect.rect.xMin, rect.rect.xMax, x / 6f), Mathf.Lerp(rect.rect.yMin, rect.rect.yMax, y / 6f));
+                    pointer.position = RectTransformUtility.WorldToScreenPoint(camera, rect.TransformPoint(local));
+                    hits.Clear(); EventSystem.current.RaycastAll(pointer, hits);
+                    found = hits.Count > 0 && (hits[0].gameObject == target || hits[0].gameObject.transform.IsChildOf(target.transform));
+                }
+            }
+            GameObject? top = hits.Count == 0 ? null : hits[0].gameObject;
+            var sleeveDialog = GameObject.Find("SleeveBloomDialog");
+            Assert.IsTrue(hits.Count > 0 && (hits[0].gameObject == target || hits[0].gameObject.transform.IsChildOf(target.transform)),
+                "The real control must be the foremost raycast target; hits=" + hits.Count +
+                " targetActive=" + target.activeInHierarchy + " topHasButton=" + (top != null && top.GetComponent<Button>() != null) +
+                " topWithinSleeveDialog=" + (top != null && sleeveDialog != null && top.transform.IsChildOf(sleeveDialog.transform)) +
+                " topIsOwnSlot=" + (top != null && top.name.StartsWith("V3OwnTileSlot_", StringComparison.Ordinal)) +
+                " topSharesParent=" + (top != null && top.transform.parent == target.transform.parent) +
+                " targetGraphicRaycast=" + (target.GetComponent<Graphic>()?.raycastTarget ?? false) +
+                " topIsBackground=" + (top != null && top.name == "Background") +
+                " targetRect=" + rect.rect + " screenPoint=" + pointer.position + " screen=" + Screen.width + "x" + Screen.height +
+                " parentGroupsBlock=" + string.Join(",", target.GetComponentsInParent<CanvasGroup>(true).Select(g => g.blocksRaycasts ? "1" : "0")) +
+                " graphicCulled=" + target.GetComponent<CanvasRenderer>().cull +
+                " targetButtonInteractable=" + (target.GetComponent<Button>()?.interactable ?? false));
+            ExecuteEvents.Execute(target, pointer, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.Execute(target, pointer, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.Execute(target, pointer, ExecuteEvents.pointerClickHandler);
+        }
+
+        [UnityTest]
+        public IEnumerator BeamV3RealLocalHostUsesAuthorizedWallAndAppliedChoice()
+        {
+            yield return OpenAsync(C04PlayerCheatScenario.AuthorizedThreeCheats, true);
+            yield return WaitView(v => v.Identity.IsPrivateAuthorized && v.Own?.Cheat != null && v.Own.Decision != null, 30f);
+            Assert.IsTrue(_waitOk);
+            _presenter!.ConfigureLocalLitePresentation(true);
+            _presenter.SetUseV3Table(true);
+            yield return null;
+            var v3 = UnityEngine.Object.FindFirstObjectByType<V3TableView>();
+            Assert.IsNotNull(v3);
+            var initial = _presenter.LatestView!;
+            uint discard = ConfirmedInHandDiscardCandidate(initial, initial.Own!.DrawnTileId ?? initial.Own.ClosedTiles[0]);
+            int discardIndex = v3.CurrentState!.HandTileIds.IndexOf(discard);
+            if (discardIndex < 0 && v3.CurrentState.DrawnTileId == discard) discardIndex = v3.CurrentState.Hand.Count;
+            Assert.GreaterOrEqual(discardIndex, 0);
+            var discardButton = v3.GetOwnSlotButton(discardIndex)!;
+            _receiptMark = _receipts.Count;
+            UiInputLifecycle.Instance.NotifySubmit(discardButton.gameObject); discardButton.onClick.Invoke();
+            yield return null;
+            Assert.IsTrue(FindButton("DiscardButton").interactable, "confirmed discard can be submitted");
+            Click("DiscardButton");
+            yield return WaitReceipt(CommandKind.SubmitAction, 15f);
+            Assert.IsTrue(_waitOk, "initial discard receipt");
+            Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+            yield return AdvanceToNextDealerTurn();
+            Assert.IsTrue(_waitOk, "next dealer cheat window");
+            Assert.IsTrue(FindButton("BeamSwapButton").interactable, "beam entry should be available at fixture start");
+            _receiptMark = _receipts.Count;
+            Click("BeamSwapButton");
+            if (_presenter.LatestView!.Own!.Cheat!.LifecycleMode != PlayerCheatLifecycleMode.RuntimeArming)
+            {
+                yield return WaitReceipt(CommandKind.SubmitBeamSwap, 15f);
+                Assert.IsTrue(_waitOk, "beam activation receipt");
+                Assert.AreEqual("APPLIED", _lastReceipt!.Status, "beam activation status");
+            }
+            yield return WaitView(v => v.Own?.Cheat?.BeamSwap != null || v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap, 15f);
+            Assert.IsTrue(_waitOk, "beam offer or reservation");
+            string acted = string.Empty;
+            float deadline = Time.realtimeSinceStartup + 90f;
+            while (Time.realtimeSinceStartup < deadline && _presenter.LatestView?.Own?.Cheat?.BeamSwap == null)
+            {
+                var view = _presenter.LatestView;
+                var decision = view?.Own?.Decision;
+                if (decision != null && _presenter.InteractionState.Pending == null && decision.DecisionId != acted)
+                {
+                    string? name = null;
+                    foreach (var c in decision.Candidates)
+                        if (c.Action == PlayerActionKind.DrawTile) { name = "DiscardButton"; break; }
+                        else if (c.Action == PlayerActionKind.Pass) name = "PassButton";
+                    if (name != null)
+                    {
+                        var button = FindButton(name);
+                        if (button.gameObject.activeInHierarchy && button.interactable) { Click(name); acted = decision.DecisionId; }
+                    }
+                }
+                yield return null;
+            }
+            var offer = _presenter.LatestView?.Own?.Cheat?.BeamSwap;
+            Assert.IsNotNull(offer, "authorized offer");
+            Assert.IsNotNull(_presenter.LatestView!.Own!.LocalWallPositions, "authorized wall positions");
+            if (!v3.IsWallOpen) { Click("BeamSwapButton"); yield return null; }
+            Assert.IsTrue(v3.IsWallOpen);
+            int index = v3.CurrentState!.HandTileIds.FindIndex(id => offer!.SelectableHandTileIds.Contains(id));
+            Assert.GreaterOrEqual(index, 0);
+            var hand = v3.GetOwnSlotButton(index)!;
+            UiInputLifecycle.Instance.NotifySubmit(hand.gameObject); hand.onClick.Invoke();
+            yield return null;
+            var target = v3.CurrentState!.WallSlots.FirstOrDefault(s => s.Selectable && offer!.Candidates.Any(c => c.CandidateId == s.CandidateId && c.TileId.HasValue));
+            Assert.IsNotNull(target);
+            string targetName = target!.Kind == 1 ? "WallCell_" + (target.Column * 4 + target.Row) : "WallSpecial_" + (target.Kind == 2 ? target.Index : 14 + target.Index);
+            ClickV3Wall(v3.transform.Find("V3WallPanel/" + targetName)!.gameObject);
+            yield return null;
+            Assert.IsTrue(v3.CurrentState!.WallSlots.Any(s => s.CandidateId == target.CandidateId && s.Selected));
+            _receiptMark = _receipts.Count;
+            int starts = v3.MotionStartedCount;
+            ClickV3Wall(v3.transform.Find("V3WallPanel/WallConfirm")!.gameObject);
+            bool sawBeam = false;
+            deadline = Time.realtimeSinceStartup + 15f;
+            while (Time.realtimeSinceStartup < deadline && (_presenter.LatestView?.Own?.Cheat?.BeamSwap != null || !sawBeam))
+            {
+                for (int i = 0; i < v3.ActiveMotionCount; i++)
+                    if (v3.GetActiveMotion(i).Kind == V3MotionKind.BeamIn)
+                    {
+                        sawBeam = true;
+                    }
+                yield return null;
+            }
+            yield return WaitReceipt(CommandKind.SubmitBeamSwapChoice, 15f);
+            Assert.IsTrue(_waitOk);
+            Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+            int stage = (int)typeof(TablePresenter).GetField("_beamMotionDiagnostic", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(_presenter);
+            int viewStage = (int)typeof(V3TableView).GetField("_beamStartDiagnostic", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(v3);
+            Assert.IsTrue(sawBeam && v3.MotionStartedCount > starts,
+                "real authorized exchange must animate; sampled=" + sawBeam + " starts=" + (v3.MotionStartedCount - starts) + " stage=" + stage + " view=" + viewStage);
+            Assert.IsNull(_presenter.LatestView!.Own!.Cheat!.BeamSwap);
+        }
+
+        private static void ClickV3Wall(GameObject target)
+        {
+            UiInputLifecycle.Instance.OnResume(); UiInputLifecycle.Instance.OnFocusGained();
+            Canvas.ForceUpdateCanvases();
+            var canvas = target.GetComponentInParent<Canvas>();
+            var rt = (RectTransform)target.transform;
+            var camera = canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+            var pointer = new PointerEventData(EventSystem.current) { position = RectTransformUtility.WorldToScreenPoint(camera, rt.TransformPoint(rt.rect.center)), pointerId = -1, button = PointerEventData.InputButton.Left, eligibleForClick = true };
+            var hits = new List<RaycastResult>(); EventSystem.current.RaycastAll(pointer, hits);
+            Assert.IsTrue(hits.Count > 0 && (hits[0].gameObject == target || hits[0].gameObject.transform.IsChildOf(target.transform)), "wall target must receive the pointer");
+            ExecuteEvents.Execute(target, pointer, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.Execute(target, pointer, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.Execute(target, pointer, ExecuteEvents.pointerClickHandler);
+        }
+
+        [UnityTest]
+        public IEnumerator TileMarkReceiptStartsV3PulseOnRealLocalHost()
+        {
+            yield return OpenAsync(C04PlayerCheatScenario.AuthorizedThreeCheats);
+            yield return WaitView(view => view.Identity.IsPrivateAuthorized && view.Own?.Cheat?.TileMark != null && view.Own.Decision != null, 30f);
+            Assert.IsTrue(_waitOk);
+            _presenter!.ConfigureLocalLitePresentation(true);
+            _presenter.SetUseV3Table(true);
+            yield return null;
+            var v3 = UnityEngine.Object.FindFirstObjectByType<V3TableView>();
+            Assert.IsNotNull(v3);
+            var feeText = (TMPro.TextMeshProUGUI)typeof(TablePresenter).GetField("_cheatPointsText", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(_presenter);
+            Color feeBase = feeText.color;
+            long pointsBefore = _presenter.LatestView!.Own!.Cheat!.CheatPoints;
+            int ledgerBefore = _presenter.LatestView.Own.Cheat.Ledger.Count;
+            uint[] tiles = C04PlayerCheatChannelFactory.ProposedTileMarkTiles(C04PlayerCheatScenario.AuthorizedThreeCheats);
+            Click("TileMarkButton");
+            yield return null;
+            foreach (uint tile in tiles)
+            {
+                int slot = v3.CurrentState!.HandTileIds.IndexOf(tile);
+                if (slot < 0 && v3.CurrentState.DrawnTileId == tile) slot = v3.CurrentState.Hand.Count;
+                Assert.GreaterOrEqual(slot, 0);
+                Button button = v3.GetOwnSlotButton(slot)!;
+                UiInputLifecycle.Instance.NotifySubmit(button.gameObject);
+                button.onClick.Invoke();
+                yield return null;
+            }
+            _receiptMark = _receipts.Count;
+            TableReceiptResolvedEventArgs? feeReceipt = null;
+            void CaptureReceipt(object? sender, TableReceiptResolvedEventArgs e)
+            { if (e.Command.Kind == CommandKind.SubmitTileMark) feeReceipt = e; }
+            _coordinator!.ReceiptResolved += CaptureReceipt;
+            Click("ConfirmTileMarkButton");
+            var idsField = typeof(V3TableView).GetField("_markPulseIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var feeField = typeof(TablePresenter).GetField("_cheatFeeFlashUntil", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            bool sawPulse = false;
+            bool sawFee = false;
+            float deadline = Time.realtimeSinceStartup + 15f;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                var ids = (HashSet<uint>)idsField.GetValue(v3);
+                sawPulse |= ids.SetEquals(tiles);
+                sawFee |= (float)feeField.GetValue(_presenter) > Time.realtimeSinceStartup;
+                if (sawPulse && sawFee) break;
+                yield return null;
+            }
+            Assert.IsTrue(sawPulse, "The applied receipt and authorized mark projection must start the V3 effect.");
+            Assert.IsTrue(sawFee, "A matching applied debit and private ledger must pulse the owner's balance.");
+            Assert.AreEqual(new Color(1f, .82f, .3f, 1f), feeText.color, "The actual balance HUD is visibly highlighted.");
+            yield return WaitReceipt(CommandKind.SubmitTileMark, 15f);
+            Assert.IsTrue(_waitOk);
+            Assert.AreEqual("APPLIED", _lastReceipt!.Status);
+            Assert.IsNotNull(feeReceipt);
+            Assert.AreEqual(pointsBefore - 1, _presenter.LatestView!.Own!.Cheat!.CheatPoints);
+            Assert.AreEqual(ledgerBefore + 1, _presenter.LatestView.Own.Cheat.Ledger.Count);
+            yield return new WaitForSecondsRealtime(.2f);
+            Assert.AreEqual(feeBase, feeText.color, "The real HUD pulse must end.");
+            _presenter.OnSessionViewChanged(_coordinator, _coordinator.Current);
+            _presenter.OnReceiptResolved(_coordinator, feeReceipt!);
+            Assert.LessOrEqual((float)feeField.GetValue(_presenter), Time.realtimeSinceStartup, "Repeated view and receipt must not start a second pulse.");
+            Assert.AreEqual(feeBase, feeText.color);
+            Assert.AreEqual(ledgerBefore + 1, _presenter.LatestView!.Own!.Cheat!.Ledger.Count);
+            _coordinator.ReceiptResolved -= CaptureReceipt;
         }
 
         [UnityTest]
@@ -588,7 +1115,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                 if (turn + 1 < 12)
                 {
                     yield return AdvanceToNextDealerTurn();
-                    Assert.IsTrue(_waitOk, "next dealer turn #" + turn);
+                    Assert.IsTrue(_waitOk, "next dealer turn #" + turn + " " + _advanceDiagnostic);
                 }
             }
 
@@ -630,7 +1157,7 @@ namespace Mahjong.Unity.Tests.PlayMode
 
         // -------------------------------------------------------------- composition
 
-        private IEnumerator OpenAsync(C04PlayerCheatScenario kind)
+        private IEnumerator OpenAsync(C04PlayerCheatScenario kind, bool revealLocalWallPositions = false, ILocalOrdinaryPolicy? policy = null)
         {
             _rawActions.Clear();
             _producerSmokeRoot = Path.GetFullPath(Path.Combine(
@@ -653,14 +1180,16 @@ namespace Mahjong.Unity.Tests.PlayMode
                 paths,
                 kind,
                 "c04-playmode",
-                capture: _capture);
+                capture: _capture,
+                revealLocalWallPositions: revealLocalWallPositions,
+                ordinaryPolicyForTest: policy);
             _dispatcher = new MainThreadDispatcher(512);
             var pumpGo = new GameObject("C04PlayerCheatDispatcherPump");
             UnityEngine.Object.DontDestroyOnLoad(pumpGo);
             _pump = pumpGo.AddComponent<DispatcherPump>();
             _pump.Dispatcher = _dispatcher;
             _composition = new AppComposition(
-                new AppConfig(),
+                new AppConfig { localLiteMode = revealLocalWallPositions },
                 _dispatcher,
                 themeProvider: null,
                 channelFactory: _factory,
@@ -787,21 +1316,10 @@ namespace Mahjong.Unity.Tests.PlayMode
             }
 
             uint selected = ConfirmedInHandDiscardCandidate(before, tileId);
-            Debug.Log("C04_TEST_DISCARD requested=" + tileId + " selected=" + selected +
-                      " decision=" + before.Own.Decision.DecisionId +
-                      " closed=" + string.Join(",", before.Own.ClosedTiles) +
-                      " drawn=" + (before.Own.DrawnTileId?.ToString() ?? "none") +
-                      " candidates=" + string.Join(";", before.Own.Decision.Candidates
-                          .Where(c => c.Action == PlayerActionKind.DiscardTile)
-                          .Select(c => string.Join("|", c.TileIds))));
             ClickHandEntity(selected);
             yield return null;
             Button discard = FindButton("DiscardButton");
             AssertSelectedDiscardHighlight(selected, before);
-            Debug.Log("C04_TEST_DISCARD selection=" + _presenter!.InteractionState.Selection.Kind +
-                      "/" + (_presenter.InteractionState.Selection.Action?.Action.ToString() ?? "none") +
-                      " button=" + discard.gameObject.activeSelf + "/" + discard.interactable +
-                      " pending=" + (_presenter.InteractionState.Pending?.Intent.Command.RequestId.Value ?? "none"));
             if (!discard.gameObject.activeSelf || !discard.interactable)
             {
                 yield break;
@@ -811,8 +1329,6 @@ namespace Mahjong.Unity.Tests.PlayMode
             Click("DiscardButton");
             ulong version = before.Identity.StateVersion;
             yield return WaitReceipt(CommandKind.SubmitAction, 15f);
-            Debug.Log("C04_TEST_DISCARD receipt=" + (_lastReceipt?.Status ?? "none") +
-                      "/" + (_lastReceipt?.Reason ?? "none") + " wait=" + _waitOk);
             if (!_waitOk || _lastReceipt == null ||
                 !string.Equals(_lastReceipt.Status, "APPLIED", StringComparison.Ordinal))
             {
@@ -825,11 +1341,15 @@ namespace Mahjong.Unity.Tests.PlayMode
         private IEnumerator AdvanceToNextDealerTurn()
         {
             _waitOk = false;
+            _advanceDiagnostic = "no view";
             ulong version = _presenter?.LatestView?.Identity.StateVersion ?? 0;
             float deadline = Time.realtimeSinceStartup + 90f;
             while (Time.realtimeSinceStartup < deadline)
             {
                 PlayerTableViewState? view = _presenter?.LatestView;
+                if (view != null)
+                    _advanceDiagnostic = "phase=" + view.Board.Phase + " current=" + view.Board.CurrentSeat +
+                        " decision=" + (view.Own?.Decision != null) + " pending=" + (_presenter?.InteractionState.Pending != null);
                 if (view != null && view.Identity.StateVersion > version)
                 {
                     if (view.Board.Phase == PlayerGamePhase.CheatWindow &&

@@ -458,6 +458,219 @@ namespace Mahjong.Unity.Tests.PlayMode
         }
 
         [UnityTest]
+        public IEnumerator SleeveDeliveryUsesActualCandidateGeometryAndDoesNotReplayOrdinaryDraw()
+        {
+            var canvas = new GameObject("SleeveMotionCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("SleeveMotionView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, Drawn = 34, DrawnTileId = 19 };
+            state.Hand.AddRange(new[] { 0, 1 }); state.HandTileIds.AddRange(new uint[] { 0, 4 });
+            view.ApplyState(state);
+            var candidate = new GameObject("SleeveCandidate", typeof(RectTransform));
+            candidate.transform.SetParent(go.transform, false);
+            var rect = (RectTransform)candidate.transform;
+            rect.anchorMin = rect.anchorMax = new Vector2(.5f, .5f); rect.sizeDelta = new Vector2(56, 64);
+            Canvas.ForceUpdateCanvases();
+            Assert.IsTrue(view.TryCapturePrivateCard(rect, out V3MotionPose source));
+            Assert.IsTrue(view.BeginConfirmedSleeveDelivery(19, 10, 34, source, false));
+            Assert.AreEqual(1, view.ActiveMotionCount);
+            Assert.AreEqual(source.A.X, view.GetActiveMotion(0).Start.A.X);
+            Assert.IsFalse(view.BeginConfirmedOwnDraw(19, 10, 0, 34), "The same physical draw cannot start a second track.");
+            yield return new WaitForSecondsRealtime(.07f);
+            Canvas.ForceUpdateCanvases();
+            var motion = view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>();
+            Assert.AreEqual(1, motion.LastMotionTileCount);
+            yield return new WaitForSecondsRealtime(.2f);
+            Assert.AreEqual(0, view.ActiveMotionCount);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator ConfirmedBeamTracksKeepBlindIncomingBackUntilStaticArrival()
+        {
+            var canvas = new GameObject("BeamMotionCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("BeamMotionView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            state.Hand.AddRange(new[] { 0, 34, 1 });
+            state.HandTileIds.AddRange(new uint[] { 0, 19, 4 });
+            state.HandMarked.AddRange(new[] { false, false, false });
+            view.ApplyState(state);
+            Assert.IsTrue(view.TryCaptureOwnSlot(0, out V3MotionPose hand, out _, out _));
+            Assert.IsTrue(view.TryCaptureOwnSlot(2, out V3MotionPose wall, out _, out _));
+            Assert.IsTrue(view.BeginConfirmedBeamSwap(19, 17, 5, 1, 34, 4, false, wall, hand, false));
+            Assert.AreEqual(2, view.ActiveMotionCount);
+            Assert.AreEqual(-1, view.GetActiveMotion(0).Face);
+            Assert.AreNotEqual(view.GetActiveMotion(0).TileId, view.GetActiveMotion(1).TileId);
+            yield return new WaitForSecondsRealtime(.1f);
+            Canvas.ForceUpdateCanvases();
+            var motion = view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>();
+            Assert.AreEqual(2, motion.LastMotionTileCount);
+            Assert.IsFalse(motion.raycastTarget);
+            yield return new WaitForSecondsRealtime(.2f);
+            Assert.AreEqual(0, view.ActiveMotionCount);
+            Assert.IsFalse(view.BeginConfirmedBeamSwap(19, 17, 5, 1, 34, 4, false, wall, hand, false));
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator ProvenMarkExpiryFadesOnlyAuthorizedEntitiesAndRevocationScrubsSameFrame()
+        {
+            var canvas = new GameObject("MarkExpiryCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("MarkExpiryView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            state.Hand.AddRange(new[] { 0, 0, 34, 1, 2 });
+            state.HandTileIds.AddRange(new uint[] { 0, 1, 19, 4, 8 });
+            state.HandMarked.AddRange(new[] { true, true, true, true, true });
+            state.AuthorizedMarkedIds.UnionWith(new uint[] { 0, 1, 19, 4, 8 });
+            view.ApplyState(state);
+            var due = view.GetOwnSlotButton(0)!.transform.Find("V3OwnTileMarkBadge").GetComponent<Image>();
+            var retained = view.GetOwnSlotButton(4)!.transform.Find("V3OwnTileMarkBadge").GetComponent<Image>();
+            float original = due.color.a;
+            view.BeginConfirmedMarkExpiry(new uint[] { 0, 1, 19, 4 });
+            Assert.AreEqual(original, due.color.a, .001f);
+            var start = typeof(V3TableView).GetField("_markPulseStart", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var update = typeof(V3TableView).GetMethod("Update", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            start.SetValue(view, (long)(Time.realtimeSinceStartupAsDouble * 1000.0) - 75L); update.Invoke(view, null);
+            Assert.That(due.color.a, Is.InRange(.3f, .65f));
+            Assert.AreEqual(original, retained.color.a, .001f, "The later group must remain fully visible.");
+            Assert.AreEqual(5, view.ActiveOwnSlotCount);
+            Assert.IsFalse(view.Graphic!.raycastTarget);
+            start.SetValue(view, (long)(Time.realtimeSinceStartupAsDouble * 1000.0) - 200L); update.Invoke(view, null);
+            Assert.AreEqual(0f, due.color.a, .001f);
+            Assert.AreEqual(original, retained.color.a, .001f);
+            int dirty = 0;
+            view.Graphic!.RegisterDirtyVerticesCallback(() => dirty++);
+            var handGraphic = view.transform.Find("V3OwnHandMesh").GetComponent<V3TableGraphic>();
+            var motionGraphic = view.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>();
+            handGraphic.RegisterDirtyVerticesCallback(() => dirty++); motionGraphic.RegisterDirtyVerticesCallback(() => dirty++);
+            var wallGrid = view.transform.Find("V3WallPanel/V3WallGridMesh").GetComponent<V3WallGridGraphic>();
+            wallGrid.RegisterDirtyVerticesCallback(() => dirty++);
+            for (int i = 0; i < 5; i++) update.Invoke(view, null);
+            Assert.AreEqual(0, dirty, "The static expiry terminal must not dirty any visual layer on subsequent frames.");
+            view.BeginConfirmedMarkExpiry(new uint[] { 0, 1, 19, 4 });
+            view.SetMotionMode(V3MotionMode.Off);
+            Assert.AreEqual(0f, due.color.a, .001f, "Disabling motion lands on the terminal immediately.");
+            Assert.AreEqual(original, retained.color.a, .001f);
+            int afterOff = dirty;
+            for (int i = 0; i < 5; i++) update.Invoke(view, null);
+            Assert.AreEqual(afterOff, dirty, "Off mode must not keep refreshing the terminal.");
+            view.SetMotionMode(V3MotionMode.Normal);
+            view.BeginConfirmedMarkExpiry(new uint[] { 0, 1, 19, 4 });
+            view.FinishMarkAnimation();
+            Assert.AreEqual(0f, due.color.a, .001f, "Fast-forward lands on the terminal immediately.");
+            view.BeginConfirmedMarkExpiry(new uint[] { 0, 1, 19, 4 });
+            var resized = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            resized.Hand.AddRange(state.Hand); resized.HandTileIds.AddRange(state.HandTileIds); resized.HandMarked.AddRange(state.HandMarked);
+            resized.AuthorizedMarkedIds.UnionWith(state.AuthorizedMarkedIds); resized.Skin.scales[0] = .9f;
+            view.ApplyState(resized);
+            Assert.AreEqual(0f, due.color.a, .001f, "A changed hand layout lands on the terminal immediately.");
+            Assert.AreEqual(original, retained.color.a, .001f);
+            view.ApplyState(new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false });
+            Assert.AreEqual(0, view.ActiveOwnSlotCount, "Revocation must scrub before the next frame.");
+            Assert.IsFalse(due.gameObject.activeInHierarchy);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator ExpiredMarkOnlyFacesDisappearWhileIndependentWallFacesRemain()
+        {
+            var canvas = new GameObject("ExpiryVisualCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("ExpiryVisualView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, HasLocalWallPositions = true };
+            state.AuthorizedMarkedIds.UnionWith(new uint[] { 80, 84, 88, 92 });
+            state.Public[1].KnownHandTileIds.AddRange(new uint[] { 80, 84 });
+            state.Public[1].KnownHandFaces.AddRange(new[] { 20, 21 });
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 60, Page = 0, Column = 0, Row = 0, Occupied = true, Marked = true, MarkedTileId = 88, Face = 22 });
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 61, Page = 0, Column = 0, Row = 1, Occupied = true, Marked = true, MarkedTileId = 92, Face = 23, FaceIndependentlyVisible = true });
+            view.ApplyState(state); view.OpenOpponentBubble(1);
+            Assert.AreEqual(2, view.VisibleOpponentBubbleTileCount);
+            view.BeginConfirmedMarkExpiry(new uint[] { 80, 88, 92 }, false);
+            Assert.AreEqual(1, view.VisibleOpponentBubbleTileCount, "Only the still-authorized later mark remains in the bubble.");
+            var grid = view.transform.Find("V3WallPanel/V3WallGridMesh").GetComponent<V3WallGridGraphic>();
+            grid.FaceAtlas = Texture2D.whiteTexture;
+            var mesh = new VertexHelper();
+            typeof(V3WallGridGraphic).GetMethod("OnPopulateMesh", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(VertexHelper) }, null)!.Invoke(grid, new object[] { mesh });
+            Assert.AreEqual(28, mesh.currentVertCount, "The expired mark-only wall face must be a back, while the independently authorized face remains drawn.");
+            mesh.Dispose();
+            view.ApplyState(new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false });
+            Assert.IsFalse(view.IsOpponentBubbleOpen);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator SleeveDeliveryFirstFrameUsesOneClockForMovingMeshAndHitOutline()
+        {
+            var canvas = new GameObject("SleeveClockCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("SleeveClockView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true, Drawn = 16, DrawnTileId = 64 };
+            state.Hand.AddRange(new[] { 0, 1, 2 }); state.HandTileIds.AddRange(new uint[] { 0, 4, 8 });
+            view.ApplyState(state); Canvas.ForceUpdateCanvases();
+            var moving = go.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>();
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var clock = typeof(V3TableGraphic).GetField("MotionNow", flags)!;
+            clock.SetValue(view.Graphic, 0L); clock.SetValue(moving, 0L);
+            var a = new V3MotionPoint(750, 350); var b = new V3MotionPoint(790, 350);
+            var c = new V3MotionPoint(790, 390); var d = new V3MotionPoint(750, 390);
+            Assert.IsTrue(view.BeginConfirmedSleeveDelivery(64, 1, 16, new V3MotionPose(a, b, c, d), false));
+            long renderNow = (long)clock.GetValue(moving)!;
+            Assert.AreEqual(renderNow, (long)clock.GetValue(view.Graphic)!, "The first hit layout and moving mesh use the same fresh sample.");
+            var outline = new Vector2[6];
+            Assert.IsTrue(view.Graphic!.TryGetOwnTileOutlinePoints(state.Hand.Count, outline));
+            var plan = view.GetActiveMotion(0);
+            Assert.AreEqual(plan.Start.A.X, outline[5].x, .01f);
+            Assert.AreEqual(plan.Start.A.Y, outline[5].y, .01f);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator MarkPulseIsInPlaceAndRevocationClearsItImmediately()
+        {
+            var canvas = new GameObject("MarkPulseCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("MarkPulseView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            state.Hand.AddRange(new[] { 0, 0, 34, 1 });
+            state.HandTileIds.AddRange(new uint[] { 0, 1, 19, 4 });
+            state.HandMarked.AddRange(new[] { true, true, true, true });
+            state.AuthorizedMarkedIds.UnionWith(new uint[] { 0, 1, 19, 4 });
+            view.ApplyState(state);
+            var field = typeof(V3TableGraphic).GetField("MarkPulseOpacity", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            view.BeginConfirmedMarkPulse(new uint[] { 0, 1, 19, 4 });
+            yield return new WaitForSecondsRealtime(.07f);
+            Assert.Greater((float)field.GetValue(view.Graphic), 0f);
+            Canvas.ForceUpdateCanvases();
+            Assert.AreEqual(4, view.Graphic!.LastMarkPulseCount, "All four physical hand tiles draw one outline.");
+            Assert.AreEqual(4, view.ActiveOwnSlotCount);
+            Assert.IsFalse(view.Graphic!.raycastTarget);
+            var moved = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            moved.Hand.AddRange(new[] { 0, 34, 1 }); moved.HandTileIds.AddRange(new uint[] { 0, 19, 4 });
+            moved.HandMarked.AddRange(new[] { true, true, true }); moved.AuthorizedMarkedIds.UnionWith(new uint[] { 0, 1, 19, 4 });
+            moved.Public[0].River.Add(0); moved.Public[0].RiverTileIds.Add(1); moved.Public[0].RiverMarked.Add(true);
+            view.ApplyState(moved);
+            Canvas.ForceUpdateCanvases();
+            Assert.AreEqual(4, view.Graphic.LastMarkPulseCount, "The same entity follows its authorized river slot without a duplicate.");
+            yield return new WaitForSecondsRealtime(.25f);
+            Assert.AreEqual(0f, (float)field.GetValue(view.Graphic));
+            view.ApplyState(state);
+            view.BeginConfirmedMarkPulse(new uint[] { 0, 1, 19, 4 });
+            yield return null;
+            view.ApplyState(new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false });
+            Assert.AreEqual(0f, (float)field.GetValue(view.Graphic));
+            Assert.AreEqual(0, view.ActiveOwnSlotCount);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
         public IEnumerator ConsecutiveConfirmedDoraRevealsUseOrderedDistinctSlots()
         {
             var canvas = new GameObject("DoraQueueCanvas", typeof(RectTransform), typeof(Canvas));
@@ -1387,6 +1600,301 @@ namespace Mahjong.Unity.Tests.PlayMode
         }
 
         [UnityTest]
+        public IEnumerator ReservedSleeveSurvivesRinshanThenDeliversOnceAndAllowsDiscard()
+        {
+            string root = NewShortRoot("reserved-sleeve-motion");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "reserved-sleeve-motion");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = ReservedSleeveMotionBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "RESERVED_SLEEVE_MOTION_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator ReservedSleeveMotionBody(AppRoot app)
+        {
+            Task<bool> load = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(load, 30f); Assert.IsTrue(load.Result); yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+            var sink = new RecordingCommandSink(); var coordinator = new TestCoordinatorView();
+            presenter.ConfigureLocalLitePresentation(true); presenter.Bind(sink, app.Router, coordinator); presenter.SetUseV3Table(true);
+            var binding = new TableSessionBinding(new SessionId("res-s"), new RoomId("res-room"), "table", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("res-scope"), "p0", ProtocolRole.Player, new RoomId("res-room"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var board = new Mahjong.Contracts.Wire.PublicBoardView { Phase = Mahjong.Contracts.Wire.GamePhase.Discard, CurrentSeat = 0, WallRemaining = 40 };
+            for (int s = 0; s < 4; s++) { board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = 13 }); }
+            var own = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0,
+                Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 },
+                Cheat = new Mahjong.Contracts.Wire.PrivateCheatView { CheatPoints = 10,
+                    SleeveBloomReservation = new Mahjong.Contracts.Wire.SleeveBloomReservationView { OfferId = "reserved", TileId = 64, WindowId = "offturn" } } };
+            own.ClosedTiles.AddRange(new uint[] { 0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48 });
+            var snapshot = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "res-s", RoundId = "res-r", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = board, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() }, PrivateView = own };
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, isFullBaseline: true));
+            yield return null;
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var eventCtor = typeof(TableVisibleEvent).GetConstructors(flags).Single();
+            var batchCtor = typeof(TableVisibleEventBatch).GetConstructors(flags).Single(c => c.GetParameters().Length == 7);
+            void Publish(Mahjong.Contracts.Wire.PlayerSnapshot state, ProjectedEventPayload payload, ProtocolEventVisibility visibility, int ownerSeat)
+            {
+                var evt = (TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, state.EventSeq, state.StateVersion, 0u, visibility, ownerSeat, payload });
+                var batch = (TableVisibleEventBatch)batchCtor.Invoke(new object[] { binding,
+                    new StreamCursor(new StreamVersion(state.Cursor.StreamVersion), new ProjectionSeq(state.Cursor.ProjectionSeq)), false,
+                    state.StateVersion, state.EventSeq, "res-r", new List<TableVisibleEvent> { evt } });
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, state, null, null, null, null, visibleEventBatch: batch));
+            }
+            var rinshan = snapshot.Clone(); rinshan.StateVersion = 2; rinshan.EventSeq = 2; rinshan.Cursor.StreamVersion = 2; rinshan.Cursor.ProjectionSeq = 2;
+            rinshan.PrivateView.DrawnTileId = 68; rinshan.PublicView.Board.Players[0].HandCount = 14;
+            Publish(rinshan, ProjectedEventPayload.RinshanDraw(2, 0, 68), ProtocolEventVisibility.Private, 0);
+            var v3 = presenter.V3TableView!;
+            Assert.IsNotNull(presenter.LatestView!.Own!.Cheat!.SleeveBloomReservation, "Rinshan cannot consume the off-turn reservation.");
+            Assert.AreEqual(1, v3.ActiveMotionCount);
+            Assert.AreEqual(V3MotionKind.RinshanDraw, v3.GetActiveMotion(0).Kind);
+            yield return new WaitForSecondsRealtime(.2f);
+            var discarded = rinshan.Clone(); discarded.StateVersion = 3; discarded.EventSeq = 3; discarded.Cursor.StreamVersion = 3; discarded.Cursor.ProjectionSeq = 3;
+            discarded.PrivateView.ClearDrawnTileId(); discarded.PublicView.Board.Players[0].HandCount = 13;
+            discarded.PublicView.Board.Players[0].Discards.Add(new Mahjong.Contracts.Wire.DiscardView { TileId = 68, TurnNumber = 3, Tsumogiri = true });
+            Publish(discarded, ProjectedEventPayload.TileDiscarded(3, 0, 68, false, true), ProtocolEventVisibility.Public, -1);
+            yield return new WaitForSecondsRealtime(.25f);
+            var delivered = discarded.Clone(); delivered.StateVersion = 4; delivered.EventSeq = 4; delivered.Cursor.StreamVersion = 4; delivered.Cursor.ProjectionSeq = 4;
+            delivered.PrivateView.DrawnTileId = 64; delivered.PrivateView.Cheat.SleeveBloomReservation = null; delivered.PublicView.Board.Players[0].HandCount = 14;
+            Publish(delivered, ProjectedEventPayload.TileDrawn(4, 0, 64, 39), ProtocolEventVisibility.Private, 0);
+            Assert.IsNull(presenter.LatestView!.Own!.Cheat!.SleeveBloomReservation);
+            Assert.AreEqual(1, v3.ActiveMotionCount);
+            Assert.AreEqual(V3MotionKind.SleeveDraw, v3.GetActiveMotion(0).Kind, "The reserved draw owns one delivery, without a normal-draw duplicate.");
+            var track = v3.GetActiveMotion(0);
+            Assert.IsTrue(track.Sample(0).DynamicOwnsTile); Assert.IsTrue(track.Sample(100).DynamicOwnsTile); Assert.IsFalse(track.Sample(200).DynamicOwnsTile);
+            Assert.IsFalse(v3.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>().raycastTarget);
+            var decision = delivered.Clone(); decision.StateVersion = 5; decision.EventSeq = 5; decision.Cursor.StreamVersion = 5; decision.Cursor.ProjectionSeq = 5;
+            decision.PrivateView.Decision = new Mahjong.Contracts.Wire.DecisionView { DecisionId = "discard-after-reserve", ControlEpoch = 1, DeadlineRemainingMs = 20000 };
+            decision.PrivateView.Decision.Actions.Add(new Mahjong.Contracts.Wire.LegalActionView { ActionType = (uint)ProtocolActionType.DiscardTile, OptionId = "discard", TileIds = { 64u } });
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, decision, null, null, null, null));
+            var drawn = v3.GetOwnSlotButton(v3.CurrentState!.Hand.Count)!;
+            Assert.IsTrue(drawn.interactable, "The next legal decision is not delayed by delivery.");
+            Canvas.ForceUpdateCanvases(); RaycastAndClick(presenter.GetComponentInParent<Canvas>(), drawn.gameObject);
+            Assert.IsTrue(presenter.InteractionState.Selection.HasSelection, "The real drawn-slot hit accepts the later legal selection.");
+        }
+
+        [UnityTest]
+        public IEnumerator ConfirmedSettlementStartsExpiryOnlyForDueGroupAndNeverReplaysBaseline()
+        {
+            string root = NewShortRoot("expiry-presenter");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "expiry-presenter");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = SettlementExpiryBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "EXPIRY_PRESENTER_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator SettlementExpiryBody(AppRoot app)
+        {
+            Task<bool> load = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(load, 30f); Assert.IsTrue(load.Result); yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+            var sink = new RecordingCommandSink(); var coordinator = new TestCoordinatorView();
+            presenter.ConfigureLocalLitePresentation(true); presenter.Bind(sink, app.Router, coordinator); presenter.SetUseV3Table(true);
+            var binding = new TableSessionBinding(new SessionId("exp-s"), new RoomId("exp-room"), "table", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("exp-scope"), "p0", ProtocolRole.Player, new RoomId("exp-room"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var board = new Mahjong.Contracts.Wire.PublicBoardView { Phase = Mahjong.Contracts.Wire.GamePhase.Discard, CurrentSeat = 0, WallRemaining = 40 };
+            for (int s = 0; s < 4; s++) { board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = 13 }); }
+            var marks = new Mahjong.Contracts.Wire.TileMarkView();
+            var due = new Mahjong.Contracts.Wire.TileMarkGroupView { GroupId = "due", CreatedRoundId = "old", CreatedRoundOrdinal = 1, ExpiresAfterRoundOrdinal = 4 };
+            var later = new Mahjong.Contracts.Wire.TileMarkGroupView { GroupId = "later", CreatedRoundId = "older", CreatedRoundOrdinal = 2, ExpiresAfterRoundOrdinal = 5 };
+            foreach (uint tile in new uint[] { 0, 1, 2, 3 }) due.Tiles.Add(new Mahjong.Contracts.Wire.MarkedTileView { TileId = tile, Area = "OWN_HAND", Seat = 0 });
+            foreach (uint tile in new uint[] { 4, 5, 6, 7 }) later.Tiles.Add(new Mahjong.Contracts.Wire.MarkedTileView { TileId = tile, Area = "OWN_HAND", Seat = 0 });
+            marks.Groups.Add(due); marks.Groups.Add(later);
+            var own = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0,
+                Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 },
+                Cheat = new Mahjong.Contracts.Wire.PrivateCheatView { CheatPoints = 20, TileMark = marks } };
+            own.ClosedTiles.AddRange(new uint[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+            var snapshot = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "exp-s", RoundId = "exp-r", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = board, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() }, PrivateView = own };
+            var sidecar = new LocalWallPositionView(60, 61, new uint[] { 60 }, 0, 0, 4);
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, isFullBaseline: true, localWallPositions: sidecar));
+            yield return null;
+            snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+            snapshot.PublicView.Board.Phase = Mahjong.Contracts.Wire.GamePhase.RoundEnd; snapshot.PublicView.SettlementRoundId = snapshot.RoundId;
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: sidecar));
+            var v3 = presenter.V3TableView!;
+            var ids = (HashSet<uint>)typeof(V3TableView).GetField("_markPulseIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(v3);
+            Assert.IsTrue(ids.SetEquals(new uint[] { 0, 1, 2, 3 }), "Only the group due at this authoritative ordinal fades.");
+            var expiryField = typeof(V3TableView).GetField("_markExpiryFade", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            Assert.IsTrue((bool)expiryField.GetValue(v3));
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, isFullBaseline: true, localWallPositions: sidecar));
+            Assert.IsTrue((bool)expiryField.GetValue(v3));
+            var opacity = typeof(V3TableGraphic).GetField("MarkPulseBadgeOpacity", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            Assert.AreEqual(0f, (float)opacity.GetValue(v3.Graphic), "A reconnect baseline displays the terminal immediately without replay.");
+            Assert.IsTrue(ids.SetEquals(new uint[] { 0, 1, 2, 3 }));
+            int dirty = 0;
+            v3.Graphic!.RegisterDirtyVerticesCallback(() => dirty++);
+            var update = typeof(V3TableView).GetMethod("Update", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            for (int i = 0; i < 5; i++) update.Invoke(v3, null);
+            Assert.AreEqual(0, dirty, "A reconnect terminal must not redraw each frame.");
+        }
+
+        [UnityTest]
+        public IEnumerator SleeveProjectionBeforeReceiptUsesOnlyTheMatchingAppliedChoice()
+        {
+            string root = NewShortRoot("sleeve-projection-first");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "sleeve-projection-first");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = SleeveProjectionFirstBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "SLEEVE_PROJECTION_FIRST_END");
+            failure?.Throw();
+        }
+
+        [UnityTest]
+        public IEnumerator RiichiSleeveChoicePreservesWinningAndKanHitsUntilAuthorityIsLost()
+        {
+            string root = NewShortRoot("sleeve-riichi-choices");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "sleeve-riichi-choices");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = SleeveProjectionFirstBody(app, true);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "SLEEVE_RIICHI_CHOICES_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator SleeveProjectionFirstBody(AppRoot app, bool riichiSpecial = false)
+        {
+            Task<bool> load = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(load, 30f); Assert.IsTrue(load.Result); yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+            var canvas = presenter.GetComponentInParent<Canvas>();
+            var sink = new RecordingCommandSink(); var coordinator = new TestCoordinatorView();
+            presenter.ConfigureLocalLitePresentation(true); presenter.Bind(sink, app.Router, coordinator); presenter.SetUseV3Table(true);
+            var binding = new TableSessionBinding(new SessionId("sl-s"), new RoomId("sl-room"), "table", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("sl-scope"), "p0", ProtocolRole.Player, new RoomId("sl-room"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var board = new Mahjong.Contracts.Wire.PublicBoardView { Phase = Mahjong.Contracts.Wire.GamePhase.CheatWindow,
+                RoundWind = 1, RoundNumber = 1, WallRemaining = 40, CurrentSeat = 0 };
+            for (int s = 0; s < 4; s++) { board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = 13 }); }
+            if (riichiSpecial) board.Players[0].Riichi = true;
+            var privateView = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0, DrawnTileId = 20,
+                Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 },
+                Cheat = new Mahjong.Contracts.Wire.PrivateCheatView { CheatPoints = 20, CheatLifecycleMode = 1,
+                    SleeveBloom = new Mahjong.Contracts.Wire.SleeveBloomView { OfferId = "sl-offer", Mode = "IMMEDIATE",
+                        FirstTileId = 20, SecondTileId = 24, DrawKind = Mahjong.Contracts.Wire.SleeveBloomDrawKind.Normal,
+                        HasDeadline = true, DeadlineRemainingMs = 20000, WindowId = "sl-window", CreatedTurnNumber = 1 } } };
+            privateView.ClosedTiles.AddRange(new uint[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+            if (riichiSpecial) { privateView.Cheat.SleeveBloom.SecondCanTsumo = true; privateView.Cheat.SleeveBloom.SecondCanClosedKan = true; }
+            var snapshot = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "sl-s", RoundId = "sl-r", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = board, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() }, PrivateView = privateView };
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, isFullBaseline: true));
+            yield return null; Canvas.ForceUpdateCanvases();
+            var v3 = presenter.V3TableView!;
+            var card = GameObject.Find("V3SleevePreviewCard_1"); Assert.IsNotNull(card);
+            Assert.IsTrue(v3.TryCapturePrivateCard((RectTransform)card!.transform, out V3MotionPose source));
+            RaycastAndClick(canvas, card); Assert.AreEqual(1, sink.Submitted.Count);
+            var command = sink.Submitted[0]; Assert.AreEqual(CommandKind.SubmitSleeveBloomChoice, command.Kind);
+            snapshot.StateVersion = 2; snapshot.EventSeq = 2; snapshot.Cursor.StreamVersion = 2; snapshot.Cursor.ProjectionSeq = 2;
+            snapshot.PrivateView.Cheat.SleeveBloom = null; snapshot.PrivateView.DrawnTileId = 24;
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null));
+            Assert.AreEqual(0, v3.ActiveMotionCount, "Projection alone cannot replay a choice.");
+            var receipt = new TableReceiptResolvedEventArgs(new PendingCommandSnapshot(new IdempotencyKey("p", command.ScopeId!.Value, command.RequestId),
+                command.Kind, "d", command.Payload.Length, true, false, false, null, Mahjong.Contracts.ReceiptStatus.Applied, false),
+                new OutboxResolution(OutboxDisposition.Applied, Mahjong.Contracts.ReceiptStatus.Applied, "", new StateVersion(1), new StateVersion(2), new EventSeq(2), null, "d", false));
+            sink.EmitReceipt(receipt);
+            Assert.AreEqual(1, v3.ActiveMotionCount);
+            Assert.AreEqual(V3MotionKind.SleeveDraw, v3.GetActiveMotion(0).Kind);
+            Assert.AreEqual(source.A.X, v3.GetActiveMotion(0).Start.A.X, .01f);
+            int started = v3.MotionStartedCount;
+            sink.EmitReceipt(receipt);
+            Assert.AreEqual(started, v3.MotionStartedCount, "A duplicate receipt cannot replay the choice.");
+            if (riichiSpecial)
+            {
+                snapshot.PrivateView.Decision = new Mahjong.Contracts.Wire.DecisionView { DecisionId = "riichi-special", ControlEpoch = 1, DeadlineRemainingMs = 20000 };
+                snapshot.PrivateView.Decision.Actions.Add(new Mahjong.Contracts.Wire.LegalActionView { ActionType = (uint)ProtocolActionType.DeclareTsumo, OptionId = "win" });
+                snapshot.PrivateView.Decision.Actions.Add(new Mahjong.Contracts.Wire.LegalActionView { ActionType = (uint)ProtocolActionType.DeclareKan, OptionId = "kan", TileIds = { 0u, 1u, 2u, 3u } });
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null));
+                Assert.IsTrue(v3.HasActiveMotion, "The same confirmed decision must not discard the sleeve track.");
+                yield return null;
+                var tsumo = GameObject.Find("TsumoButton")?.GetComponent<Button>();
+                var kan = GameObject.Find("KanButton")?.GetComponent<Button>();
+                Assert.IsNotNull(tsumo); Assert.IsNotNull(kan);
+                Assert.IsTrue(tsumo!.interactable && kan!.interactable, "Confirmed win and Kan remain available to the player.");
+                Canvas.ForceUpdateCanvases(); RaycastAndClick(canvas, tsumo.gameObject, click: false); RaycastAndClick(canvas, kan.gameObject, click: false);
+                Assert.AreEqual(1, sink.Submitted.Count, "The sleeve choice cannot automatically submit a second action.");
+                var revoked = snapshot.Clone(); revoked.StateVersion = 3; revoked.EventSeq = 3; revoked.Cursor.StreamVersion = 3; revoked.Cursor.ProjectionSeq = 3;
+                revoked.PrivateView.Control.ControlledByComputer = true; revoked.PrivateView.Control.ControlEpoch = 2;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, revoked, null, null, null, null));
+                Assert.IsFalse(v3.HasActiveMotion, "Control loss immediately clears the private track.");
+            }
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator BeamProjectionBeforeReceiptStartsOnlyAfterMatchingAppliedReceipt()
+        {
+            string root = NewShortRoot("beam-projection-first");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "beam-projection-first");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = BeamRaceBody(app, true, receiptAfterView: true);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "BEAM_PROJECTION_FIRST_END");
+            failure?.Throw();
+        }
+
+        [UnityTest]
         public IEnumerator BeamSelectedPositionInvalidationDisablesConfirmWithoutSending()
         {
             string root = NewShortRoot("beam-invalidate");
@@ -1408,7 +1916,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             failure?.Throw();
         }
 
-        private static IEnumerator BeamRaceBody(AppRoot app, bool confirm, bool invalidate = false)
+        private static IEnumerator BeamRaceBody(AppRoot app, bool confirm, bool invalidate = false, bool receiptAfterView = false)
         {
             Task<bool> task = app.Router.LoadAsync(SceneId.Table);
             yield return WaitTask(task, 30f);
@@ -1432,6 +1940,8 @@ namespace Mahjong.Unity.Tests.PlayMode
             var priv = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0,
                 Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 },
                 Cheat = new Mahjong.Contracts.Wire.PrivateCheatView { BeamSwap = beam, CheatPoints = 20, CheatLifecycleMode = 1 } };
+            if (!confirm)
+                priv.Cheat.LedgerEntries.Add(new Mahjong.Contracts.Wire.CheatEntryView { EntryId = "previous-debit", Amount = -10, BalanceAfter = 20, ReasonCode = "BEAM_SWAP" });
             priv.ClosedTiles.AddRange(new uint[] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
             var board = new Mahjong.Contracts.Wire.PublicBoardView { Phase = Mahjong.Contracts.Wire.GamePhase.CheatWindow,
                 RoundWind = 1, RoundNumber = 1, WallRemaining = 1, CurrentSeat = 0 };
@@ -1530,9 +2040,45 @@ namespace Mahjong.Unity.Tests.PlayMode
             ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
             Assert.AreEqual(1, sink.Submitted.Count);
             Assert.AreEqual(CommandKind.SubmitBeamSwapChoice, sink.Submitted[0].Kind);
+            if (!confirm)
+            {
+                var feeField = typeof(TablePresenter).GetField("_cheatFeeFlashUntil", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                var feeText = (TMPro.TextMeshProUGUI)typeof(TablePresenter).GetField("_cheatPointsText", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
+                Color baseColor = feeText.color;
+                var cmd = sink.Submitted[0];
+                var applied = new TableReceiptResolvedEventArgs(
+                    new PendingCommandSnapshot(new IdempotencyKey("p", cmd.ScopeId!.Value, cmd.RequestId), cmd.Kind, "d", cmd.Payload.Length, true, false, false, null, Mahjong.Contracts.ReceiptStatus.Applied, false),
+                    new OutboxResolution(OutboxDisposition.Applied, Mahjong.Contracts.ReceiptStatus.Applied, "", new StateVersion(snapshot.StateVersion),
+                        new StateVersion(snapshot.StateVersion + 1), new EventSeq(snapshot.EventSeq + 1), null, "d", false));
+                sink.EmitReceipt(applied);
+                snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                snapshot.PrivateView.Cheat.BeamSwap = null;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                Assert.AreEqual(20, presenter.LatestView!.Own!.Cheat!.CheatPoints, "Keeping an activated offer cannot refund its prior debit.");
+                Assert.AreEqual(1, presenter.LatestView.Own.Cheat.Ledger.Count);
+                Assert.AreEqual(-10, presenter.LatestView.Own.Cheat.Ledger[0].Amount);
+                Assert.LessOrEqual((float)feeField.GetValue(presenter), Time.realtimeSinceStartup);
+                Assert.AreEqual(baseColor, feeText.color, "Keeping cannot flash as another fee.");
+                sink.EmitReceipt(applied);
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                Assert.LessOrEqual((float)feeField.GetValue(presenter), Time.realtimeSinceStartup);
+                Assert.AreEqual(baseColor, feeText.color);
+                snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                var timeoutOffer = beam.Clone(); timeoutOffer.OfferId = "timeout-offer"; timeoutOffer.DeadlineRemainingMs = 0;
+                snapshot.PrivateView.Cheat.BeamSwap = timeoutOffer;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
+                snapshot.PrivateView.Cheat.BeamSwap = null;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                Assert.AreEqual(20, presenter.LatestView!.Own!.Cheat!.CheatPoints, "Timeout cannot manufacture a refund.");
+                Assert.AreEqual(1, presenter.LatestView.Own.Cheat.Ledger.Count);
+                Assert.AreEqual(-10, presenter.LatestView.Own.Cheat.Ledger[0].Amount);
+                Assert.LessOrEqual((float)feeField.GetValue(presenter), Time.realtimeSinceStartup);
+                Assert.AreEqual(baseColor, feeText.color);
+            }
             if (confirm)
             {
-                void ReceiptFor(ProtocolCommand cmd, bool applied)
+                void ReceiptFor(ProtocolCommand cmd, bool applied, ulong? committed = null)
                 {
                     var status = applied ? Mahjong.Contracts.ReceiptStatus.Applied : Mahjong.Contracts.ReceiptStatus.Rejected;
                     sink.EmitReceipt(new TableReceiptResolvedEventArgs(
@@ -1540,8 +2086,8 @@ namespace Mahjong.Unity.Tests.PlayMode
                             cmd.Kind, "d", cmd.Payload.Length, true, false, false, null, status, false),
                         new OutboxResolution(applied ? OutboxDisposition.Applied : OutboxDisposition.Rejected, status,
                             applied ? string.Empty : "TEST_REJECTED", new StateVersion(snapshot.StateVersion),
-                            applied ? new StateVersion(snapshot.StateVersion) : (StateVersion?)null,
-                            applied ? new EventSeq(snapshot.EventSeq) : (EventSeq?)null, null, "d", false)));
+                            applied ? new StateVersion(committed ?? snapshot.StateVersion + 1) : (StateVersion?)null,
+                            applied ? new EventSeq(committed ?? snapshot.EventSeq + 1) : (EventSeq?)null, null, "d", false)));
                 }
                 ReceiptFor(sink.Submitted[0], false);
                 snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
@@ -1554,11 +2100,35 @@ namespace Mahjong.Unity.Tests.PlayMode
                 SelectSwap();
                 RaycastAndClick(canvas, action);
                 Assert.AreEqual(2, sink.Submitted.Count, "Rejection allows one new, explicitly selected command.");
-                ReceiptFor(sink.Submitted[1], true);
+                ulong committedVersion = snapshot.StateVersion + 1;
+                if (!receiptAfterView) ReceiptFor(sink.Submitted[1], true, committedVersion);
                 snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
                 snapshot.PrivateView.Cheat.BeamSwap = null;
+                snapshot.PrivateView.ClosedTiles.Remove(0u);
+                snapshot.PrivateView.ClosedTiles.Add(60u);
                 coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, snapshot, null, null, null, null, localWallPositions: positions));
+                if (receiptAfterView)
+                {
+                    Assert.AreEqual(0, v3.ActiveMotionCount, "An eventless projection alone cannot authorize the exchange animation.");
+                    ReceiptFor(sink.Submitted[1], true, committedVersion);
+                }
                 yield return null;
+                Assert.AreEqual(14, v3.ActiveMotionCount, "Two exchange entities and twelve reordered hand entities each own one track.");
+                Assert.AreEqual(-1, v3.GetActiveMotion(0).Face, "The blind incoming entity stays face down in flight.");
+                int started = v3.MotionStartedCount;
+                ReceiptFor(sink.Submitted[1], true, committedVersion);
+                Assert.AreEqual(started, v3.MotionStartedCount, "A duplicate receipt cannot replay the exchange.");
+                var physical = new HashSet<uint>();
+                for (int i = 0; i < v3.ActiveMotionCount; i++) Assert.IsTrue(physical.Add(v3.GetActiveMotion(i).TileId), "Each physical entity has exactly one track.");
+                Assert.IsTrue(v3.IsWallOpen, "The confirmed exchange initially keeps its actual wall target visible.");
+                Assert.IsFalse(v3.transform.Find("V3WallPanel").GetComponent<CanvasGroup>().blocksRaycasts,
+                    "The closing wall cannot intercept the next decision.");
+                var grid = v3.transform.Find("V3WallPanel/V3WallGridMesh").GetComponent<V3WallGridGraphic>();
+                var hiddenIndex = typeof(V3WallGridGraphic).GetField("HiddenIndex", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+                Assert.AreEqual(60, hiddenIndex.GetValue(grid), "The outgoing entity cannot also be drawn in its destination slot.");
+                yield return new WaitForSecondsRealtime(.18f);
+                Assert.IsFalse(v3.IsWallOpen, "The wall closes independently of the 240ms exchange tracks.");
+                Assert.AreEqual(-1, hiddenIndex.GetValue(grid));
                 ExecuteEvents.Execute(action, pointer, ExecuteEvents.pointerClickHandler);
                 Assert.AreEqual(2, sink.Submitted.Count, "A successful offer must not be replayed.");
                 snapshot.StateVersion++; snapshot.EventSeq++; snapshot.Cursor.StreamVersion++; snapshot.Cursor.ProjectionSeq++;
@@ -1792,6 +2362,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             var offer = presenter.LatestView?.Own?.Cheat?.BeamSwap;
             Assert.IsNotNull(offer, "The actual armed draw must deliver an offer.");
             Assert.IsNotNull(presenter.LatestView!.Own!.LocalWallPositions);
+            Assert.IsFalse(offer!.Candidates[0].TileId.HasValue, "The real runtime offer must keep this candidate blind.");
             Assert.IsTrue(v3.IsWallOpen);
             var displayed = (List<uint>)typeof(TablePresenter).GetField("_displayedClosedTiles", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
             int handIndex = displayed.FindIndex(tile => offer!.SelectableHandTileIds.Contains(tile));
@@ -1806,14 +2377,41 @@ namespace Mahjong.Unity.Tests.PlayMode
             CaptureViewportToPng(canvas, 1280, 720, Path.Combine(GetScreenshotDir(), "phase5-real-beam-selection.png"));
             bool applied = false;
             var coordinator = app.Composition.SessionCoordinator!;
+            int starts = v3.MotionStartedCount;
+            bool sawBlindMotion = false;
+            bool blindFaceWasVisible = false;
+            void CaptureBlindTrack()
+            {
+                for (int i = 0; i < v3.ActiveMotionCount; i++)
+                    if (v3.GetActiveMotion(i).Kind == V3MotionKind.BeamIn)
+                    {
+                        sawBlindMotion = true;
+                        blindFaceWasVisible |= v3.GetActiveMotion(i).Face != -1;
+                    }
+            }
             void OnReceipt(object? sender, TableReceiptResolvedEventArgs e)
-            { if (e.Command.Kind == CommandKind.SubmitBeamSwapChoice && e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) applied = true; }
+            {
+                if (e.Command.Kind == CommandKind.SubmitBeamSwapChoice && e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) applied = true;
+                CaptureBlindTrack();
+            }
+            void OnChanged(object? sender, SessionViewState state) => CaptureBlindTrack();
             coordinator.ReceiptResolved += OnReceipt;
+            coordinator.Changed += OnChanged;
             RaycastAndClick(canvas, v3.transform.Find("V3WallPanel/WallConfirm").gameObject);
             deadline = Time.realtimeSinceStartup + 15f;
-            while (Time.realtimeSinceStartup < deadline && (!applied || presenter.LatestView?.Own?.Cheat?.BeamSwap != null)) yield return null;
+            while (Time.realtimeSinceStartup < deadline && (!applied || presenter.LatestView?.Own?.Cheat?.BeamSwap != null || !sawBlindMotion))
+            {
+                CaptureBlindTrack();
+                yield return null;
+            }
             coordinator.ReceiptResolved -= OnReceipt;
+            coordinator.Changed -= OnChanged;
             Assert.IsTrue(applied, "A real applied BeamSwap receipt must arrive.");
+            int beamStage = (int)typeof(TablePresenter).GetField("_beamMotionDiagnostic", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
+            int viewStage = (int)typeof(V3TableView).GetField("_beamStartDiagnostic", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(v3);
+            Assert.IsTrue(sawBlindMotion && v3.MotionStartedCount > starts,
+                "The real blind exchange must start its track; sampled=" + sawBlindMotion + " starts=" + (v3.MotionStartedCount - starts) + " stage=" + beamStage + " view=" + viewStage);
+            Assert.IsFalse(blindFaceWasVisible, "The blind tile stays face down in flight.");
             Assert.IsNull(presenter.LatestView!.Own!.Cheat!.BeamSwap);
             File.WriteAllText(Path.Combine(GetScreenshotDir(), "phase5-real-beam-receipt.txt"), "SubmitBeamSwapChoice: Applied\nOffer cleared by confirmed projection\n");
             CaptureViewportToPng(canvas, 1280, 720, Path.Combine(GetScreenshotDir(), "phase5-real-beam-resolved.png"));
@@ -5289,8 +5887,13 @@ namespace Mahjong.Unity.Tests.PlayMode
 
             float resolvedDeadline = Time.realtimeSinceStartup + 10f;
             bool sleeveResolvedExact = false;
+            bool sleeveDeliveryMotionObserved = false;
             while (Time.realtimeSinceStartup < resolvedDeadline)
             {
+                for (int motionIndex = 0; motionIndex < v3.ActiveMotionCount; motionIndex++)
+                    if (v3.GetActiveMotion(motionIndex).TileId == expectedSwappedDrawTileId &&
+                        (v3.GetActiveMotion(motionIndex).Kind == V3MotionKind.SleeveDraw || v3.GetActiveMotion(motionIndex).Kind == V3MotionKind.SleeveRinshan))
+                        sleeveDeliveryMotionObserved = true;
                 for (int idx = intentCountBeforeSleeve; idx < submittedIntents.Count; idx++)
                 {
                     if (submittedIntents[idx].Kind == Mahjong.Contracts.CommandKind.SubmitSleeveBloomChoice ||
@@ -5314,6 +5917,12 @@ namespace Mahjong.Unity.Tests.PlayMode
                         : curAfter.Own.DrawnTileId == expectedSwappedDrawTileId && curAfter.Own.Cheat.SleeveBloomReservation == null;
                     if (triggerCostExact && noDoubleCharge && postOk)
                     {
+                        if (!sleeveWasOffTurn)
+                        {
+                            int stage = (int)typeof(TablePresenter).GetField("_sleeveMotionDiagnostic", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(presenter);
+                            Assert.IsTrue(sleeveDeliveryMotionObserved, "The confirmed selected entity must have one delivery track; stage=" + stage);
+                            Assert.AreEqual(8, stage, "The track must originate at the sleeve candidate, not the ordinary draw effect.");
+                        }
                         sleeveResolvedExact = true;
                         break;
                     }
@@ -5334,9 +5943,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                 }
                 yield return null;
             }
-            var vTsumoDiag = presenter.LatestView;
-            string tsumoDiag = $"sv={vTsumoDiag?.Identity.StateVersion} phase={vTsumoDiag?.Board.Phase} dec={vTsumoDiag?.Own?.Decision?.DecisionId} drawn={vTsumoDiag?.Own?.DrawnTileId} closed=[{string.Join(",", vTsumoDiag?.Own?.ClosedTiles ?? System.Array.Empty<uint>())}] sleeve=[{string.Join(",", vTsumoDiag?.Own?.SleeveTiles ?? System.Array.Empty<uint>())}] r0=[{string.Join(",", System.Linq.Enumerable.Select(vTsumoDiag?.Seat(0)?.Discards ?? System.Array.Empty<PlayerDiscardState>(), d => d.TileId))}] acts=[{string.Join(",", System.Linq.Enumerable.Select(vTsumoDiag?.Own?.Decision?.Candidates ?? System.Array.Empty<PlayerLegalActionState>(), a => a.Action.ToString()))}] activeActionPanel={GameObject.Find("ActionPanel")?.activeInHierarchy} pending={presenter.InteractionState.Pending != null}";
-            Assert.IsNotNull(tsumoGo, $"Swapping to 16u must yield legal Tsumo in Round 1. {tsumoDiag}");
+            Assert.IsNotNull(tsumoGo, "The confirmed sleeve choice must expose the legal Tsumo action.");
             yield return null;
             Assert.IsTrue(tsumoGo!.GetComponent<Button>().interactable, "TsumoButton must be interactable in Round 1.");
             RaycastAndClick(canvas, tsumoGo);

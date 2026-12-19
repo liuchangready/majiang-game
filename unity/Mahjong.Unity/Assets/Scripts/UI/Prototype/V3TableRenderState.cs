@@ -36,6 +36,8 @@ namespace Mahjong.Unity.UI.Prototype
         public readonly bool Added;
         public readonly int AddedValue;
         public readonly bool AddedMarked;
+        public readonly uint?[] TileIds;
+        public readonly uint? AddedTileId;
         public int Width => Values.Length * 34 + (Called < 0 ? 0 : 10);
 
         public V3Group(
@@ -44,7 +46,9 @@ namespace Mahjong.Unity.UI.Prototype
             bool added = false,
             int addedValue = -1,
             bool[]? marked = null,
-            bool addedMarked = false)
+            bool addedMarked = false,
+            uint?[]? tileIds = null,
+            uint? addedTileId = null)
         {
             Values = values ?? Array.Empty<int>();
             Marked = marked != null && marked.Length == Values.Length
@@ -54,6 +58,8 @@ namespace Mahjong.Unity.UI.Prototype
             Added = added;
             AddedValue = addedValue;
             AddedMarked = addedMarked;
+            TileIds = tileIds != null && tileIds.Length == Values.Length ? tileIds : new uint?[Values.Length];
+            AddedTileId = addedTileId;
         }
     }
 
@@ -69,6 +75,7 @@ namespace Mahjong.Unity.UI.Prototype
         public bool IsDealer;
         public bool IsCurrentTurn;
         public readonly List<int> River = new List<int>();
+        public readonly List<uint?> RiverTileIds = new List<uint?>();
         public readonly List<bool> RiverMarked = new List<bool>();
         public readonly List<V3Group> Groups = new List<V3Group>();
         public readonly List<int> KnownHandSlotFaces = new List<int>(14);
@@ -90,8 +97,11 @@ namespace Mahjong.Unity.UI.Prototype
         public bool Occupied;
         public bool Selectable;
         public bool Marked;
+        public uint? MarkedTileId;
         public bool Selected;
         public int Face = -1;
+        // True only when this face is authorized independently of the mark.
+        public bool FaceIndependentlyVisible;
         public uint? CandidateTileId;
         public string CandidateId = string.Empty;
     }
@@ -106,6 +116,11 @@ namespace Mahjong.Unity.UI.Prototype
         };
 
         public readonly List<int> Hand = new List<int>();
+        // Physical identities are private and follow the displayed hand order.
+        public readonly List<uint> HandTileIds = new List<uint>();
+        public uint? DrawnTileId;
+        // Owner-only mark identities, including marks with no visible position.
+        public readonly HashSet<uint> AuthorizedMarkedIds = new HashSet<uint>();
         public readonly List<bool> HandDisabled = new List<bool>();
         public readonly List<bool> HandMarked = new List<bool>();
         public readonly List<bool> HandPreselected = new List<bool>();
@@ -133,6 +148,7 @@ namespace Mahjong.Unity.UI.Prototype
         public int LatestDiscardSeat = -1;
         public int LatestDiscardIndex = -1;
         public readonly List<int> DoraIndicators = new List<int>(5);
+        public readonly List<uint> DoraIndicatorIds = new List<uint>(5);
         public readonly List<bool> DoraIndicatorsMarked = new List<bool>(5);
         public bool HasLocalWallPositions;
         public int WallSpan;

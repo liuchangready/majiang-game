@@ -32,6 +32,9 @@ namespace Mahjong.Unity.UI.Prototype
         internal V3PublicDrawMotion? PublicDraw;
         internal V3MotionPose? LandingFlash;
         internal float LandingFlashOpacity;
+        internal HashSet<uint>? MarkPulseIds;
+        internal float MarkPulseOpacity;
+        internal float MarkPulseBadgeOpacity = 1f;
         private Vector2 _motionVertexOffset;
 
         private Texture2D? sheet;
@@ -46,6 +49,7 @@ namespace Mahjong.Unity.UI.Prototype
         public int LastSweepQuadCount { get; private set; }
         public int LastDoraSlotCount { get; private set; }
         public int LastMotionTileCount { get; private set; }
+        public int LastMarkPulseCount { get; private set; }
         public int LastHiddenMeldGroupCount { get; private set; }
         public int LastHiddenRiverSlotCount { get; private set; }
         public bool HasSweepMaterial => tileMaterial != null;
@@ -422,7 +426,7 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 foreach (V3MotionTrack track in Motions.Tracks)
                 {
-                    if ((track.Plan.Kind != V3MotionKind.Draw && track.Plan.Kind != V3MotionKind.RinshanDraw && track.Plan.Kind != V3MotionKind.HandReorder) ||
+                    if ((track.Plan.Kind != V3MotionKind.Draw && track.Plan.Kind != V3MotionKind.RinshanDraw && track.Plan.Kind != V3MotionKind.HandReorder && track.Plan.Kind != V3MotionKind.BeamIn && track.Plan.Kind != V3MotionKind.SleeveDraw && track.Plan.Kind != V3MotionKind.SleeveRinshan) ||
                         track.Plan.RiverIndex != slotIndex) continue;
                     V3MotionSample sample = track.Sample(MotionNow);
                     if (!sample.DynamicOwnsTile) break;
@@ -1000,7 +1004,15 @@ namespace Mahjong.Unity.UI.Prototype
                     }
                     else if (isMarked)
                     {
-                        DrawHandMarkOverlay(fa, fb, fc, fd, 1f);
+                        uint? id = overrideTile.HasValue ? Model.DrawnTileId :
+                            key >= 0 && key < Model.HandTileIds.Count ? Model.HandTileIds[key] : (uint?)null;
+                        bool pulsing = id.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(id.Value);
+                        DrawHandMarkOverlay(fa, fb, fc, fd, pulsing ? MarkPulseBadgeOpacity : 1f);
+                        if (pulsing && MarkPulseOpacity > 0f)
+                        {
+                            Outline(fa, fb, fc, fd, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkPulseOpacity), 2f);
+                            LastMarkPulseCount++;
+                        }
                     }
                 }
 
@@ -1245,8 +1257,8 @@ namespace Mahjong.Unity.UI.Prototype
 
         private readonly List<(Vector2 point, bool back)> contour = new List<(Vector2, bool)>(24);
         private readonly List<Vector2> baseline = new List<Vector2>(12);
-        private readonly List<(float x, float y, float w, float h, int tile, bool rotated, bool marked)> panels =
-            new List<(float, float, float, float, int, bool, bool)>(10);
+        private readonly List<(float x, float y, float w, float h, int tile, bool rotated, bool marked, uint? id)> panels =
+            new List<(float, float, float, float, int, bool, bool, uint?)>(10);
 
         // One stepped contour for a complete row. Internal edges never get a side wall.
         private void Pile(
@@ -1262,7 +1274,9 @@ namespace Mahjong.Unity.UI.Prototype
             float uOffset = 0f,
             IList<bool>? markedFlags = null,
             bool addedMarked = false,
-            bool hideAdded = false)
+            bool hideAdded = false,
+            IList<uint?>? tileIds = null,
+            uint? addedTileId = null)
         {
             if (count <= 0) return;
             bool river = row >= 0;
@@ -1294,7 +1308,8 @@ namespace Mahjong.Unity.UI.Prototype
                     contour.Add((new Vector2(u, far), i == 0 || far < contour[contour.Count - 1].point.y ? back : tiles[first + i - 1] < 0));
                 contour.Add((new Vector2(u + width, far), back));
                 baseline.Add(new Vector2(u, end));
-                panels.Add((u, end - depth, width, depth, tiles[tileIdx], turned, tileMarked));
+                uint? tileId = tileIds != null && tileIdx >= 0 && tileIdx < tileIds.Count ? tileIds[tileIdx] : null;
+                panels.Add((u, end - depth, width, depth, tiles[tileIdx], turned, tileMarked, tileId));
                 if (extra && !hideAdded)
                 {
                     // AddedKan fourth tile sits as a distinct upper layer (z < 0 -> above the called tile),
@@ -1341,11 +1356,14 @@ namespace Mahjong.Unity.UI.Prototype
                 Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .05f));
                 Glyph(a, b, c, d, t.tile, t.rotated);
                 if (shiny) SweepQuad(a, b, c, d, rotated: t.rotated);
-                if (t.marked) DrawTileMarkOverlay(a, b, c, d);
+                bool pulsing = t.id.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(t.id.Value);
+                if (t.marked) DrawTileMarkOverlay(a, b, c, d, pulsing ? MarkPulseBadgeOpacity : 1f);
+                if (t.marked && t.id.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(t.id.Value) && MarkPulseOpacity > 0f)
+                { Outline(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkPulseOpacity), 2f); LastMarkPulseCount++; }
                 Outline(a, b, c, d, Seam, .65f);
                 if (hasStackedAdded && t.rotated)
                 {
-                    DrawStackedAddedKanTile(seat, stackedX, stackedY, stackedW, stackedH, thickness, stackedTile, addedMarked);
+                    DrawStackedAddedKanTile(seat, stackedX, stackedY, stackedW, stackedH, thickness, stackedTile, addedMarked, addedTileId);
                     hasStackedAdded = false;
                 }
             }
@@ -1376,25 +1394,18 @@ namespace Mahjong.Unity.UI.Prototype
 
         private void DrawHandMarkOverlay(Vector2 a, Vector2 b, Vector2 c, Vector2 d, float opacity, float detailScale = 1f)
         {
-            Vector2 barC = Vector2.Lerp(b, c, .09f), barD = Vector2.Lerp(a, d, .09f);
-            Quad(a, b, barC, barD, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, .88f * opacity));
-            float inset = 1.5f * detailScale;
-            Outline(a + new Vector2(inset, inset), b + new Vector2(-inset, inset), c + new Vector2(-inset, -inset), d + new Vector2(inset, -inset),
-                new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkAmber.a * opacity), 1.4f * detailScale);
+            Vector2 left = Vector2.Lerp(a, b, .66f);
+            Vector2 bottom = Vector2.Lerp(b, c, .15f);
+            Vector2 bottomLeft = Vector2.Lerp(left, Vector2.Lerp(d, c, .66f), .15f);
+            Quad(left, b, bottom, bottomLeft, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, .88f * opacity));
         }
 
         private void DrawTileMarkOverlay(Vector2 a, Vector2 b, Vector2 c, Vector2 d, float opacity = 1f, float detailScale = 1f)
         {
-            Vector2 center = (a + b + c + d) * 0.25f;
-            Vector2 ia = Vector2.Lerp(center, a, 0.88f);
-            Vector2 ib = Vector2.Lerp(center, b, 0.88f);
-            Vector2 ic = Vector2.Lerp(center, c, 0.88f);
-            Vector2 id = Vector2.Lerp(center, d, 0.88f);
-            Quad(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.22f * opacity));
-            Outline(ia, ib, ic, id, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkAmber.a * opacity), 1.35f * detailScale);
+            DrawHandMarkOverlay(a, b, c, d, opacity, detailScale);
         }
 
-        private void DrawStackedAddedKanTile(int seat, float x, float y, float w, float h, float thickness, int tile, bool marked = false)
+        private void DrawStackedAddedKanTile(int seat, float x, float y, float w, float h, float thickness, int tile, bool marked = false, uint? tileId = null)
         {
             // Upper layer sits cleanly above the ground layer (zTop < 0 == closer to camera / stacked tier),
             // with its bottom edge resting on the z = 0 plane of the called tile below.
@@ -1448,7 +1459,10 @@ namespace Mahjong.Unity.UI.Prototype
             }
             if (marked && tile >= 0)
             {
-                DrawTileMarkOverlay(ta, tb, tc, td);
+                bool pulsing = tileId.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(tileId.Value);
+                DrawTileMarkOverlay(ta, tb, tc, td, pulsing ? MarkPulseBadgeOpacity : 1f);
+                if (tileId.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(tileId.Value) && MarkPulseOpacity > 0f)
+                { Outline(ta, tb, tc, td, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkPulseOpacity), 2f); LastMarkPulseCount++; }
             }
             Outline(ta, tb, tc, td, Seam, .65f);
         }
@@ -1476,7 +1490,7 @@ namespace Mahjong.Unity.UI.Prototype
                     while (local < rowCount && !IsRiverSlotHidden(s, first + local)) local++;
                     float runOffset = RiverRunOffset(uOffset, first, start, seat.Marker);
                     Pile(s, seat.River, first + start, local - start, seat.Marker - first - start - 1,
-                        false, 0, visualRow, -1, runOffset, seat.RiverMarked);
+                        false, 0, visualRow, -1, runOffset, seat.RiverMarked, tileIds: seat.RiverTileIds);
                 }
             }
         }
@@ -1493,7 +1507,7 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (Motions == null) return false;
             foreach (V3MotionTrack track in Motions.Tracks)
-                if ((track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw) && track.Plan.RiverIndex == index) return true;
+                if ((track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.BeamIn || track.Plan.Kind == V3MotionKind.SleeveDraw || track.Plan.Kind == V3MotionKind.SleeveRinshan) && track.Plan.RiverIndex == index) return true;
             return false;
         }
 
@@ -1518,7 +1532,7 @@ namespace Mahjong.Unity.UI.Prototype
                     var m = seat.Groups[i];
                     if (m.Values.Length == 0) continue;
                     if (IsMeldGroupHidden(s, i)) { LastHiddenMeldGroupCount++; continue; }
-                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i));
+                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i), m.TileIds, m.AddedTileId);
                 }
                 return;
             }
@@ -1529,7 +1543,7 @@ namespace Mahjong.Unity.UI.Prototype
                 var m = seat.Groups[i];
                 if (m.Values.Length == 0) continue;
                 if (!IsMeldGroupHidden(s, i))
-                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i));
+                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i), m.TileIds, m.AddedTileId);
                 else LastHiddenMeldGroupCount++;
                 curRight -= m.Width + (s % 2 == 1 ? 27 : 10);
             }
@@ -1615,7 +1629,10 @@ namespace Mahjong.Unity.UI.Prototype
                 Glyph(a, b, c, d, tile);
                 if (tile >= 0 && i < Model.DoraIndicatorsMarked.Count && Model.DoraIndicatorsMarked[i])
                 {
-                    DrawTileMarkOverlay(a, b, c, d);
+                    bool pulsing = i < Model.DoraIndicatorIds.Count && MarkPulseIds != null && MarkPulseIds.Contains(Model.DoraIndicatorIds[i]);
+                    DrawTileMarkOverlay(a, b, c, d, pulsing ? MarkPulseBadgeOpacity : 1f);
+                    if (i < Model.DoraIndicatorIds.Count && MarkPulseIds != null && MarkPulseIds.Contains(Model.DoraIndicatorIds[i]) && MarkPulseOpacity > 0f)
+                    { Outline(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkPulseOpacity), 2f); LastMarkPulseCount++; }
                 }
                 Outline(a, b, c, d, Seam, .65f);
                 LastDoraSlotCount++;
@@ -1633,6 +1650,7 @@ namespace Mahjong.Unity.UI.Prototype
             LastSweepQuadCount = 0;
             LastDoraSlotCount = 0;
             LastMotionTileCount = 0;
+            LastMarkPulseCount = 0;
             LastHiddenMeldGroupCount = 0;
             LastHiddenRiverSlotCount = 0;
             EnsureCanvasShaderChannels();
@@ -1644,7 +1662,7 @@ namespace Mahjong.Unity.UI.Prototype
                 // four confirmed entities remain visible over the closing hand.
                 if (Motions != null) for (int pass = 0; pass < 2; pass++) foreach (V3MotionTrack track in Motions.Tracks)
                 {
-                    bool handReorder = track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw;
+                    bool handReorder = track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.BeamIn || track.Plan.Kind == V3MotionKind.BeamOut || track.Plan.Kind == V3MotionKind.SleeveDraw || track.Plan.Kind == V3MotionKind.SleeveRinshan;
                     if ((pass == 0) != handReorder) continue;
                     V3MotionSample sample = track.Sample(MotionNow);
                     if (!sample.DynamicOwnsTile) continue;
@@ -1699,8 +1717,11 @@ namespace Mahjong.Unity.UI.Prototype
                     if (visibleFace >= 0 && IsShinyTile(visibleFace)) SweepQuad(a, b, c, d, intensity: Mathf.Lerp(1f, .55f, disabledWeight));
                     float handMark = handReorder ? (track.Plan.EndMarked ? 1f : 0f) : track.Plan.StartMarkOpacity(sample.Progress);
                     float riverMark = handReorder ? 0f : track.Plan.EndMarkOpacity(sample.Progress);
-                    if (visibleFace >= 0 && handMark > 0f) DrawHandMarkOverlay(a, b, c, d, handMark, detailScale);
-                    if (visibleFace >= 0 && riverMark > 0f) DrawTileMarkOverlay(a, b, c, d, riverMark, detailScale);
+                    float badgeAlpha = MarkPulseIds != null && MarkPulseIds.Contains(track.Plan.TileId) ? MarkPulseBadgeOpacity : 1f;
+                    if (visibleFace >= 0 && handMark > 0f) DrawHandMarkOverlay(a, b, c, d, handMark * badgeAlpha, detailScale);
+                    if (visibleFace >= 0 && riverMark > 0f) DrawTileMarkOverlay(a, b, c, d, riverMark * badgeAlpha, detailScale);
+                    if (visibleFace >= 0 && track.Plan.EndMarked && MarkPulseIds != null && MarkPulseIds.Contains(track.Plan.TileId) && MarkPulseOpacity > 0f)
+                    { Outline(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkPulseOpacity), 2f); LastMarkPulseCount++; }
                     if (!handReorder && sample.Progress > 0f)
                         Outline(a, b, c, d, new Color(Seam.r, Seam.g, Seam.b, Seam.a * sample.Progress), .65f * detailScale);
                     Line(ta, tb, Color.Lerp(backCap, Seam, .35f) * new Color(1f, 1f, 1f, standing), .8f * detailScale);

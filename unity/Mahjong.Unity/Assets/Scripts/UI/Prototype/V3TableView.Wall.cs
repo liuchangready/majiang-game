@@ -35,8 +35,38 @@ namespace Mahjong.Unity.UI.Prototype
         private bool _wallOfferActive;
         private bool _wallCanConfirm;
         private bool _wallCanKeep;
+        private CanvasGroup? _wallPassiveGroup;
+        private float _wallCloseStart = -1f;
+        private int _motionSiblingBeforeWall = -1;
 
         public bool IsWallOpen => _wallPanel != null && _wallPanel.activeSelf;
+
+        public bool TryCaptureWallSlot(int kind, int index, string candidateId, out V3MotionPose pose)
+        {
+            pose = default;
+            if (!IsWallOpen || _currentState == null || !_currentState.IsPrivateAuthorized || _graphic == null || string.IsNullOrEmpty(candidateId)) return false;
+            V3WallSlot? match = null;
+            foreach (V3WallSlot slot in _currentState.WallSlots)
+                if (slot.Kind == kind && slot.Index == index && slot.Selectable && slot.Occupied &&
+                    string.Equals(slot.CandidateId, candidateId, StringComparison.Ordinal))
+                { if (match != null) return false; match = slot; }
+            if (match == null || (kind == 1 && match.Page != _wallPage)) return false;
+            int buttonIndex = kind == 1 ? match.Column * 4 + match.Row : kind == 2 ? index : kind == 3 ? 14 + index : -1;
+            Button? button = kind == 1 ? (buttonIndex >= 0 && buttonIndex < _wallCellButtons.Length ? _wallCellButtons[buttonIndex] : null) :
+                (buttonIndex >= 0 && buttonIndex < _wallSpecialButtons.Length ? _wallSpecialButtons[buttonIndex] : null);
+            if (button == null || !button.gameObject.activeInHierarchy) return false;
+            Rect rect = _graphic.rectTransform.rect;
+            if (rect.width <= .001f || rect.height <= .001f) return false;
+            var corners = new Vector3[4];
+            ((RectTransform)button.transform).GetWorldCorners(corners);
+            V3MotionPoint Point(int i)
+            {
+                Vector3 p = _graphic.rectTransform.InverseTransformPoint(corners[i]);
+                return new V3MotionPoint((p.x - rect.xMin) * 1080f / rect.width, (rect.yMax - p.y) * 600f / rect.height);
+            }
+            pose = new V3MotionPose(Point(1), Point(2), Point(3), Point(0));
+            return true;
+        }
         public bool HasWallFontCharacters(string text) => _wallPageText != null && _wallPageText.font != null &&
             _wallPageText.font.TryAddCharacters(text, out _);
         public event Action<int, int, string>? WallSlotClicked;
@@ -63,6 +93,7 @@ namespace Mahjong.Unity.UI.Prototype
             PlaceWallRect((RectTransform)panel.transform, new Vector2(.08f, .43f), new Vector2(.92f, .82f));
             panel.GetComponent<Image>().color = new Color(.025f, .08f, .16f, .97f);
             _wallPanel = panel;
+            _wallPassiveGroup = panel.AddComponent<CanvasGroup>();
             var grid = new GameObject("V3WallGridMesh", typeof(RectTransform), typeof(CanvasRenderer), typeof(V3WallGridGraphic));
             grid.transform.SetParent(panel.transform, false);
             Stretch((RectTransform)grid.transform);
@@ -163,20 +194,58 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (_currentState == null || (!_currentState.HasLocalWallPositions && !_currentState.HasWallOffer) || _wallPanel == null) return;
             if (IsWallOpen) { CloseWall(); return; }
+            if (HasActiveMotion) FastForwardMotion();
             CloseOpponentBubble();
             _wallPanel.SetActive(true);
             SyncWall(_currentState);
             WallVisibilityChanged?.Invoke(true);
         }
 
-        public void CloseWall()
+        public void CloseWall() => CloseWallCore(true);
+
+        private void CloseWallCore(bool cancelMotion)
         {
             bool wasOpen = IsWallOpen;
+            bool dismissing = _wallCloseStart >= 0f;
+            _wallCloseStart = -1f;
+            if (_wallPassiveGroup != null) { _wallPassiveGroup.alpha = 1f; _wallPassiveGroup.blocksRaycasts = true; _wallPassiveGroup.interactable = true; }
+            if (_motionSiblingBeforeWall >= 0 && _motionGraphic != null)
+            { _motionGraphic.transform.SetSiblingIndex(_motionSiblingBeforeWall); _motionSiblingBeforeWall = -1; }
+            if (_wallGrid != null) { _wallGrid.HiddenKind = 0; _wallGrid.HiddenIndex = -1; _wallGrid.SetVerticesDirty(); }
             if (_wallPanel != null) _wallPanel.SetActive(false);
             _wallPressedKey = string.Empty;
             _wallActionPressed = string.Empty;
             _wallActionRevision++;
             if (wasOpen) WallVisibilityChanged?.Invoke(false);
+            if (cancelMotion && dismissing && HasActiveMotion) FastForwardMotion();
+        }
+
+        public bool HoldWallForConfirmedExchange()
+        {
+            if (!IsWallOpen || _wallPassiveGroup == null) return false;
+            _wallPassiveGroup.blocksRaycasts = false;
+            _wallPassiveGroup.interactable = false;
+            return true;
+        }
+
+        public void BeginWallDismiss(int kind, int index)
+        {
+            if (!IsWallOpen || _wallPassiveGroup == null) return;
+            if (_wallGrid != null) { _wallGrid.HiddenKind = kind; _wallGrid.HiddenIndex = index; _wallGrid.SetVerticesDirty(); }
+            _wallCloseStart = Time.realtimeSinceStartup;
+            if (_motionGraphic != null)
+            {
+                _motionSiblingBeforeWall = _motionGraphic.transform.GetSiblingIndex();
+                _motionGraphic.transform.SetAsLastSibling();
+            }
+        }
+
+        private void TickWallDismiss()
+        {
+            if (_wallCloseStart < 0f || _wallPassiveGroup == null) return;
+            float t = Mathf.Clamp01((Time.realtimeSinceStartup - _wallCloseStart) / .14f);
+            _wallPassiveGroup.alpha = 1f - t;
+            if (t >= 1f) CloseWallCore(false);
         }
 
         public bool OpenWallAt(int kind, int index)

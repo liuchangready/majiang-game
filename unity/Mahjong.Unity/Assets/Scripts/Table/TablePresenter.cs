@@ -93,6 +93,9 @@ namespace Mahjong.Unity.Table
         private Vector2 _origCancelSleevePos, _origCancelSleeveSize;
         private Vector2 _origSleeveThirdPos, _origSleeveThirdSize;
         private readonly Button?[] _v3SleevePreviewButtons = new Button?[3];
+        private string _sleeveRevealKey = string.Empty;
+        private float _sleeveRevealStart = -1f;
+        private bool _allowSleeveReveal;
         private readonly Image?[] _v3SleevePreviewBg = new Image?[3];
         private readonly Image?[] _v3SleevePreviewFaces = new Image?[3];
         private readonly TextMeshProUGUI?[] _v3SleevePreviewBadges = new TextMeshProUGUI?[3];
@@ -251,6 +254,82 @@ namespace Mahjong.Unity.Table
 
         // Selection buffers
         private readonly List<uint> _tileMarkSelectedTiles = new List<uint>();
+        private sealed class MarkMotionReceipt
+        {
+            public string Request = string.Empty;
+            public PlayerTableIdentity Identity = null!;
+            public ulong ControlEpoch;
+            public readonly HashSet<uint> Tiles = new HashSet<uint>();
+            public readonly HashSet<string> PreviousGroups = new HashSet<string>(StringComparer.Ordinal);
+            public ulong? CommandVersion;
+            public ulong? EventSeq;
+        }
+        private MarkMotionReceipt? _markMotionReceipt;
+        private sealed class CheatFeeReceipt
+        {
+            public string Request = string.Empty;
+            public CommandKind Kind;
+            public PlayerTableIdentity Identity = null!;
+            public ulong ControlEpoch;
+            public long Balance;
+            public readonly HashSet<string> EntryIds = new HashSet<string>(StringComparer.Ordinal);
+            public ulong? CommandVersion;
+            public ulong? EventSeq;
+        }
+        private CheatFeeReceipt? _cheatFeeReceipt;
+        private sealed class BeamMotionReceipt
+        {
+            public string Request = string.Empty;
+            public PlayerTableIdentity Identity = null!;
+            public ulong ControlEpoch;
+            public string OfferId = string.Empty;
+            public string CandidateId = string.Empty;
+            public PlayerBeamSwapSlotKind SlotKind;
+            public uint SlotIndex;
+            public uint Outgoing;
+            public uint? VisibleIncoming;
+            public uint? Drawn;
+            public uint[] Before = Array.Empty<uint>();
+            public V3MotionPose[] BeforePoses = Array.Empty<V3MotionPose>();
+            public bool[] BeforeMarked = Array.Empty<bool>();
+            public bool[] BeforeDisabled = Array.Empty<bool>();
+            public bool Sorted;
+            public Rect ViewRect;
+            public float HandScale;
+            public Vector2 HandOffset;
+            public V3MotionPose WallPose;
+            public V3MotionPose HandPose;
+            public bool Marked;
+            public ulong? CommandVersion;
+            public ulong? EventSeq;
+            public long Deadline = long.MaxValue;
+        }
+        private BeamMotionReceipt? _beamMotionReceipt;
+        private sealed class SleeveMotionReceipt
+        {
+            public string Request = string.Empty;
+            public PlayerTableIdentity Identity = null!;
+            public ulong ControlEpoch;
+            public string OfferId = string.Empty;
+            public uint Turn;
+            public PlayerSleeveBloomDrawKind DrawKind;
+            public uint Selected;
+            public uint? PreviousDrawn;
+            public uint[] Closed = Array.Empty<uint>();
+            public V3MotionPose Source;
+            public Rect ViewRect;
+            public float HandScale;
+            public Vector2 HandOffset;
+            public bool Sorted;
+            public ulong? CommandVersion;
+            public ulong? EventSeq;
+            public long Deadline = long.MaxValue;
+        }
+        private SleeveMotionReceipt? _sleeveMotionReceipt;
+        private int _sleeveMotionDiagnostic;
+        private int _beamMotionDiagnostic;
+        private float _cheatFeeFlashUntil;
+        private Color _cheatFeePreviousColor;
         private uint? _selectedBeamHandTile;
         private PlayerBeamSwapCandidateState? _selectedBeamCandidate;
         private bool _seeThrough;
@@ -371,9 +450,10 @@ namespace Mahjong.Unity.Table
                 {
                     V3MotionMode mode = (V3MotionMode)(((int)_v3TableView.MotionMode + 1) % 3);
                     _v3TableView.SetMotionMode(mode);
+                    ClearCheatFeeFlash();
                     UpdateStatusText(mode == V3MotionMode.Normal ? "动画：正常" : mode == V3MotionMode.Reduced ? "动画：减少动态" : "动画：关闭");
                 }
-                if (Keyboard.current.fKey.wasPressedThisFrame) _v3TableView.FastForwardMotion();
+                if (Keyboard.current.fKey.wasPressedThisFrame) { _v3TableView.FastForwardMotion(); _v3TableView.FinishMarkAnimation(); ClearCheatFeeFlash(); }
             }
             if (UiInputLifecycle.Instance.IsPaused || !UiInputLifecycle.Instance.AcceptingInput)
             {
@@ -388,6 +468,11 @@ namespace Mahjong.Unity.Table
             }
 
             UpdateCountdown();
+            if (_sleeveMotionReceipt != null && _clientClock.MonotonicMilliseconds >= _sleeveMotionReceipt.Deadline) _sleeveMotionReceipt = null;
+            if (_beamMotionReceipt != null && _clientClock.MonotonicMilliseconds >= _beamMotionReceipt.Deadline)
+            { _beamMotionReceipt = null; _v3TableView?.CloseWall(); }
+            UpdateSleeveReveal();
+            if (_cheatFeeFlashUntil > 0f && Time.realtimeSinceStartup >= _cheatFeeFlashUntil) ClearCheatFeeFlash();
             UpdateResponseFades();
             CheckDecisionExpirationTransition();
             UpdateCheatOfferExpirations();
@@ -791,6 +876,12 @@ namespace Mahjong.Unity.Table
 
         private void SuspendAnimationsForLifecycle()
         {
+            _markMotionReceipt = null;
+            _cheatFeeReceipt = null;
+            _beamMotionReceipt = null;
+            _sleeveMotionReceipt = null;
+            ClearCheatFeeFlash();
+            _v3TableView?.CancelMarkPulse();
             _v3TableView?.FastForwardMotion();
             RecordLifecycleFence();
 
@@ -838,7 +929,70 @@ namespace Mahjong.Unity.Table
 
         public void OnReceiptResolved(object? sender, TableReceiptResolvedEventArgs e)
         {
-            if (e == null || e.Command == null || _interactionState.Pending == null) return;
+            if (e == null || e.Command == null) return;
+            if (_sleeveMotionReceipt != null && e.Command.Kind == CommandKind.SubmitSleeveBloomChoice &&
+                string.Equals(_sleeveMotionReceipt.Request, e.Command.RequestId, StringComparison.Ordinal) &&
+                string.Equals(_sleeveMotionReceipt.Identity.ScopeId, e.Command.ScopeId, StringComparison.Ordinal))
+            {
+                if ((e.Resolution.Disposition == OutboxDisposition.Applied || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) &&
+                    !e.Resolution.FromReceiptLookup && e.Resolution.CommandVersion.HasValue && e.Resolution.EventSeq.HasValue)
+                {
+                    _sleeveMotionReceipt.CommandVersion = e.Resolution.CommandVersion.Value.Value;
+                    _sleeveMotionReceipt.EventSeq = e.Resolution.EventSeq.Value.Value;
+                    _sleeveMotionDiagnostic = 2;
+                    TryStartSleeveMotion();
+                }
+                else if (e.Resolution.Disposition == OutboxDisposition.Rejected || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Rejected ||
+                    e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Unknown || e.Resolution.FromReceiptLookup)
+                    _sleeveMotionReceipt = null;
+            }
+            if (_beamMotionReceipt != null && e.Command.Kind == CommandKind.SubmitBeamSwapChoice &&
+                string.Equals(_beamMotionReceipt.Request, e.Command.RequestId, StringComparison.Ordinal) &&
+                string.Equals(_beamMotionReceipt.Identity.ScopeId, e.Command.ScopeId, StringComparison.Ordinal))
+            {
+                if ((e.Resolution.Disposition == OutboxDisposition.Applied || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) &&
+                    !e.Resolution.FromReceiptLookup && e.Resolution.CommandVersion.HasValue && e.Resolution.EventSeq.HasValue)
+                {
+                    _beamMotionReceipt.CommandVersion = e.Resolution.CommandVersion.Value.Value;
+                    _beamMotionReceipt.EventSeq = e.Resolution.EventSeq.Value.Value;
+                    _beamMotionDiagnostic = 2;
+                    TryStartBeamMotion();
+                }
+                else if (e.Resolution.Disposition == OutboxDisposition.Rejected || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Rejected ||
+                    e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Unknown || e.Resolution.FromReceiptLookup)
+                { _beamMotionReceipt = null; _v3TableView?.CloseWall(); }
+            }
+            if (_cheatFeeReceipt != null && e.Command.Kind == _cheatFeeReceipt.Kind &&
+                string.Equals(_cheatFeeReceipt.Request, e.Command.RequestId, StringComparison.Ordinal) &&
+                string.Equals(_cheatFeeReceipt.Identity.ScopeId, e.Command.ScopeId, StringComparison.Ordinal))
+            {
+                if ((e.Resolution.Disposition == OutboxDisposition.Applied || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) &&
+                    !e.Resolution.FromReceiptLookup && e.Resolution.CommandVersion.HasValue && e.Resolution.EventSeq.HasValue)
+                {
+                    _cheatFeeReceipt.CommandVersion = e.Resolution.CommandVersion.Value.Value;
+                    _cheatFeeReceipt.EventSeq = e.Resolution.EventSeq.Value.Value;
+                    TryStartCheatFeeFlash();
+                }
+                else if (e.Resolution.Disposition == OutboxDisposition.Rejected || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Rejected ||
+                    e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Unknown || e.Resolution.FromReceiptLookup)
+                    _cheatFeeReceipt = null;
+            }
+            if (_markMotionReceipt != null && e.Command.Kind == CommandKind.SubmitTileMark &&
+                string.Equals(_markMotionReceipt.Request, e.Command.RequestId, StringComparison.Ordinal) &&
+                string.Equals(_markMotionReceipt.Identity.ScopeId, e.Command.ScopeId, StringComparison.Ordinal))
+            {
+                if ((e.Resolution.Disposition == OutboxDisposition.Applied || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied) &&
+                    !e.Resolution.FromReceiptLookup && e.Resolution.CommandVersion.HasValue && e.Resolution.EventSeq.HasValue)
+                {
+                    _markMotionReceipt.CommandVersion = e.Resolution.CommandVersion.Value.Value;
+                    _markMotionReceipt.EventSeq = e.Resolution.EventSeq.Value.Value;
+                    TryStartMarkMotion();
+                }
+                else if (e.Resolution.Disposition == OutboxDisposition.Rejected || e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Rejected ||
+                    e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Unknown || e.Resolution.FromReceiptLookup)
+                    _markMotionReceipt = null;
+            }
+            if (_interactionState.Pending == null) return;
 
             var pending = _interactionState.Pending;
             var pendingCmd = pending.Intent.Command;
@@ -880,6 +1034,7 @@ namespace Mahjong.Unity.Table
             }
             else if (disposition == OutboxDisposition.Rejected || receiptStatus == Mahjong.Contracts.ReceiptStatus.Rejected)
             {
+                if (_markMotionReceipt != null && string.Equals(_markMotionReceipt.Request, e.Command.RequestId, StringComparison.Ordinal)) _markMotionReceipt = null;
                 ClearSubmittedSleeveLatchIfRequest(pendingCmd.RequestId.Value);
                 _interactionState.ApplyClientOutcome(TablePendingOutcome.Rejected);
                 string reason = FormatRejectionReason(e.Resolution.ReasonCode);
@@ -1125,6 +1280,29 @@ namespace Mahjong.Unity.Table
                 identityChanged ||
                 roundChanged ||
                 authorizationChanged;
+
+            if (isBaselineTransition || authorizationLost)
+            {
+                _markMotionReceipt = null;
+                _cheatFeeReceipt = null;
+                _beamMotionReceipt = null;
+                _sleeveMotionReceipt = null;
+                ClearCheatFeeFlash();
+                _v3TableView?.CancelMarkPulse();
+                _sleeveRevealStart = -1f;
+                foreach (Button? button in _v3SleevePreviewButtons) if (button != null) button.transform.localScale = Vector3.one;
+            }
+            else if (nextView.Own?.Control == null || nextView.Own.Control.ControlledByComputer ||
+                (_latestView?.Own?.Control != null && _latestView.Own.Control.ControlEpoch != nextView.Own.Control.ControlEpoch) ||
+                (_markMotionReceipt != null && nextView.Own.Control.ControlEpoch != _markMotionReceipt.ControlEpoch))
+            {
+                _markMotionReceipt = null;
+                _cheatFeeReceipt = null;
+                _beamMotionReceipt = null;
+                _sleeveMotionReceipt = null;
+                ClearCheatFeeFlash();
+                _v3TableView?.CancelMarkPulse();
+            }
 
             // 3. Animation queue fence: MUST validate animation queue BEFORE mutating interaction state or latestView!
             if (isBaselineTransition)
@@ -1494,21 +1672,28 @@ namespace Mahjong.Unity.Table
             }
 
             bool activeMeldMotion = false;
+            bool activeSleeveMotion = false;
             if (_v3TableView != null)
                 for (int i = 0; i < _v3TableView.ActiveMotionCount; i++)
-                    if (_v3TableView.GetActiveMotion(i).MeldGroup >= 0) { activeMeldMotion = true; break; }
+                {
+                    V3MotionPlan track = _v3TableView.GetActiveMotion(i);
+                    if (track.MeldGroup >= 0) activeMeldMotion = true;
+                    if (track.Kind == V3MotionKind.SleeveDraw || track.Kind == V3MotionKind.SleeveRinshan) activeSleeveMotion = true;
+                }
             bool sameDecision = nextView.Own?.Decision != null && prevView?.Own?.Decision != null &&
                 string.Equals(nextView.Own.Decision.DecisionId, prevView.Own.Decision.DecisionId, StringComparison.Ordinal) &&
                 nextView.Own.Decision.ControlEpoch == prevView.Own.Decision.ControlEpoch;
             // The confirmed call and its immediately available discard decision can
             // arrive in separate projections of the same authoritative state. The
             // latter is not a new game action and must not cancel the call tracks.
-            bool sameStateDecisionArrival = activeMeldMotion && prevView?.Own?.Decision == null && nextView.Own?.Decision != null &&
+            bool sameStateDecisionArrival = (activeMeldMotion || activeSleeveMotion) && prevView?.Own?.Decision == null && nextView.Own?.Decision != null &&
                 prevView != null && prevView.Identity.StateVersion == nextView.Identity.StateVersion &&
                 prevView.Identity.EventSeq == nextView.Identity.EventSeq && SameBindingIdentity(prevView.Identity, nextView.Identity) &&
                 string.Equals(prevView.Identity.RoundId, nextView.Identity.RoundId, StringComparison.Ordinal);
             bool decisionPreemptedMotion = _v3TableView?.HasActiveMotion == true && nextView.Own?.Decision != null &&
-                !(activeMeldMotion && (sameDecision || sameStateDecisionArrival));
+                !(activeMeldMotion && (sameDecision || sameStateDecisionArrival)) &&
+                !(activeSleeveMotion && prevView != null && prevView.Identity.StateVersion == nextView.Identity.StateVersion &&
+                  prevView.Identity.EventSeq == nextView.Identity.EventSeq && (sameDecision || sameStateDecisionArrival));
             if (_v3TableView?.HasActiveMotion == true)
             {
                 if (isBaselineTransition || authorizationLost || decisionPreemptedMotion ||
@@ -1516,7 +1701,10 @@ namespace Mahjong.Unity.Table
                     prevView?.Identity.OwnerEpoch != nextView.Identity.OwnerEpoch ||
                     prevView?.Identity.ConnectionEpoch != nextView.Identity.ConnectionEpoch ||
                     prevView?.Own?.Control?.ControlEpoch != nextView.Own.Control.ControlEpoch)
+                {
+                    if (_sleeveMotionDiagnostic == 8) _sleeveMotionDiagnostic = decisionPreemptedMotion ? 9 : 10;
                     _v3TableView.FastForwardMotion();
+                }
                 else
                 {
                     var activeHand = new List<uint>();
@@ -1528,7 +1716,8 @@ namespace Mahjong.Unity.Table
                     for (int i = 0; i < _v3TableView.ActiveMotionCount; i++)
                     {
                         V3MotionPlan track = _v3TableView.GetActiveMotion(i);
-                        if (track.Kind == V3MotionKind.HandReorder || track.Kind == V3MotionKind.Draw || track.Kind == V3MotionKind.RinshanDraw)
+                        if (track.Kind == V3MotionKind.BeamOut) continue;
+                        if (track.Kind == V3MotionKind.HandReorder || track.Kind == V3MotionKind.Draw || track.Kind == V3MotionKind.RinshanDraw || track.Kind == V3MotionKind.BeamIn || track.Kind == V3MotionKind.SleeveDraw || track.Kind == V3MotionKind.SleeveRinshan)
                         {
                             if (track.RiverIndex >= activeHand.Count || activeHand[track.RiverIndex] != track.TileId)
                             { _v3TableView.FastForwardMotion(); break; }
@@ -1557,6 +1746,7 @@ namespace Mahjong.Unity.Table
             ConfirmedVisibleEvent? visualOpponentDiscard = null;
             V3MotionPose? visualOpponentDrawStart = null;
             ConfirmedVisibleEvent? visualDraw = null;
+            V3MotionPose? reservationSource = null;
             ConfirmedVisibleEvent? visualPublicDraw = null;
             V3MotionPose visualStart = default;
             bool visualMarked = false;
@@ -1646,6 +1836,12 @@ namespace Mahjong.Unity.Table
                     visualOpponentDiscard = V3ConfirmedDiscard.FindOpponent(prevView, nextView, differences);
                 }
             }
+
+            if (visualSource == V3VisualSource.TypedEvents && canUsePrivateTransition && visualDraw != null && prevView != null &&
+                V3ConfirmedDiscard.IsReservedNormalDraw(prevView, nextView, visualDraw) &&
+                _sleeveBloomButton != null && _v3TableView != null &&
+                _v3TableView.TryCapturePrivateCard((RectTransform)_sleeveBloomButton.transform, out V3MotionPose reservedPose))
+                reservationSource = reservedPose;
 
             ConfirmedVisibleEvent? latestDiscard = visualDiscard ?? visualOpponentDiscard;
             if (latestDiscard != null)
@@ -1779,6 +1975,8 @@ namespace Mahjong.Unity.Table
             // Sleeve Bloom offer lifecycle:
             var currentSleeve = nextView.Own?.Cheat?.ImmediateSleeveBloom ?? nextView.Own?.Cheat?.OffTurnSleeveBloom;
             string? newSleeveOfferId = currentSleeve?.OfferId;
+            if (_sleeveMotionReceipt != null && currentSleeve != null &&
+                !string.Equals(_sleeveMotionReceipt.OfferId, currentSleeve.OfferId, StringComparison.Ordinal)) _sleeveMotionReceipt = null;
             bool sleeveOfferExpired = currentSleeve != null && currentSleeve.HasDeadline &&
                 (currentSleeve.Countdown == null || currentSleeve.Countdown.IsExpired(_clientClock.MonotonicMilliseconds));
             bool sleeveOfferInvalidated = authorizationLost ||
@@ -1802,6 +2000,8 @@ namespace Mahjong.Unity.Table
 
             // Beam Swap offer lifecycle:
             var currentBeam = nextView.Own?.Cheat?.BeamSwap;
+            if (_beamMotionReceipt != null && currentBeam != null &&
+                !string.Equals(_beamMotionReceipt.OfferId, currentBeam.OfferId, StringComparison.Ordinal)) _beamMotionReceipt = null;
             string? newBeamOfferId = currentBeam?.OfferId;
             bool beamOfferExpired = currentBeam != null && currentBeam.HasDeadline &&
                 (currentBeam.Countdown == null || currentBeam.Countdown.IsExpired(_clientClock.MonotonicMilliseconds));
@@ -1840,7 +2040,22 @@ namespace Mahjong.Unity.Table
             _latestViewAcceptanceSequence = state.AcceptanceSequence;
             _responseFadeAllowed = !isBaselineTransition && !authorizationLost;
             _responseWasWindow = prevView?.Board.Phase == PlayerGamePhase.ResponseWindow;
+            _allowSleeveReveal = !isBaselineTransition && !authorizationLost && !nextView.Paused &&
+                nextView.Own?.Control != null && !nextView.Own.Control.ControlledByComputer;
             RenderView(nextView);
+            _allowSleeveReveal = false;
+            if (!authorizationLost && !controlEpochChanged && !ownerEpochChanged &&
+                !nextView.Paused && !AnimationsSuspended && IsV3TableActive && _v3TableView != null)
+            {
+                IReadOnlyList<uint> expiringMarks = isBaselineTransition
+                    ? V3ConfirmedMarkExpiry.FindTerminal(nextView)
+                    : V3ConfirmedMarkExpiry.Find(prevView, nextView, false);
+                if (expiringMarks.Count > 0) _v3TableView.BeginConfirmedMarkExpiry(expiringMarks, !isBaselineTransition);
+            }
+            TryStartMarkMotion();
+            TryStartCheatFeeFlash();
+            TryStartBeamMotion();
+            TryStartSleeveMotion();
             _responseFadeAllowed = false;
             _responseWasWindow = false;
             bool kanMotionStarted = false;
@@ -1875,9 +2090,13 @@ namespace Mahjong.Unity.Table
                     visualOpponentDiscard.EventOrdinal, screenSeat, TileFaceMapper.ToV3FaceIndex(visualOpponentDiscard.TileId.Value), visualOpponentDrawStart);
             }
             else if (visualDraw != null && IsV3TableActive && _v3TableView != null)
-                _v3TableView.BeginConfirmedOwnDraw(visualDraw.TileId!.Value, visualDraw.EventSeq,
-                    visualDraw.EventOrdinal, TileFaceMapper.ToV3FaceIndex(visualDraw.TileId.Value),
-                    visualDraw.Kind == ConfirmedVisibleEventKind.RinshanDraw);
+            {
+                uint drawId = visualDraw.TileId!.Value;
+                int drawFace = TileFaceMapper.ToV3FaceIndex(drawId);
+                if (!reservationSource.HasValue || !_v3TableView.BeginConfirmedSleeveDelivery(drawId, visualDraw.EventSeq, drawFace, reservationSource.Value, false))
+                    _v3TableView.BeginConfirmedOwnDraw(drawId, visualDraw.EventSeq, visualDraw.EventOrdinal, drawFace,
+                        visualDraw.Kind == ConfirmedVisibleEventKind.RinshanDraw);
+            }
             else if (visualPublicDraw != null && IsV3TableActive && _v3TableView != null)
                 _v3TableView.BeginConfirmedPublicDraw(PlayerTableV3Mapper.MapAbsoluteSeatToRelative(nextView.Identity.Seat, visualPublicDraw.Seat));
             ConfirmedVisibleEvent? kanRinshan = ownCallRinshan ?? addedCallRinshan;
@@ -2820,6 +3039,7 @@ namespace Mahjong.Unity.Table
                     (armed == PlayerArmedDrawCheatKind.SleeveBloom ? canDisarm : canArmOrSwitch);
                 string sleeveLabel = sleeve != null
                     ? "选择袖牌"
+                    : cheat.SleeveBloomReservation != null ? "袖里已预留"
                     : armed == PlayerArmedDrawCheatKind.SleeveBloom
                         ? (IsV3TableActive ? "藏花(退)" : "已开启袖里藏花(点击取消)")
                         : armed == PlayerArmedDrawCheatKind.BeamSwap
@@ -2876,7 +3096,7 @@ namespace Mahjong.Unity.Table
                 bool canActivateBeam = canUseDrawTrick && !riichi && cheat?.CheatPoints >= 10;
 
                 SetLocalCheatButton(_sleeveBloomButton, visible, sleeve != null || canPreselect || canActivateSleeve,
-                    sleeve != null ? "选择袖牌" : _sleeveBeforeDraw ? "取消袖里藏花" : canPreselect ? (IsV3TableActive ? "待开藏花" : "待开袖里藏花") : (IsV3TableActive ? "袖里(10点)" : "袖里藏花"));
+                    sleeve != null ? "选择袖牌" : cheat?.SleeveBloomReservation != null ? "袖里已预留" : _sleeveBeforeDraw ? "取消袖里藏花" : canPreselect ? (IsV3TableActive ? "待开藏花" : "待开袖里藏花") : (IsV3TableActive ? "袖里(10点)" : "袖里藏花"));
                 SetLocalCheatButton(_beamSwapButton, visible, beam != null || canActivateBeam,
                     beam != null ? "选择替换牌" : (IsV3TableActive ? "偷梁(10点)" : "偷梁换柱"));
             }
@@ -4593,6 +4813,16 @@ namespace Mahjong.Unity.Table
             var outcome = _interactionState.BuildIntent(TableIntentKind.SubmitTileMark, ownerContext);
             if (outcome.Accepted && outcome.Intent != null)
             {
+                var capture = new MarkMotionReceipt
+                {
+                    Request = outcome.Intent.Command.RequestId.Value,
+                    Identity = _latestView.Identity,
+                    ControlEpoch = currentEpoch.Value
+                };
+                foreach (uint id in _tileMarkSelectedTiles) capture.Tiles.Add(id);
+                if (_latestView.Own?.Cheat?.TileMark != null)
+                    foreach (PlayerTileMarkGroupState group in _latestView.Own.Cheat.TileMark.Groups) capture.PreviousGroups.Add(group.GroupId);
+                _markMotionReceipt = capture;
                 SubmitIntentAsync(outcome.Intent);
                 CloseTileMarkDialog();
             }
@@ -4600,6 +4830,165 @@ namespace Mahjong.Unity.Table
             {
                 UpdateStatusText($"落汗无法提交: {FormatRejection(outcome.Code)}");
             }
+        }
+
+        private void TryStartMarkMotion()
+        {
+            MarkMotionReceipt? pending = _markMotionReceipt;
+            PlayerTableViewState? view = _latestView;
+            if (pending == null || !pending.CommandVersion.HasValue || !pending.EventSeq.HasValue || view == null) return;
+            if (!view.Identity.IsPrivateAuthorized || view.Own?.Control == null || view.Own.Control.ControlledByComputer ||
+                view.Own.Control.ControlEpoch != pending.ControlEpoch || !SameBindingIdentity(pending.Identity, view.Identity) ||
+                !string.Equals(pending.Identity.RoundId, view.Identity.RoundId, StringComparison.Ordinal))
+            { _markMotionReceipt = null; return; }
+            if (view.Identity.StateVersion < pending.CommandVersion.Value || view.Identity.EventSeq < pending.EventSeq.Value) return;
+            _markMotionReceipt = null;
+            if (view.Identity.StateVersion != pending.CommandVersion.Value || pending.Tiles.Count != 4) return;
+            var marks = view.Own.Cheat?.TileMark;
+            if (marks == null) return;
+            foreach (PlayerTileMarkGroupState group in marks.Groups)
+            {
+                if (pending.PreviousGroups.Contains(group.GroupId) || group.Tiles.Count != 4) continue;
+                var ids = new HashSet<uint>();
+                foreach (PlayerMarkedTileState tile in group.Tiles) ids.Add(tile.TileId);
+                if (ids.SetEquals(pending.Tiles)) { _v3TableView?.BeginConfirmedMarkPulse(ids.ToArray()); return; }
+            }
+        }
+
+        private void TryStartCheatFeeFlash()
+        {
+            CheatFeeReceipt? pending = _cheatFeeReceipt;
+            PlayerTableViewState? view = _latestView;
+            if (pending == null || !pending.CommandVersion.HasValue || !pending.EventSeq.HasValue || view == null) return;
+            if (!view.Identity.IsPrivateAuthorized || view.Own?.Control == null || view.Own.Control.ControlledByComputer ||
+                view.Own.Control.ControlEpoch != pending.ControlEpoch || !SameBindingIdentity(pending.Identity, view.Identity) ||
+                !string.Equals(pending.Identity.RoundId, view.Identity.RoundId, StringComparison.Ordinal))
+            { _cheatFeeReceipt = null; return; }
+            if (view.Identity.StateVersion < pending.CommandVersion.Value || view.Identity.EventSeq < pending.EventSeq.Value) return;
+            _cheatFeeReceipt = null;
+            if (view.Identity.StateVersion != pending.CommandVersion.Value || view.Own.Cheat == null) return;
+            PlayerCheatLedgerEntryState? entry = null;
+            foreach (PlayerCheatLedgerEntryState item in view.Own.Cheat.Ledger)
+            {
+                if (pending.EntryIds.Contains(item.EntryId)) continue;
+                if (entry != null || string.IsNullOrEmpty(item.EntryId)) return;
+                entry = item;
+            }
+            if (entry == null || entry.Amount >= 0 || entry.BalanceAfter != view.Own.Cheat.CheatPoints) return;
+            try { if (checked(pending.Balance + entry.Amount) != entry.BalanceAfter) return; }
+            catch (OverflowException) { return; }
+            if (!IsV3TableActive || AnimationsSuspended || _v3TableView?.MotionMode != V3MotionMode.Normal || _cheatPointsText == null) return;
+            ClearCheatFeeFlash();
+            _cheatFeePreviousColor = _cheatPointsText.color;
+            _cheatPointsText.color = new Color(1f, .82f, .3f, 1f);
+            _cheatFeeFlashUntil = Time.realtimeSinceStartup + .12f;
+        }
+
+        private void TryStartBeamMotion()
+        {
+            BeamMotionReceipt? pending = _beamMotionReceipt;
+            PlayerTableViewState? view = _latestView;
+            if (pending == null || !pending.CommandVersion.HasValue || !pending.EventSeq.HasValue || view == null) return;
+            _beamMotionDiagnostic = 3;
+            if (!view.Identity.IsPrivateAuthorized || view.Own?.Control == null || view.Own.Control.ControlledByComputer ||
+                view.Own.Control.ControlEpoch != pending.ControlEpoch || !SameBindingIdentity(pending.Identity, view.Identity) ||
+                !string.Equals(pending.Identity.RoundId, view.Identity.RoundId, StringComparison.Ordinal))
+            { _beamMotionReceipt = null; _v3TableView?.CloseWall(); return; }
+            if (view.Identity.StateVersion < pending.CommandVersion.Value || view.Identity.EventSeq < pending.EventSeq.Value) { _beamMotionDiagnostic = 4; return; }
+            _beamMotionReceipt = null;
+            bool started = false;
+            _beamMotionDiagnostic = 5;
+            try
+            {
+            if (_clientClock.MonotonicMilliseconds >= pending.Deadline || view.Identity.StateVersion != pending.CommandVersion.Value || view.Own.Cheat?.BeamSwap != null ||
+                view.Own.DrawnTileId != pending.Drawn || view.Own.LocalWallPositions == null ||
+                !IsV3TableActive || AnimationsSuspended || view.Paused || _v3TableView == null ||
+                IsHandSortEnabled != pending.Sorted || _v3TableView.Graphic == null || _v3TableView.Graphic.rectTransform.rect != pending.ViewRect ||
+                _v3TableView.CurrentState == null || _v3TableView.CurrentState.Skin.scales.Length == 0 || _v3TableView.CurrentState.Skin.offsets.Length == 0 ||
+                _v3TableView.CurrentState.Skin.scales[0] != pending.HandScale ||
+                _v3TableView.CurrentState.Skin.offsets[0] != pending.HandOffset) return;
+            var wall = view.Own.LocalWallPositions;
+            bool targetExists = pending.SlotKind == PlayerBeamSwapSlotKind.Wall
+                ? pending.SlotIndex >= wall.Start && pending.SlotIndex < wall.EndExclusive && wall.OccupiedSlots.Contains(pending.SlotIndex)
+                : pending.SlotKind == PlayerBeamSwapSlotKind.DeadWall
+                    ? pending.SlotIndex < 14 && (pending.SlotIndex >= 4 || pending.SlotIndex >= wall.RinshanPointer) &&
+                      !(pending.SlotIndex >= 4 && pending.SlotIndex % 2 == 0 && (pending.SlotIndex - 4) / 2 < view.Board.DoraIndicators.Count)
+                    : pending.SlotKind == PlayerBeamSwapSlotKind.Replacement && pending.SlotIndex < wall.ReplacementCount && pending.SlotIndex < 4;
+            if (!targetExists) return;
+            _beamMotionDiagnostic = 6;
+            var after = new List<uint>();
+            PlayerTableV3Mapper.BuildDisplayedClosedTiles(view.Own, IsHandSortEnabled, after);
+            var beforeSet = new HashSet<uint>(pending.Before);
+            uint? incoming = null;
+            foreach (uint tile in after)
+                if (!beforeSet.Contains(tile)) { if (incoming.HasValue) return; incoming = tile; }
+            if (!incoming.HasValue || (pending.VisibleIncoming.HasValue && pending.VisibleIncoming != incoming) ||
+                !V3HandTransition.TryPairExchange(pending.Before, after, pending.Outgoing, incoming.Value,
+                    out _, out int incomingSlot, out int[] sources)) return;
+            _beamMotionDiagnostic = 7;
+            int incomingFace = TileFaceMapper.ToV3FaceIndex(incoming.Value);
+            int outgoingFace = TileFaceMapper.ToV3FaceIndex(pending.Outgoing);
+            if (incomingFace < 0 || outgoingFace < 0) return;
+            bool outgoingStillVisible = false;
+            var renderedWall = _v3TableView.CurrentState?.WallSlots;
+            if (renderedWall != null)
+                foreach (V3WallSlot slot in renderedWall)
+                    if (slot.Kind == (int)pending.SlotKind && slot.Index == (int)pending.SlotIndex && slot.Occupied &&
+                        slot.Marked && slot.MarkedTileId == pending.Outgoing && slot.Face == outgoingFace)
+                    { outgoingStillVisible = true; break; }
+            started = _v3TableView.BeginConfirmedBeamSwap(incoming.Value, pending.Outgoing, pending.EventSeq.Value, incomingSlot,
+                incomingFace, outgoingFace, pending.VisibleIncoming.HasValue, pending.WallPose, pending.HandPose, pending.Marked,
+                after, sources, pending.BeforePoses, pending.BeforeMarked, pending.BeforeDisabled, outgoingStillVisible);
+            _beamMotionDiagnostic = started ? 8 : 9;
+            }
+            finally
+            {
+                if (started) _v3TableView?.BeginWallDismiss((int)pending.SlotKind, (int)pending.SlotIndex);
+                else _v3TableView?.CloseWall();
+            }
+        }
+
+        private void TryStartSleeveMotion()
+        {
+            SleeveMotionReceipt? pending = _sleeveMotionReceipt;
+            PlayerTableViewState? view = _latestView;
+            if (pending == null || !pending.CommandVersion.HasValue || !pending.EventSeq.HasValue || view == null) return;
+            _sleeveMotionDiagnostic = 3;
+            if (!view.Identity.IsPrivateAuthorized || view.Own?.Control == null || view.Own.Control.ControlledByComputer ||
+                view.Own.Control.ControlEpoch != pending.ControlEpoch || !SameBindingIdentity(pending.Identity, view.Identity) ||
+                !string.Equals(pending.Identity.RoundId, view.Identity.RoundId, StringComparison.Ordinal))
+            { _sleeveMotionReceipt = null; return; }
+            if (view.Identity.StateVersion < pending.CommandVersion.Value || view.Identity.EventSeq < pending.EventSeq.Value) { _sleeveMotionDiagnostic = 4; return; }
+            _sleeveMotionReceipt = null;
+            if (_clientClock.MonotonicMilliseconds >= pending.Deadline || view.Identity.StateVersion != pending.CommandVersion.Value || view.Own.Cheat?.ImmediateSleeveBloom != null ||
+                view.Own.DrawnTileId != pending.Selected || pending.PreviousDrawn == pending.Selected ||
+                !IsV3TableActive || AnimationsSuspended || view.Paused || _v3TableView == null || _v3TableView.Graphic == null ||
+                _v3TableView.Graphic.rectTransform.rect != pending.ViewRect || IsHandSortEnabled != pending.Sorted ||
+                _v3TableView.CurrentState == null || _v3TableView.CurrentState.Skin.scales.Length == 0 || _v3TableView.CurrentState.Skin.offsets.Length == 0 ||
+                _v3TableView.CurrentState.Skin.scales[0] != pending.HandScale ||
+                _v3TableView.CurrentState.Skin.offsets[0] != pending.HandOffset) { _sleeveMotionDiagnostic = 5; return; }
+            var closed = new List<uint>();
+            PlayerTableV3Mapper.BuildDisplayedClosedTiles(view.Own, IsHandSortEnabled, closed);
+            if (!pending.Closed.SequenceEqual(closed) || closed.Contains(pending.Selected)) { _sleeveMotionDiagnostic = 6; return; }
+            int face = TileFaceMapper.ToV3FaceIndex(pending.Selected);
+            if (face < 0) return;
+            _sleeveMotionDiagnostic = _v3TableView.BeginConfirmedSleeveDelivery(pending.Selected, pending.EventSeq.Value, face,
+                pending.Source, pending.DrawKind == PlayerSleeveBloomDrawKind.Rinshan) ? 8 : 7;
+        }
+
+        private void ClearCheatFeeFlash()
+        {
+            if (_cheatFeeFlashUntil > 0f && _cheatPointsText != null) _cheatPointsText.color = _cheatFeePreviousColor;
+            _cheatFeeFlashUntil = 0f;
+        }
+
+        private long VisualOfferDeadline(bool hasDeadline, PlayerCountdown? countdown)
+        {
+            if (!hasDeadline) return long.MaxValue;
+            long now = _clientClock.MonotonicMilliseconds;
+            if (countdown == null) return now;
+            long remaining = countdown.RemainingMilliseconds(now);
+            return remaining >= long.MaxValue - now ? long.MaxValue : now + remaining;
         }
 
         public void OpenSleeveBloomDialog()
@@ -4683,10 +5072,17 @@ namespace Mahjong.Unity.Table
 
         public void CloseSleeveBloomDialog()
         {
+            _sleeveRevealStart = -1f;
             if (_sleeveBloomDialog != null) _sleeveBloomDialog.SetActive(false);
             for (int i = 0; i < _v3SleevePreviewButtons.Length; i++)
             {
-                if (_v3SleevePreviewButtons[i] != null) _v3SleevePreviewButtons[i]!.interactable = false;
+                if (_v3SleevePreviewButtons[i] != null)
+                {
+                    _v3SleevePreviewButtons[i]!.interactable = false;
+                    _v3SleevePreviewButtons[i]!.transform.localScale = Vector3.one;
+                }
+                if (_v3SleevePreviewFaces[i] != null) { _v3SleevePreviewFaces[i]!.sprite = null; _v3SleevePreviewFaces[i]!.enabled = false; }
+                if (_v3SleevePreviewBadges[i] != null) _v3SleevePreviewBadges[i]!.text = string.Empty;
             }
             _currentSleeveOfferId = null;
         }
@@ -4779,6 +5175,30 @@ namespace Mahjong.Unity.Table
             if (outcome.Accepted && outcome.Intent != null)
             {
                 RecordSubmittedSleeveContext(outcome.Intent.Command.RequestId.Value, sleeve);
+                _sleeveMotionReceipt = null;
+                _sleeveMotionDiagnostic = 0;
+                int selectedIndex = choice == SleeveBloomChoice.First ? 0 : choice == SleeveBloomChoice.Second ? 1 :
+                    choice == SleeveBloomChoice.Third ? 2 : -1;
+                uint? selected = selectedIndex == 0 ? sleeve.FirstTileId : selectedIndex == 1 ? sleeve.SecondTileId :
+                    selectedIndex == 2 ? sleeve.ThirdTileId : null;
+                if (!offTurn && IsV3TableActive && _latestView?.Own?.Control != null && !_latestView.Own.Control.ControlledByComputer &&
+                    _v3TableView != null && selected.HasValue && selectedIndex >= 0 &&
+                    (sleeve.DrawKind == PlayerSleeveBloomDrawKind.Normal || sleeve.DrawKind == PlayerSleeveBloomDrawKind.Rinshan) &&
+                    _v3SleevePreviewButtons[selectedIndex] != null && _v3TableView.Graphic != null && _v3TableView.CurrentState != null &&
+                    _v3TableView.CurrentState.Skin.scales.Length > 0 && _v3TableView.CurrentState.Skin.offsets.Length > 0 &&
+                    _v3TableView.TryCapturePrivateCard((RectTransform)_v3SleevePreviewButtons[selectedIndex]!.transform, out V3MotionPose source))
+                {
+                    var closed = new List<uint>();
+                    PlayerTableV3Mapper.BuildDisplayedClosedTiles(_latestView.Own, IsHandSortEnabled, closed);
+                    _sleeveMotionReceipt = new SleeveMotionReceipt { Request = outcome.Intent.Command.RequestId.Value,
+                        Identity = _latestView.Identity, ControlEpoch = _latestView.Own.Control.ControlEpoch,
+                        OfferId = sleeve.OfferId, Turn = sleeve.CreatedTurnNumber, DrawKind = sleeve.DrawKind,
+                        Selected = selected.Value, PreviousDrawn = _latestView.Own.DrawnTileId, Closed = closed.ToArray(), Source = source,
+                        ViewRect = _v3TableView.Graphic.rectTransform.rect, Sorted = IsHandSortEnabled,
+                        HandScale = _v3TableView.CurrentState.Skin.scales[0], HandOffset = _v3TableView.CurrentState.Skin.offsets[0],
+                        Deadline = VisualOfferDeadline(sleeve.HasDeadline, sleeve.Countdown) };
+                    _sleeveMotionDiagnostic = 1;
+                }
                 SubmitIntentAsync(outcome.Intent);
                 CloseSleeveBloomDialog();
             }
@@ -5247,6 +5667,7 @@ namespace Mahjong.Unity.Table
 
         private void OnV3WallVisibilityChanged(bool open)
         {
+            if (!open) _beamMotionReceipt = null;
             if (open == _wallTextSuppressed) return;
             _wallTextSuppressed = open;
             if (open)
@@ -5329,8 +5750,54 @@ namespace Mahjong.Unity.Table
             var outcome = _interactionState.BuildIntent(TableIntentKind.SubmitBeamSwapChoice, ownerContext);
             if (outcome.Accepted && outcome.Intent != null)
             {
+                _beamMotionReceipt = null;
+                _beamMotionDiagnostic = 0;
+                // A newly confirmed choice preempts any older draw or discard animation.
+                // Do this while the wall is still interactive; after it is held for the
+                // receipt, FastForwardMotion would correctly close that passive wall.
+                if (_v3TableView?.HasActiveMotion == true) _v3TableView.FastForwardMotion();
+                if (IsV3TableActive && _v3TableView != null && _latestView.Own?.Control != null &&
+                    !_latestView.Own.Control.ControlledByComputer && !string.IsNullOrEmpty(_selectedBeamCandidate.CandidateId))
+                {
+                    var before = new List<uint>();
+                    PlayerTableV3Mapper.BuildDisplayedClosedTiles(_latestView.Own, IsHandSortEnabled, before);
+                    int slot = before.IndexOf(_selectedBeamHandTile.Value);
+                    var poses = new V3MotionPose[before.Count];
+                    var marks = new bool[before.Count];
+                    var disabled = new bool[before.Count];
+                    bool captured = true;
+                    for (int i = 0; i < before.Count; i++)
+                        if (!_v3TableView.TryCaptureOwnSlot(i, out poses[i], out marks[i], out disabled[i])) { captured = false; break; }
+                    if (slot >= 0 && captured && _v3TableView.Graphic != null && _v3TableView.CurrentState != null &&
+                        _v3TableView.CurrentState.Skin.scales.Length > 0 && _v3TableView.CurrentState.Skin.offsets.Length > 0 &&
+                        _v3TableView.TryCaptureWallSlot((int)_selectedBeamCandidate.SlotKind, (int)_selectedBeamCandidate.SlotIndex,
+                            _selectedBeamCandidate.CandidateId, out V3MotionPose wallPose))
+                    {
+                        _beamMotionReceipt = new BeamMotionReceipt { Request = outcome.Intent.Command.RequestId.Value,
+                            Identity = _latestView.Identity, ControlEpoch = _latestView.Own.Control.ControlEpoch,
+                            OfferId = currentBeam.OfferId, CandidateId = _selectedBeamCandidate.CandidateId,
+                            SlotKind = _selectedBeamCandidate.SlotKind, SlotIndex = _selectedBeamCandidate.SlotIndex,
+                            Outgoing = _selectedBeamHandTile.Value, VisibleIncoming = _selectedBeamCandidate.TileId,
+                            Drawn = _latestView.Own.DrawnTileId, Before = before.ToArray(), HandPose = poses[slot],
+                            BeforePoses = poses, BeforeMarked = marks, BeforeDisabled = disabled, Sorted = IsHandSortEnabled,
+                            ViewRect = _v3TableView.Graphic.rectTransform.rect,
+                            HandScale = _v3TableView.CurrentState.Skin.scales[0], HandOffset = _v3TableView.CurrentState.Skin.offsets[0],
+                            WallPose = wallPose, Marked = marks[slot], Deadline = VisualOfferDeadline(currentBeam.HasDeadline, currentBeam.Countdown) };
+                        _beamMotionDiagnostic = 1;
+                    }
+                }
+                bool holdingWall = _beamMotionReceipt != null && _v3TableView?.HoldWallForConfirmedExchange() == true;
+                if (holdingWall)
+                {
+                    _v3BeamActive = false;
+                    _currentBeamOfferId = null;
+                    _selectedBeamHandTile = null;
+                    _selectedBeamCandidate = null;
+                    _v3TableView!.SetWallOfferStatus(false, string.Empty, false, false);
+                    RenderOwnHand(_latestView);
+                }
+                else CloseBeamSwapDialog();
                 SubmitIntentAsync(outcome.Intent);
-                CloseBeamSwapDialog();
             }
             else
             {
@@ -5588,6 +6055,20 @@ namespace Mahjong.Unity.Table
             }
 
             var command = intent.Command;
+            if (IsV3TableActive && _latestView.Identity.IsPrivateAuthorized && _latestView.Own?.Control != null &&
+                !_latestView.Own.Control.ControlledByComputer && _latestView.Own.Cheat != null &&
+                (command.Kind == CommandKind.SubmitTileMark || command.Kind == CommandKind.SubmitSleeveBloom ||
+                 command.Kind == CommandKind.SubmitSleeveBloomChoice || command.Kind == CommandKind.SubmitSleeveBloomOffTurn ||
+                 command.Kind == CommandKind.SubmitSleeveBloomOffTurnChoice || command.Kind == CommandKind.SubmitBeamSwap ||
+                 command.Kind == CommandKind.SubmitBeamSwapChoice || command.Kind == CommandKind.ArmDrawCheat ||
+                 (command.Kind == CommandKind.SubmitAction && _interactionState.Selection.Action?.Action == PlayerActionKind.DrawTile &&
+                  _latestView.Own.Cheat.ArmedCheatKind != PlayerArmedDrawCheatKind.None)))
+            {
+                var fee = new CheatFeeReceipt { Request = initialRequestId, Kind = command.Kind, Identity = _latestView.Identity,
+                    ControlEpoch = _latestView.Own.Control.ControlEpoch, Balance = _latestView.Own.Cheat.CheatPoints };
+                foreach (PlayerCheatLedgerEntryState entry in _latestView.Own.Cheat.Ledger) fee.EntryIds.Add(entry.EntryId);
+                _cheatFeeReceipt = fee;
+            }
             UpdateStatusText($"已提交: {opName} (等待权威确认)...");
             RefreshInteractionUi(_latestView);
             IntentSubmitted?.Invoke(intent);
@@ -5664,6 +6145,7 @@ namespace Mahjong.Unity.Table
             }
 
             ClearSubmittedSleeveLatchIfRequest(abandonedRequestId);
+            ClearPendingCheatVisual(abandonedRequestId);
             _interactionState.ApplyClientOutcome(TablePendingOutcome.Abandoned);
             UpdateStatusText(status);
             if (_latestView != null)
@@ -5680,11 +6162,21 @@ namespace Mahjong.Unity.Table
             }
 
             _interactionState.MarkDeliveryUnknown();
+            ClearPendingCheatVisual(requestId);
             UpdateStatusText(status);
             if (_latestView != null)
             {
                 RefreshInteractionUi(_latestView);
             }
+        }
+
+        private void ClearPendingCheatVisual(string requestId)
+        {
+            if (_beamMotionReceipt != null && string.Equals(_beamMotionReceipt.Request, requestId, StringComparison.Ordinal))
+            { _beamMotionReceipt = null; _v3TableView?.CloseWall(); }
+            if (_sleeveMotionReceipt != null && string.Equals(_sleeveMotionReceipt.Request, requestId, StringComparison.Ordinal)) _sleeveMotionReceipt = null;
+            if (_cheatFeeReceipt != null && string.Equals(_cheatFeeReceipt.Request, requestId, StringComparison.Ordinal)) _cheatFeeReceipt = null;
+            if (_markMotionReceipt != null && string.Equals(_markMotionReceipt.Request, requestId, StringComparison.Ordinal)) _markMotionReceipt = null;
         }
 
         private TableCommandOwnerContext? BuildOwnerContext()
@@ -5937,7 +6429,7 @@ namespace Mahjong.Unity.Table
             _v3TableView?.SetWallOfferStatus(false, string.Empty, false, false);
             _v3TableView?.CloseWall();
             if (_tileMarkDialog != null) _tileMarkDialog.SetActive(false);
-            if (_sleeveBloomDialog != null) _sleeveBloomDialog.SetActive(false);
+            CloseSleeveBloomDialog();
             if (_beamSwapDialog != null) _beamSwapDialog.SetActive(false);
             if (_preparationDialog != null) _preparationDialog.SetActive(false);
             if (_candidateSelectionPanel != null) _candidateSelectionPanel.SetActive(false);
@@ -5947,6 +6439,14 @@ namespace Mahjong.Unity.Table
 
         public void ScrubPrivateDisplay()
         {
+            _sleeveRevealKey = string.Empty;
+            CloseSleeveBloomDialog();
+            _markMotionReceipt = null;
+            _cheatFeeReceipt = null;
+            _beamMotionReceipt = null;
+            _sleeveMotionReceipt = null;
+            ClearCheatFeeFlash();
+            _v3TableView?.CancelMarkPulse();
             _displayedClosedTiles.Clear();
             if (_handTileButtons != null)
             {
@@ -6639,6 +7139,16 @@ namespace Mahjong.Unity.Table
         private void UpdateV3SleevePreviewCards(PlayerSleeveBloomState sleeve)
         {
             EnsureV3SleevePreviewCards();
+            PlayerTableIdentity? identity = _latestView?.Identity;
+            string revealKey = identity == null ? string.Empty : string.Join("|", identity.Generation, identity.SessionId, identity.RoomId,
+                identity.RoundId, identity.Seat, identity.ConnectionEpoch, identity.OwnerEpoch, identity.BindingEpoch,
+                _latestView?.Own?.Control?.ControlEpoch, sleeve.OfferId, sleeve.CreatedTurnNumber);
+            if (!string.Equals(_sleeveRevealKey, revealKey, StringComparison.Ordinal))
+            {
+                _sleeveRevealKey = revealKey;
+                _sleeveRevealStart = _allowSleeveReveal && _v3TableView?.MotionMode == V3MotionMode.Normal && !AnimationsSuspended
+                    ? Time.realtimeSinceStartup : -1f;
+            }
             bool hasThird = sleeve.ThirdTileId.HasValue;
             bool canOperate = CanOperateSleeveOffer(sleeve);
             uint?[] ids = { sleeve.FirstTileId, sleeve.SecondTileId, sleeve.ThirdTileId };
@@ -6665,6 +7175,7 @@ namespace Mahjong.Unity.Table
                 float x = hasThird ? (-148f + i * 148f) : (i == 0 ? -96f : 96f);
                 SetRect(card.rectTransform, new Vector2(x, 16f), new Vector2(56f, 64f));
                 card.gameObject.SetActive(true);
+                card.transform.localScale = _sleeveRevealStart >= 0f ? Vector3.one * .65f : Vector3.one;
                 card.color = canOperate
                     ? new Color(0.98f, 0.96f, 0.91f, 1f)
                     : new Color(0.70f, 0.72f, 0.74f, 0.85f);
@@ -6683,6 +7194,20 @@ namespace Mahjong.Unity.Table
                     badge.text = tags[i];
                 }
             }
+        }
+
+        private void UpdateSleeveReveal()
+        {
+            if (_sleeveRevealStart < 0f) return;
+            if (_sleeveBloomDialog == null || !_sleeveBloomDialog.activeInHierarchy || AnimationsSuspended ||
+                _v3TableView?.MotionMode != V3MotionMode.Normal || _latestView?.Identity.IsPrivateAuthorized != true ||
+                _latestView.Own?.Control == null || _latestView.Own.Control.ControlledByComputer)
+            { _sleeveRevealStart = -1f; }
+            float t = _sleeveRevealStart < 0f ? 1f : Mathf.Clamp01((Time.realtimeSinceStartup - _sleeveRevealStart) / .13f);
+            float scale = .65f + .35f * (t * t * (3f - 2f * t));
+            foreach (Button? button in _v3SleevePreviewButtons)
+                if (button != null) button.transform.localScale = Vector3.one * scale;
+            if (t >= 1f) _sleeveRevealStart = -1f;
         }
 
         private static void ConfigureBannerTypography(TextMeshProUGUI? label, bool compact, float minSize = 11f, float maxSize = 16f)

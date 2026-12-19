@@ -129,13 +129,17 @@ namespace Mahjong.Unity.App
         private readonly LocalPlayerCheatScenarioKind _localScenario;
         private readonly TimeSpan _leaseDuration;
         private readonly C04RawFrameCapture? _capture;
+        private readonly bool _revealLocalWallPositions;
+        private readonly ILocalOrdinaryPolicy? _ordinaryPolicyForTest;
 
         public C04PlayerCheatChannelFactory(
             UnityAppPaths paths,
             C04PlayerCheatScenario scenario,
             string? ownerInstanceId = null,
             TimeSpan? leaseDuration = null,
-            C04RawFrameCapture? capture = null)
+            C04RawFrameCapture? capture = null,
+            bool revealLocalWallPositions = false,
+            ILocalOrdinaryPolicy? ordinaryPolicyForTest = null)
         {
             if (paths == null) throw new ArgumentNullException(nameof(paths));
             if (!Enum.IsDefined(typeof(C04PlayerCheatScenario), scenario))
@@ -152,6 +156,8 @@ namespace Mahjong.Unity.App
             _localScenario = (LocalPlayerCheatScenarioKind)(int)scenario;
             _leaseDuration = leaseDuration ?? TimeSpan.FromMinutes(10);
             _capture = capture;
+            _revealLocalWallPositions = revealLocalWallPositions;
+            _ordinaryPolicyForTest = ordinaryPolicyForTest;
         }
 
         public C04PlayerCheatScenario Scenario => _scenario;
@@ -205,11 +211,14 @@ namespace Mahjong.Unity.App
 
         public LocalTableHostOptions CreateOptions()
         {
-            return LocalPlayerCheatScenario.CreateOptions(
+            LocalTableHostOptions options = LocalPlayerCheatScenario.CreateOptions(
                 _saveDirectory,
                 _roomId,
                 _localScenario,
                 _ownerInstanceId);
+            options.RevealLocalWallPositions = _revealLocalWallPositions;
+            if (_ordinaryPolicyForTest != null) options.Ai.OrdinaryPolicy = _ordinaryPolicyForTest;
+            return options;
         }
 
         public Task<ITableChannel> CreateAsync(
@@ -247,7 +256,7 @@ namespace Mahjong.Unity.App
             return new C04PlayerCheatTicketChannel(channel, ticket, _capture);
         }
 
-        private sealed class C04PlayerCheatTicketChannel : ITableChannel, ILocalTableTicketSource
+        private sealed class C04PlayerCheatTicketChannel : ITableChannel, ILocalTableTicketSource, ILocalWallPositionSource
         {
             private readonly ITableChannel _inner;
             private readonly C04RawFrameCapture? _capture;
@@ -265,6 +274,17 @@ namespace Mahjong.Unity.App
             public string SessionTicket { get; }
 
             public bool IsOpen => _inner.IsOpen;
+
+            public bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+                ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq,
+                out Mahjong.Contracts.LocalWallPositionView? positions)
+            {
+                if (_inner is ILocalWallPositionSource source)
+                    return source.TryGetLocalWallPositions(sessionId, roundId, seat, bindingEpoch,
+                        stateVersion, eventSeq, streamVersion, projectionSeq, out positions);
+                positions = null;
+                return false;
+            }
 
             public Task OpenAsync(TableChannelConnectRequest request, CancellationToken cancellationToken) =>
                 _inner.OpenAsync(request, cancellationToken);

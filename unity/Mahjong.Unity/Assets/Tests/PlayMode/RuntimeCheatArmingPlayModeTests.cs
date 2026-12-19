@@ -66,24 +66,37 @@ namespace Mahjong.Unity.Tests.PlayMode
                 Assert.IsNull(cheat.ImmediateSleeveBloom, "Dealer initial hand must not trigger armed cheat.");
                 Assert.IsNull(cheat.BeamSwap, "Dealer initial hand must not trigger beam swap.");
                 Assert.IsNotNull(initial.Own.Decision!.Countdown, "4s+20s turn countdown must be active.");
+                var feeField = typeof(TablePresenter).GetField("_cheatFeeFlashUntil", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                var feeText = (TMPro.TextMeshProUGUI)typeof(TablePresenter).GetField("_cheatPointsText", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
+                Color feeBase = feeText.color;
+                int initialLedgerCount = cheat.Ledger.Count;
+                void AssertFreeArm()
+                {
+                    Assert.AreEqual(initialLedgerCount, presenter.LatestView!.Own!.Cheat!.Ledger.Count);
+                    Assert.LessOrEqual((float)feeField.GetValue(presenter), Time.realtimeSinceStartup, "Free arming must not flash as a debit.");
+                    Assert.AreEqual(feeBase, feeText.color);
+                }
 
                 // Arm SleeveBloom via real button
                 ClickButton(presenter, "SleeveBloomButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.SleeveBloom && presenter.InteractionState.Pending == null, 15f, "arm-sleeve");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.SleeveBloom, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
                 Assert.AreEqual(120, presenter.LatestView.Own.Cheat.CheatPoints, "Arming must be free before draw.");
+                AssertFreeArm();
 
                 // Free switch to BeamSwap
                 ClickButton(presenter, "BeamSwapButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap && presenter.InteractionState.Pending == null, 15f, "switch-beam");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.BeamSwap, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
                 Assert.AreEqual(120, presenter.LatestView.Own.Cheat.CheatPoints, "Switching arming must be free.");
+                AssertFreeArm();
 
                 // Free cancel by clicking BeamSwap again
                 ClickButton(presenter, "BeamSwapButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.None && presenter.InteractionState.Pending == null, 15f, "cancel-beam");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.None, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
                 Assert.AreEqual(120, presenter.LatestView.Own.Cheat.CheatPoints, "Cancelling arming must be free.");
+                AssertFreeArm();
 
                 yield return CleanupActive();
             }
