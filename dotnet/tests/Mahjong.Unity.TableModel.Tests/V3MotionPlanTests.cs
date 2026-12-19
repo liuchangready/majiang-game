@@ -7,6 +7,45 @@ namespace Mahjong.Unity.TableModel.Tests
     public sealed class V3HandTransitionTests
     {
         [Fact]
+        public void ClosedKanPairsAllFourEntitiesAndRejectsDuplicates()
+        {
+            Assert.True(V3HandTransition.TryPairClosedKan(new uint[] { 0, 16, 17, 18, 19, 4 },
+                new uint[] { 4, 0 }, new uint[] { 19, 16, 18, 17 }, out int[] group, out int[] remaining));
+            Assert.Equal(new[] { 4, 1, 3, 2 }, group);
+            Assert.Equal(new[] { 5, 0 }, remaining);
+            Assert.False(V3HandTransition.TryPairClosedKan(new uint[] { 0, 16, 17, 18, 19, 4 },
+                new uint[] { 4, 0 }, new uint[] { 19, 16, 18, 18 }, out group, out remaining));
+            Assert.Empty(group); Assert.Empty(remaining);
+        }
+
+        [Fact]
+        public void OpenCallPairsPhysicalTilesAndRetainsDisplayOrder()
+        {
+            Assert.True(V3HandTransition.TryPairOpenCall(
+                new uint[] { 0, 16, 17, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 },
+                new uint[] { 12, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11 },
+                new uint[] { 17, 18, 16 }, 18, out int[] group, out int[] remaining));
+            Assert.Equal(new[] { 2, -1, 1 }, group);
+            Assert.Equal(new[] { 12, 0, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, remaining);
+            Assert.True(V3HandTransition.TryPairOpenCall(new uint[] { 20, 21, 22, 9 },
+                new uint[] { 9 }, new uint[] { 20, 21, 23, 22 }, 23, out group, out remaining));
+            Assert.Equal(new[] { 0, 1, -1, 2 }, group);
+        }
+
+        [Fact]
+        public void OpenCallRejectsAmbiguousAndNonconservingInputsWithoutPartialResults()
+        {
+            uint[] before = { 1, 2, 3, 4 };
+            uint[] after = { 3, 4 };
+            Assert.False(V3HandTransition.TryPairOpenCall(before, after, new uint[] { 1, 1, 5 }, 5, out int[] group, out int[] remaining));
+            Assert.Empty(group); Assert.Empty(remaining);
+            Assert.False(V3HandTransition.TryPairOpenCall(before, after, new uint[] { 1, 2, 6 }, 5, out _, out _));
+            Assert.False(V3HandTransition.TryPairOpenCall(before, new uint[] { 3, 3 }, new uint[] { 1, 2, 5 }, 5, out _, out _));
+            Assert.False(V3HandTransition.TryPairOpenCall(before, after, new uint[] { 1, 2, 5 }, 1, out _, out _));
+            Assert.False(V3HandTransition.TryPairOpenCall(before, after, new uint[] { 1, 2, 136 }, 136, out _, out _));
+        }
+
+        [Fact]
         public void PairsPhysicalEntitiesAcrossInsertionAndPostMeldGap()
         {
             Assert.True(V3HandTransition.TryPair(new uint[] { 16, 17, 20, 52 },
@@ -44,6 +83,17 @@ namespace Mahjong.Unity.TableModel.Tests
     }
     public sealed class V3MotionPlanTests
     {
+        [Fact]
+        public void SidewaysGlyphTurnsOnlyDuringTheConfirmedFlightTail()
+        {
+            var plan = new V3MotionPlan(4, 0, 1, 0, Pose(0), Pose(10), endSideways: true);
+            Assert.True(plan.EndSideways);
+            Assert.Equal(0f, plan.GlyphTurn(.35f));
+            Assert.InRange(plan.GlyphTurn(.675f), .499f, .501f);
+            Assert.Equal(1f, plan.GlyphTurn(1f));
+            Assert.False(plan.Sample(180).DynamicOwnsTile);
+        }
+
         [Fact]
         public void SelectionRetargetsFromTheVisiblePositionAndSettlesOnCancellation()
         {

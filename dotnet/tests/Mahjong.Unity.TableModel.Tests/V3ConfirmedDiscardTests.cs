@@ -125,6 +125,13 @@ namespace Mahjong.Unity.TableModel.Tests
             var evt = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.TileDrawn,
                 ConfirmedEventVisibility.Private, 0, 0, 13);
             Assert.Same(evt, V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { evt }));
+            var rinshan = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.RinshanDraw,
+                ConfirmedEventVisibility.Private, 0, 0, 13);
+            Assert.Same(rinshan, V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { rinshan }));
+            Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { evt, rinshan }));
+            var wrongRinshan = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.RinshanDraw,
+                ConfirmedEventVisibility.Private, 0, 0, 14);
+            Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { wrongRinshan }));
             Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { evt, evt }));
             var other = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.TileDrawn,
                 ConfirmedEventVisibility.Private, 1, 0, 13);

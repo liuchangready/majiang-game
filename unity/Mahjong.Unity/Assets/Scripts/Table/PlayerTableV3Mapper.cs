@@ -525,7 +525,7 @@ namespace Mahjong.Unity.Table
             bool activeTurnAllowed,
             IReadOnlyList<bool?>? publicSeatSplitDrawOverrides)
         {
-            if (handCount <= 0 || handCount % 3 != 2) return false;
+            if (handCount <= 0) return false;
 
             if (absSeat == ownSeat && view.Identity.IsPrivateAuthorized && view.Own != null)
             {
@@ -550,32 +550,10 @@ namespace Mahjong.Unity.Table
                 return publicSeatSplitDrawOverrides[absSeat]!.Value;
             }
 
-            // Without confirmed action history (e.g., cold recovery / single snapshot), never guess hidden state:
-            // - A preceding discard still present on the board indicates a normal draw occurred after that discard.
-            // - The dealer's initial 14-tile hand before any discard or meld has an active drawn/extra tile.
-            // - After a chi/pon call removes LastDiscard (LastDiscard == null with existing melds), stay conservative (false).
-            if (board.LastDiscard != null)
-            {
-                return true;
-            }
-
-            if (absSeat == board.DealerSeat && seatState.Melds.Count == 0 && AllSeatsHaveNoDiscardsOrMelds(view))
-            {
-                return true;
-            }
-
+            // A retained discard and the number of concealed tiles do not prove
+            // a draw: the current player may have just called. A cold baseline
+            // without an authorized draw fact therefore remains contiguous.
             return false;
-        }
-
-        private static bool AllSeatsHaveNoDiscardsOrMelds(PlayerTableViewState view)
-        {
-            for (int i = 0; i < 4; i++)
-            {
-                PlayerSeatState? s = view.Seat(i);
-                if (s == null || !s.HasPublicData) continue;
-                if (s.Discards.Count > 0 || s.Melds.Count > 0) return false;
-            }
-            return true;
         }
 
         private static int ResolveRelativeMeldSource(int callerSeat, int fromSeat)

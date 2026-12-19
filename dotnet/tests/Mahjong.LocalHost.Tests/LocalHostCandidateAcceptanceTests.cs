@@ -740,6 +740,12 @@ namespace Mahjong.LocalHost.Tests
                     decisionId: new DecisionId(kanDecision.DecisionId),
                     controlEpoch: new ControlEpoch(kanDecision.ControlEpoch));
 
+                var kanBatch = new TaskCompletionSource<TableSnapshotChangedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+                session.SnapshotChanged += (_, e) =>
+                {
+                    if (e.VisibleEvents.Any(v => v.Type == ProtocolEventType.KanDeclared && v.Seat == 0) &&
+                        e.VisibleEvents.Any(v => v.Type == ProtocolEventType.RinshanDraw && v.Seat == 0)) kanBatch.TrySetResult(e);
+                };
                 CommandSubmission kanSub = await session.SubmitAsync(kanCommand, pumpCts.Token);
                 Assert.True(kanSub.Sent);
 
@@ -747,6 +753,11 @@ namespace Mahjong.LocalHost.Tests
                     kanResolved.Task,
                     pumpCts.Token);
                 Assert.Equal(ReceiptStatus.Applied, kanReceipt.Resolution.ReceiptStatus);
+                TableSnapshotChangedEventArgs openFacts = await LocalHostCommandTests.WithTimeoutAsync(kanBatch.Task, pumpCts.Token);
+                var openKan = Assert.Single(openFacts.VisibleEvents, v => v.Type == ProtocolEventType.KanDeclared && v.Seat == 0);
+                var openRinshan = Assert.Single(openFacts.VisibleEvents, v => v.Type == ProtocolEventType.RinshanDraw && v.Seat == 0);
+                Assert.Equal(openKan.CommandVersion, openRinshan.CommandVersion);
+                Assert.Equal(openRinshan.TileId, openFacts.PlayerSnapshot!.PrivateView.DrawnTileId);
 
                 // Assert OpenKan meld formed for seat 0
                 for (int i = 0; i < 40 && session.PlayerSnapshot!.PublicView.Board.Players[0].Melds.Count == 0; i++)
@@ -1881,11 +1892,22 @@ namespace Mahjong.LocalHost.Tests
                     decisionId: new DecisionId(kanDecision.DecisionId),
                     controlEpoch: new ControlEpoch(kanDecision.ControlEpoch));
 
+                var kanBatch = new TaskCompletionSource<TableSnapshotChangedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+                session.SnapshotChanged += (_, e) =>
+                {
+                    if (e.VisibleEvents.Any(v => v.Type == ProtocolEventType.KanDeclared && v.Seat == 0) &&
+                        e.VisibleEvents.Any(v => v.Type == ProtocolEventType.RinshanDraw && v.Seat == 0)) kanBatch.TrySetResult(e);
+                };
                 await session.SubmitAsync(kanCommand, pumpCts.Token);
                 TableReceiptResolvedEventArgs kanReceipt = await LocalHostCommandTests.WithTimeoutAsync(
                     kanResolved.Task,
                     pumpCts.Token);
                 Assert.Equal(ReceiptStatus.Applied, kanReceipt.Resolution.ReceiptStatus);
+                TableSnapshotChangedEventArgs addedFacts = await LocalHostCommandTests.WithTimeoutAsync(kanBatch.Task, pumpCts.Token);
+                var addedKan = Assert.Single(addedFacts.VisibleEvents, v => v.Type == ProtocolEventType.KanDeclared && v.Seat == 0);
+                var addedRinshan = Assert.Single(addedFacts.VisibleEvents, v => v.Type == ProtocolEventType.RinshanDraw && v.Seat == 0);
+                Assert.Equal(addedKan.CommandVersion, addedRinshan.CommandVersion);
+                Assert.Equal(addedRinshan.TileId, addedFacts.PlayerSnapshot!.PrivateView.DrawnTileId);
 
                 // 5. Rinshan drawn (tile 18, 5m), completing the hand!
                 // Seat 0 receives DeclareTsumo!
@@ -2011,6 +2033,22 @@ namespace Mahjong.LocalHost.Tests
             {
                 using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 pumpCts.CancelAfter(TimeSpan.FromSeconds(25));
+                var ronCandidate = new TaskCompletionSource<PlayerSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var turn2Candidate = new TaskCompletionSource<PlayerSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var terminalFacts = new TaskCompletionSource<TableSnapshotChangedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+                session.SnapshotChanged += (_, args) =>
+                {
+                    var s = args.PlayerSnapshot;
+                    if (s?.PrivateView?.Decision != null && s.PrivateView.Decision.Actions.Any(a => a.ActionType == (uint)ProtocolActionType.DeclareRon))
+                        ronCandidate.TrySetResult(s.Clone());
+                    if (s?.PrivateView?.Decision != null && s.PublicView.Board.CurrentSeat == 0 &&
+                        s.PrivateView.HasDrawnTileId && s.PrivateView.DrawnTileId == 84 &&
+                        s.PrivateView.Decision.Actions.Any(a => a.ActionType == (uint)ProtocolActionType.DiscardTile && a.TileIds.Contains(130)) &&
+                        s.PublicView.Board.Players[1].Melds.Any(m => m.Type == MeldType.Pon && m.TileIds.Contains(2)))
+                        turn2Candidate.TrySetResult(s.Clone());
+                    if (s?.PublicView?.Board?.Phase == GamePhase.RoundEnd && args.VisibleEvents.Any(e => e.Type == ProtocolEventType.RonWin && e.Payload.IsChankan))
+                        terminalFacts.TrySetResult(args);
+                };
                 Task pump = StartPump(session, pumpCts.Token);
 
                 // 1. Seat 0 discards 132
@@ -2043,16 +2081,20 @@ namespace Mahjong.LocalHost.Tests
                     decisionId: new DecisionId(decision.DecisionId),
                     controlEpoch: new ControlEpoch(decision.ControlEpoch));
 
-                await session.SubmitAsync(discardCommand, pumpCts.Token);
-                await LocalHostCommandTests.WithTimeoutAsync(discardResolved.Task, pumpCts.Token);
+                CommandSubmission discardSubmission = await session.SubmitAsync(discardCommand, pumpCts.Token);
+                Assert.True(discardSubmission.Sent, "The first discard must be sent.");
+                TableReceiptResolvedEventArgs discardReceipt = await LocalHostCommandTests.WithTimeoutAsync(discardResolved.Task, pumpCts.Token);
+                Assert.Equal(ReceiptStatus.Applied, discardReceipt.Resolution.ReceiptStatus);
 
                 // 2. Seat 0 draws tile 84 (4s) on turn 2, completing 2-3-4s (reaches Tenpai), discards 130
-                PlayerSnapshot turn2Snapshot = await WaitForActionTypeVersionAsync(
-                    session,
-                    ProtocolActionType.DiscardTile,
-                    pumpCts.Token,
-                    snapshot.StateVersion + 1);
+                PlayerSnapshot turn2Snapshot = await LocalHostCommandTests.WithTimeoutAsync(turn2Candidate.Task, pumpCts.Token);
                 DecisionView turn2Decision = turn2Snapshot.PrivateView.Decision!;
+                Assert.True(turn2Snapshot.PublicView.Board.Phase == GamePhase.Discard || turn2Snapshot.PublicView.Board.Phase == GamePhase.CheatWindow,
+                    "The matching decision must be an authoritative seat-0 draw/discard phase.");
+                Assert.Equal(0, turn2Snapshot.PublicView.Board.CurrentSeat);
+                Assert.True(turn2Snapshot.PrivateView.HasDrawnTileId);
+                Assert.Equal(84u, turn2Snapshot.PrivateView.DrawnTileId);
+                Assert.Contains(turn2Snapshot.PublicView.Board.Players[1].Melds, m => m.Type == MeldType.Pon && m.TileIds.Contains(2));
 
                 var discard2Resolved = new TaskCompletionSource<TableReceiptResolvedEventArgs>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2075,22 +2117,25 @@ namespace Mahjong.LocalHost.Tests
                     discard2Payload,
                     new RequestId("seat0-discard-130"),
                     session.Binding!.Scope.ScopeId,
-                    new StateVersion(session.PlayerSnapshot!.StateVersion),
+                    new StateVersion(turn2Snapshot.StateVersion),
                     new RoundId(turn2Snapshot.RoundId),
                     decisionId: new DecisionId(turn2Decision.DecisionId),
                     controlEpoch: new ControlEpoch(turn2Decision.ControlEpoch));
 
-                await session.SubmitAsync(discard2Command, pumpCts.Token);
-                await LocalHostCommandTests.WithTimeoutAsync(discard2Resolved.Task, pumpCts.Token);
+                CommandSubmission discard2Submission = await session.SubmitAsync(discard2Command, pumpCts.Token);
+                Assert.True(discard2Submission.Sent, "The second discard must be sent from the same decision snapshot.");
+                TableReceiptResolvedEventArgs discard2Receipt = await LocalHostCommandTests.WithTimeoutAsync(discard2Resolved.Task, pumpCts.Token);
+                Assert.Equal(ReceiptStatus.Applied, discard2Receipt.Resolution.ReceiptStatus);
 
                 // 3. Seat 1 draws tile 3 (1m) and declares AddedKan!
                 // Seat 0 receives DeclareRon in ChankanWindow!
-                PlayerSnapshot ronSnapshot = await WaitForActionTypeAsync(
-                    session,
-                    ProtocolActionType.DeclareRon,
-                    pumpCts.Token);
-                await Task.Delay(150, pumpCts.Token);
-                ronSnapshot = session.PlayerSnapshot!;
+                PlayerSnapshot ronSnapshot = await LocalHostCommandTests.WithTimeoutAsync(ronCandidate.Task, pumpCts.Token);
+                Assert.Equal(GamePhase.ChankanWindow, ronSnapshot.PublicView.Board.Phase);
+                var originalPon = Assert.Single(ronSnapshot.PublicView.Board.Players[1].Melds, m => m.Type == MeldType.Pon);
+                uint[] originalPonIds = originalPon.TileIds.ToArray();
+                uint[] indicatorsBefore = ronSnapshot.PublicView.Board.DoraIndicators.ToArray();
+                var actor = ((LocalTableChannel)channel).RuntimeForMatch!.ActorForTest;
+                int rinshanBefore = actor.GetRoundStateForHost().Tiles.RinshanPointer;
                 Assert.NotNull(ronSnapshot.PrivateView.Decision);
                 DecisionView ronDecision = ronSnapshot.PrivateView.Decision;
 
@@ -2114,7 +2159,7 @@ namespace Mahjong.LocalHost.Tests
                     ronPayload,
                     new RequestId("seat0-chankan-ron-1"),
                     session.Binding!.Scope.ScopeId,
-                    new StateVersion(session.PlayerSnapshot!.StateVersion),
+                    new StateVersion(ronSnapshot.StateVersion),
                     new RoundId(ronSnapshot.RoundId),
                     decisionId: new DecisionId(ronDecision.DecisionId),
                     controlEpoch: new ControlEpoch(ronDecision.ControlEpoch));
@@ -2145,6 +2190,12 @@ namespace Mahjong.LocalHost.Tests
                 }
 
                 Assert.Equal(GamePhase.RoundEnd, session.PlayerSnapshot!.PublicView.Board.Phase);
+                TableSnapshotChangedEventArgs terminal = await LocalHostCommandTests.WithTimeoutAsync(terminalFacts.Task, pumpCts.Token);
+                var finalPon = Assert.Single(terminal.PlayerSnapshot!.PublicView.Board.Players[1].Melds, m => m.Type == MeldType.Pon);
+                Assert.Equal(originalPonIds, finalPon.TileIds.ToArray());
+                Assert.Equal(indicatorsBefore, terminal.PlayerSnapshot.PublicView.Board.DoraIndicators.ToArray());
+                Assert.Equal(rinshanBefore, actor.GetRoundStateForHost().Tiles.RinshanPointer);
+                Assert.DoesNotContain(terminal.VisibleEvents, e => e.Type == ProtocolEventType.RinshanDraw || e.Type == ProtocolEventType.DoraRevealed || e.Type == ProtocolEventType.KanDeclared);
 
                 RoundSettlementCalculation? chankanCalc = ((LocalTableChannel)channel).RuntimeForMatch?.ActorForTest.LastSettlementCalculation;
                 Assert.NotNull(chankanCalc);
