@@ -1,4 +1,5 @@
 #nullable enable
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -10,6 +11,12 @@ namespace Mahjong.Unity.UI.Prototype
         public V3TableRenderState? State;
         public int Page;
         public Texture? FaceAtlas;
+        internal HashSet<uint>? MarkPulseIds;
+        internal float MarkPulseOpacity;
+        internal float MarkPulseBadgeOpacity = 1f;
+        internal bool MarkExpiry;
+        internal int HiddenKind;
+        internal int HiddenIndex = -1;
         public override Texture mainTexture => FaceAtlas != null ? FaceAtlas : Texture2D.whiteTexture;
 
         public static Rect LiveCell(int column, int row) =>
@@ -35,19 +42,41 @@ namespace Mahjong.Unity.UI.Prototype
                 if (slot.Kind == 1 && slot.Page != Page) continue;
                 Rect cell = slot.Kind == 1 ? LiveCell(slot.Column, slot.Row) :
                     SpecialCell(slot.Kind == 2 ? slot.Index : 14 + slot.Index);
+                if (slot.Kind == HiddenKind && slot.Index == HiddenIndex)
+                {
+                    Quad(vh, cell, new Color(.025f, .055f, .08f, .8f));
+                    continue;
+                }
+                bool pulsing = slot.Marked && slot.MarkedTileId.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(slot.MarkedTileId.Value);
                 Color frame = slot.Selected ? new Color(.37f, 1f, 1f) : slot.Selectable ? new Color(.10f, .83f, .91f) :
-                    slot.Marked ? new Color(.95f, .74f, .16f) : edge;
+                    slot.Marked ? Color.Lerp(edge, new Color(.95f, .74f, .16f), pulsing ? MarkPulseBadgeOpacity : 1f) : edge;
                 if (!slot.Occupied) frame = new Color(.08f, .11f, .15f, .55f);
                 Quad(vh, cell, frame);
                 Rect inner = new Rect(cell.x + .002f, cell.y + .004f, cell.width - .004f, cell.height - .008f);
-                Quad(vh, inner, slot.Occupied ? (slot.Face >= 0 ? paper : back) : new Color(.025f, .055f, .08f, .8f));
+                bool fadingMarkFace = MarkExpiry && pulsing && !slot.FaceIndependentlyVisible && slot.Face >= 0;
+                Quad(vh, inner, slot.Occupied ? (slot.Face >= 0 && !fadingMarkFace ? paper : back) : new Color(.025f, .055f, .08f, .8f));
+                if (slot.Occupied && fadingMarkFace && MarkPulseBadgeOpacity > 0f)
+                {
+                    Color fadedPaper = paper; fadedPaper.a *= MarkPulseBadgeOpacity;
+                    Quad(vh, inner, fadedPaper);
+                }
                 if (slot.Occupied && slot.Face >= 0 && slot.Face < V3FaceCatalog.TileTypeCount && FaceAtlas != null)
                 {
                     Rect ink = new Rect(inner.x + inner.width * .12f, inner.y + inner.height * .10f, inner.width * .76f, inner.height * .80f);
-                    Quad(vh, ink, Color.white, V3FaceSheet.UV(slot.Face, Mathf.Clamp(State.Skin.face, 0, 2)));
+                    Color inkColor = Color.white;
+                    if (fadingMarkFace) inkColor.a *= MarkPulseBadgeOpacity;
+                    if (inkColor.a > 0f) Quad(vh, ink, inkColor, V3FaceSheet.UV(slot.Face, Mathf.Clamp(State.Skin.face, 0, 2)));
                 }
                 if (slot.Marked)
-                    Quad(vh, new Rect(inner.x, inner.yMax - .014f, inner.width, .014f), new Color(.95f, .74f, .16f));
+                    Quad(vh, new Rect(inner.x, inner.yMax - .014f, inner.width, .014f), new Color(.95f, .74f, .16f, pulsing ? MarkPulseBadgeOpacity : 1f));
+                if (pulsing && MarkPulseOpacity > 0f)
+                {
+                    Color glow = new Color(1f, .8f, .2f, MarkPulseOpacity);
+                    Line(vh, new Vector2(cell.xMin, cell.yMin), new Vector2(cell.xMax, cell.yMin), glow);
+                    Line(vh, new Vector2(cell.xMax, cell.yMin), new Vector2(cell.xMax, cell.yMax), glow);
+                    Line(vh, new Vector2(cell.xMax, cell.yMax), new Vector2(cell.xMin, cell.yMax), glow);
+                    Line(vh, new Vector2(cell.xMin, cell.yMax), new Vector2(cell.xMin, cell.yMin), glow);
+                }
                 if (slot.Selected)
                 {
                     Color tick = slot.Face >= 0 && State.Skin.face != 2 ? new Color(.02f, .35f, .38f) : new Color(.5f, 1f, 1f);

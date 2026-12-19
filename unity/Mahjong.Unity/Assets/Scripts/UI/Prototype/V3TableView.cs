@@ -32,6 +32,12 @@ namespace Mahjong.Unity.UI.Prototype
         private Rect _motionRect;
         private Rect _selectionRect;
         private V3MotionMode _motionMode = V3MotionMode.Normal;
+        private int _beamStartDiagnostic;
+        private readonly HashSet<uint> _markPulseIds = new HashSet<uint>();
+        private bool _markExpiryFade;
+        private bool _markExpiryAnimating;
+        private long _markPulseStart;
+        private Rect _markPulseRect;
         private long _riichiStickEnd;
         private long _doraFlipEnd;
         private readonly Queue<int> _pendingDoraFlips = new Queue<int>();
@@ -227,8 +233,22 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (!_initialized || _graphic == null) return;
             if (state == null) throw new ArgumentNullException(nameof(state));
+            if (_markPulseIds.Count > 0)
+            {
+                V3Appearance? previousSkin = _currentState?.Skin;
+                bool geometryMatches = previousSkin != null && previousSkin.scales.Length > 0 && state.Skin.scales.Length > 0 &&
+                    previousSkin.offsets.Length > 0 && state.Skin.offsets.Length > 0 &&
+                    previousSkin.scales[0] == state.Skin.scales[0] && previousSkin.offsets[0] == state.Skin.offsets[0];
+                if (!state.IsPrivateAuthorized || !_markPulseIds.IsSubsetOf(state.AuthorizedMarkedIds)) ClearMarkPulse();
+                else if (!geometryMatches)
+                {
+                    if (_markExpiryFade) { CompleteMarkExpiry(); _markPulseRect = _graphic.rectTransform.rect; }
+                    else ClearMarkPulse();
+                }
+            }
             if (!state.IsPrivateAuthorized)
             {
+                ClearMarkPulse();
                 ClearDeclarations(resetCoordinate: false);
                 _doraFlipEnd = 0; _pendingDoraFlips.Clear(); SetDoraFlip(-1, 0, 0);
                 _riichiStickEnd = 0; _graphic.RiichiMovingSeat = -1;
@@ -249,7 +269,7 @@ namespace Mahjong.Unity.UI.Prototype
                     if (_currentState!.Hand[i] != state.Hand[i]) { sameHand = false; break; }
             if (sameHand && _currentState!.Selected != state.Selected)
                 foreach (V3MotionTrack track in _motions.Tracks)
-                    if (track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.HandReorder)
+                    if (track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.SleeveDraw || track.Plan.Kind == V3MotionKind.SleeveRinshan)
                     { FastForwardMotion(); break; }
             float selectionHeight = SelectionLiftFor(state);
             float previousHeight = _currentState == null ? selectionHeight : SelectionLiftFor(_currentState);
@@ -285,12 +305,19 @@ namespace Mahjong.Unity.UI.Prototype
                 foreach (V3MotionTrack track in _motions.Tracks)
                 {
                     int seat = track.Plan.ScreenSeat, index = track.Plan.RiverIndex;
-                    if (track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw)
+                    if (track.Plan.Kind == V3MotionKind.BeamOut) continue;
+                    if (track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.BeamIn || track.Plan.Kind == V3MotionKind.SleeveDraw || track.Plan.Kind == V3MotionKind.SleeveRinshan)
                     {
                         int face = index < state.Hand.Count ? state.Hand[index] : index == state.Hand.Count ? state.Drawn : -1;
                         bool marked = index < state.Hand.Count ? index < state.HandMarked.Count && state.HandMarked[index] :
                             index == state.Hand.Count && state.Drawn >= 0 && state.DrawnMarked;
-                        if (face != track.Plan.Face || marked != track.Plan.EndMarked) valid = false;
+                        if (face != track.Plan.EndFace || marked != track.Plan.EndMarked) valid = false;
+                        if (state.HandTileIds.Count == state.Hand.Count)
+                        {
+                            uint? entity = index < state.Hand.Count ? state.HandTileIds[index] :
+                                index == state.Hand.Count ? state.DrawnTileId : null;
+                            if (entity.HasValue && entity.Value != track.Plan.TileId) valid = false;
+                        }
                         continue;
                     }
                     if (track.Plan.MeldGroup >= 0)
@@ -375,6 +402,7 @@ namespace Mahjong.Unity.UI.Prototype
         public void SetMotionMode(V3MotionMode mode)
         {
             if (mode < V3MotionMode.Normal || mode > V3MotionMode.Off) throw new ArgumentOutOfRangeException(nameof(mode));
+            if (_markExpiryFade) CompleteMarkExpiry(); else ClearMarkPulse();
             FastForwardMotion();
             ClearDeclarations(resetCoordinate: false);
             _motionMode = mode;
@@ -422,6 +450,22 @@ namespace Mahjong.Unity.UI.Prototype
             }
             else return false;
             return _graphic.TryOwnSlotFace(slot, out pose);
+        }
+
+        public bool TryCapturePrivateCard(RectTransform card, out V3MotionPose pose)
+        {
+            pose = default;
+            if (card == null || !card.gameObject.activeInHierarchy || _graphic == null || _currentState?.IsPrivateAuthorized != true) return false;
+            Rect rect = _graphic.rectTransform.rect;
+            if (rect.width <= .001f || rect.height <= .001f) return false;
+            var corners = new Vector3[4]; card.GetWorldCorners(corners);
+            V3MotionPoint Point(int i)
+            {
+                Vector3 p = _graphic.rectTransform.InverseTransformPoint(corners[i]);
+                return new V3MotionPoint((p.x - rect.xMin) * 1080f / rect.width, (rect.yMax - p.y) * 600f / rect.height);
+            }
+            pose = new V3MotionPose(Point(1), Point(2), Point(3), Point(0));
+            return true;
         }
 
         public bool TryCaptureCalledRiver(uint tileId, int screenSeat, int index, out V3MotionPose pose, out bool marked)
@@ -762,6 +806,75 @@ namespace Mahjong.Unity.UI.Prototype
             return true;
         }
 
+        public bool BeginConfirmedSleeveDelivery(uint tileId, ulong eventSeq, int face, V3MotionPose start, bool rinshan)
+        {
+            if (_motionMode != V3MotionMode.Normal || _graphic == null || _motionGraphic == null || _currentState == null ||
+                !_currentState.IsPrivateAuthorized || !isActiveAndEnabled || !_graphic.RenderOwnHand || HasActiveMotion ||
+                _currentState.DrawnTileId != tileId || _currentState.Drawn != face ||
+                !TryCaptureOwnDraw(out V3MotionPose end, out bool marked, out bool disabled)) return false;
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            var plan = new V3MotionPlan(tileId, 0, eventSeq, 0, start, end, 200, _currentState.Hand.Count, face,
+                marked, rinshan ? V3MotionKind.SleeveRinshan : V3MotionKind.SleeveDraw, marked, disabled);
+            if (!_motions.TryAdd(plan, now)) return false;
+            MotionStartedCount++;
+            _motionRect = _graphic.rectTransform.rect;
+            _graphic.MotionNow = now;
+            if (_handGraphic != null) _handGraphic.MotionNow = now;
+            _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty();
+            _motionGraphic.Model = _currentState; _motionGraphic.MotionNow = now; _motionGraphic.SetVerticesDirty();
+            SyncOwnHandSlots(_currentState);
+            return true;
+        }
+
+        public bool BeginConfirmedBeamSwap(uint incoming, uint outgoing, ulong eventSeq, int targetSlot,
+            int incomingFace, int outgoingFace, bool incomingWasVisible, V3MotionPose wallStart, V3MotionPose handStart, bool outgoingMarked,
+            IReadOnlyList<uint>? after = null, IReadOnlyList<int>? previousSlots = null, IReadOnlyList<V3MotionPose>? beforePoses = null,
+            IReadOnlyList<bool>? beforeMarked = null, IReadOnlyList<bool>? beforeDisabled = null, bool outgoingStillVisible = false)
+        {
+            _beamStartDiagnostic = 1;
+            if (_motionMode != V3MotionMode.Normal || _graphic == null || _motionGraphic == null || _currentState == null ||
+                !_currentState.IsPrivateAuthorized || !isActiveAndEnabled || !_graphic.RenderOwnHand || HasActiveMotion ||
+                targetSlot < 0 || targetSlot >= _currentState.HandTileIds.Count || _currentState.HandTileIds[targetSlot] != incoming ||
+                _currentState.Hand[targetSlot] != incomingFace || !TryCaptureOwnSlot(targetSlot, out V3MotionPose handEnd, out bool marked, out bool disabled)) return false;
+            _beamStartDiagnostic = 2;
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            var first = new V3MotionPlan(incoming, 0, eventSeq, 0, wallStart, handEnd, 240, targetSlot,
+                incomingWasVisible ? incomingFace : -1, false, V3MotionKind.BeamIn, marked, disabled, endFace: incomingFace);
+            var second = new V3MotionPlan(outgoing, 0, eventSeq, 0, handStart, wallStart, 240, targetSlot,
+                outgoingFace, outgoingMarked, V3MotionKind.BeamOut, outgoingStillVisible, endFace: outgoingStillVisible ? outgoingFace : -1);
+            if (!_motions.TryAdd(first, now)) return false;
+            _beamStartDiagnostic = 3;
+            if (!_motions.TryAddCompanion(second, now)) { FastForwardMotion(); return false; }
+            _beamStartDiagnostic = 4;
+            if (after != null || previousSlots != null || beforePoses != null || beforeMarked != null || beforeDisabled != null)
+            {
+                if (after == null || previousSlots == null || beforePoses == null || beforeMarked == null || beforeDisabled == null ||
+                    after.Count != _currentState.Hand.Count || _currentState.HandTileIds.Count != after.Count || previousSlots.Count != after.Count ||
+                    beforePoses.Count != after.Count || beforeMarked.Count != after.Count || beforeDisabled.Count != after.Count)
+                { FastForwardMotion(); return false; }
+                for (int i = 0; i < after.Count; i++)
+                {
+                    int source = previousSlots[i];
+                    if (i == targetSlot) { if (source != -1) { FastForwardMotion(); return false; } continue; }
+                    if (source < 0 || source >= beforePoses.Count || _currentState.HandTileIds[i] != after[i] ||
+                        !TryCaptureOwnSlot(i, out V3MotionPose end, out bool slotMarked, out _)) { FastForwardMotion(); return false; }
+                    V3MotionPose start = beforePoses[source];
+                    if (Math.Abs(start.A.X - end.A.X) < .001f && Math.Abs(start.A.Y - end.A.Y) < .001f &&
+                        Math.Abs(start.C.X - end.C.X) < .001f && Math.Abs(start.C.Y - end.C.Y) < .001f) continue;
+                    var reorder = new V3MotionPlan(after[i], 0, eventSeq, 0, start, end, 240, i,
+                        _currentState.Hand[i], beforeMarked[source], V3MotionKind.HandReorder, slotMarked, beforeDisabled[source]);
+                    if (!_motions.TryAddCompanion(reorder, now)) { FastForwardMotion(); return false; }
+                }
+            }
+            MotionStartedCount++;
+            _beamStartDiagnostic = 5;
+            _motionRect = _graphic.rectTransform.rect;
+            _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty();
+            _motionGraphic.Model = _currentState; _motionGraphic.MotionNow = now; _motionGraphic.SetVerticesDirty();
+            SyncOwnHandSlots(_currentState);
+            return true;
+        }
+
         public bool BeginConfirmedPublicDraw(int screenSeat)
         {
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
@@ -787,6 +900,7 @@ namespace Mahjong.Unity.UI.Prototype
 
         public void FastForwardMotion()
         {
+            if (_wallPassiveGroup != null && !_wallPassiveGroup.blocksRaycasts) CloseWallCore(false);
             ClearWinHighlight();
             _riichiStickEnd = 0;
             _doraFlipEnd = 0; _pendingDoraFlips.Clear(); SetDoraFlip(-1, 0, 0);
@@ -852,6 +966,33 @@ namespace Mahjong.Unity.UI.Prototype
         {
             if (_graphic == null || _motionGraphic == null) return;
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            TickWallDismiss();
+            if (_markPulseIds.Count > 0 && (!_markExpiryFade || _markExpiryAnimating))
+            {
+                if (_graphic.rectTransform.rect != _markPulseRect)
+                {
+                    if (_markExpiryFade) { CompleteMarkExpiry(); _markPulseRect = _graphic.rectTransform.rect; }
+                    else ClearMarkPulse();
+                }
+                long elapsed = now - _markPulseStart;
+                if (_markExpiryFade && elapsed >= 150) CompleteMarkExpiry();
+                else if (_markPulseIds.Count == 0 || elapsed < 0 || (!_markExpiryFade && elapsed >= 250)) ClearMarkPulse();
+                else
+                {
+                    float alpha = _markExpiryFade ? 0f : elapsed < 100 ? elapsed / 100f : 1f - (elapsed - 100) / 150f;
+                    float badgeAlpha = _markExpiryFade ? Mathf.Clamp01(1f - elapsed / 150f) : elapsed < 100 ? 0f : (elapsed - 100) / 150f;
+                    _graphic.MarkPulseOpacity = alpha;
+                    _graphic.MarkPulseBadgeOpacity = badgeAlpha;
+                    if (_handGraphic != null) _handGraphic.MarkPulseOpacity = alpha;
+                    if (_handGraphic != null) _handGraphic.MarkPulseBadgeOpacity = badgeAlpha;
+                    if (_motionGraphic != null) _motionGraphic.MarkPulseOpacity = alpha;
+                    if (_motionGraphic != null) _motionGraphic.MarkPulseBadgeOpacity = badgeAlpha;
+                    if (_wallGrid != null) { _wallGrid.MarkPulseOpacity = alpha; _wallGrid.MarkPulseBadgeOpacity = badgeAlpha; _wallGrid.SetVerticesDirty(); }
+                    _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic?.SetVerticesDirty();
+                    SyncOwnHandSlots(_currentState);
+                    if (_markExpiryFade && _currentState != null) { SyncOwnSleevePocket(_currentState); SyncOpponentBubble(_currentState); }
+                }
+            }
             TickDeclarations(now);
             if (_winHighlightEnd != 0 && now >= _winHighlightEnd) ClearWinHighlight();
             if (_doraFlipEnd != 0)
@@ -908,7 +1049,83 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
-        private void OnDisable() { FastForwardMotion(); ClearDeclarations(resetCoordinate: true); }
+        private void OnDisable() { ClearMarkPulse(); FastForwardMotion(); ClearDeclarations(resetCoordinate: true); }
+
+        public void BeginConfirmedMarkPulse(IReadOnlyList<uint> ids)
+        {
+            ClearMarkPulse();
+            if (_motionMode != V3MotionMode.Normal || _currentState == null || !_currentState.IsPrivateAuthorized || ids == null || ids.Count != 4) return;
+            foreach (uint id in ids)
+                if (id > 135 || !_markPulseIds.Add(id)) { ClearMarkPulse(); return; }
+            var visible = new HashSet<uint>();
+            for (int i = 0; i < _currentState.HandTileIds.Count && i < _currentState.HandMarked.Count; i++)
+                if (_currentState.HandMarked[i]) visible.Add(_currentState.HandTileIds[i]);
+            if (_currentState.DrawnMarked && _currentState.DrawnTileId.HasValue) visible.Add(_currentState.DrawnTileId.Value);
+            if (!_markPulseIds.IsSubsetOf(visible)) { ClearMarkPulse(); return; }
+            _markPulseStart = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            _markPulseRect = _graphic.rectTransform.rect;
+            _graphic.MarkPulseIds = _markPulseIds;
+            _graphic.MarkPulseOpacity = 0f; _graphic.MarkPulseBadgeOpacity = 0f;
+            if (_handGraphic != null) _handGraphic.MarkPulseIds = _markPulseIds;
+            if (_motionGraphic != null) _motionGraphic.MarkPulseIds = _markPulseIds;
+            if (_wallGrid != null) { _wallGrid.MarkPulseIds = _markPulseIds; _wallGrid.MarkPulseOpacity = 0f; _wallGrid.MarkPulseBadgeOpacity = 0f; _wallGrid.SetVerticesDirty(); }
+            if (_handGraphic != null) { _handGraphic.MarkPulseOpacity = 0f; _handGraphic.MarkPulseBadgeOpacity = 0f; }
+            if (_motionGraphic != null) { _motionGraphic.MarkPulseOpacity = 0f; _motionGraphic.MarkPulseBadgeOpacity = 0f; }
+            SyncOwnHandSlots(_currentState);
+            _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic?.SetVerticesDirty();
+        }
+
+        /// <summary>Fades only still-authorized mark overlays at a proven settlement.</summary>
+        public void BeginConfirmedMarkExpiry(IReadOnlyList<uint> ids, bool animate = true)
+        {
+            ClearMarkPulse();
+            if (_currentState == null || !_currentState.IsPrivateAuthorized ||
+                _graphic == null || ids == null || ids.Count == 0) return;
+            foreach (uint id in ids)
+                if (id > 135 || !_currentState.AuthorizedMarkedIds.Contains(id) || !_markPulseIds.Add(id)) { ClearMarkPulse(); return; }
+            _markExpiryFade = true;
+            bool animateExpiry = animate && _motionMode == V3MotionMode.Normal;
+            _markExpiryAnimating = animateExpiry;
+            _markPulseStart = (long)(Time.realtimeSinceStartupAsDouble * 1000.0) - (animateExpiry ? 0 : 150);
+            _markPulseRect = _graphic.rectTransform.rect;
+            float initialAlpha = animateExpiry ? 1f : 0f;
+            _graphic.MarkPulseIds = _markPulseIds; _graphic.MarkPulseOpacity = 0f; _graphic.MarkPulseBadgeOpacity = initialAlpha;
+            if (_handGraphic != null) { _handGraphic.MarkPulseIds = _markPulseIds; _handGraphic.MarkPulseOpacity = 0f; _handGraphic.MarkPulseBadgeOpacity = initialAlpha; }
+            if (_motionGraphic != null) { _motionGraphic.MarkPulseIds = _markPulseIds; _motionGraphic.MarkPulseOpacity = 0f; _motionGraphic.MarkPulseBadgeOpacity = initialAlpha; }
+            if (_wallGrid != null) { _wallGrid.MarkPulseIds = _markPulseIds; _wallGrid.MarkPulseOpacity = 0f; _wallGrid.MarkPulseBadgeOpacity = initialAlpha; _wallGrid.MarkExpiry = true; _wallGrid.SetVerticesDirty(); }
+            SyncOwnHandSlots(_currentState);
+            SyncOwnSleevePocket(_currentState); SyncOpponentBubble(_currentState);
+            _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic?.SetVerticesDirty();
+        }
+
+        private void CompleteMarkExpiry()
+        {
+            if (!_markExpiryAnimating && _graphic != null && _graphic.MarkPulseBadgeOpacity == 0f) return;
+            _markExpiryAnimating = false;
+            _markPulseStart = (long)(Time.realtimeSinceStartupAsDouble * 1000.0) - 150;
+            if (_graphic != null) { _graphic.MarkPulseBadgeOpacity = 0f; _graphic.SetVerticesDirty(); }
+            if (_handGraphic != null) { _handGraphic.MarkPulseBadgeOpacity = 0f; _handGraphic.SetVerticesDirty(); }
+            if (_motionGraphic != null) { _motionGraphic.MarkPulseBadgeOpacity = 0f; _motionGraphic.SetVerticesDirty(); }
+            if (_wallGrid != null) { _wallGrid.MarkPulseBadgeOpacity = 0f; _wallGrid.SetVerticesDirty(); }
+            SyncOwnHandSlots(_currentState);
+            if (_currentState != null) { SyncOwnSleevePocket(_currentState); SyncOpponentBubble(_currentState); }
+        }
+
+        private void ClearMarkPulse()
+        {
+            _markExpiryFade = false;
+            _markExpiryAnimating = false;
+            _markPulseIds.Clear();
+            if (_graphic != null) { _graphic.MarkPulseIds = null; _graphic.MarkPulseOpacity = 0; _graphic.MarkPulseBadgeOpacity = 1f; _graphic.SetVerticesDirty(); }
+            if (_handGraphic != null) { _handGraphic.MarkPulseIds = null; _handGraphic.MarkPulseOpacity = 0; _handGraphic.MarkPulseBadgeOpacity = 1f; _handGraphic.SetVerticesDirty(); }
+            if (_motionGraphic != null) { _motionGraphic.MarkPulseIds = null; _motionGraphic.MarkPulseOpacity = 0; _motionGraphic.MarkPulseBadgeOpacity = 1f; _motionGraphic.SetVerticesDirty(); }
+            if (_wallGrid != null) { _wallGrid.MarkPulseIds = null; _wallGrid.MarkPulseOpacity = 0; _wallGrid.MarkPulseBadgeOpacity = 1f; _wallGrid.MarkExpiry = false; _wallGrid.SetVerticesDirty(); }
+            SyncOwnHandSlots(_currentState);
+            if (_currentState != null) { SyncOwnSleevePocket(_currentState); SyncOpponentBubble(_currentState); }
+        }
+
+        public void CancelMarkPulse() => ClearMarkPulse();
+        public void FinishMarkAnimation() { if (_markExpiryFade) CompleteMarkExpiry(); else ClearMarkPulse(); }
 
         private void ScheduleLandingFlash(V3MotionPose pose, long start)
         {
@@ -964,6 +1181,7 @@ namespace Mahjong.Unity.UI.Prototype
 
         public void ClearOwnHand()
         {
+            ClearMarkPulse();
             FastForwardMotion();
             _selectionMotion.Clear();
             SetSelectionLayer(false);
@@ -973,9 +1191,14 @@ namespace Mahjong.Unity.UI.Prototype
             if (_wallIndicatorToggle != null) _wallIndicatorToggle.gameObject.SetActive(false);
             if (_currentState != null)
             {
+                _currentState.IsPrivateAuthorized = false;
+                _currentState.ViewerSeat = -1;
                 _currentState.HasLocalWallPositions = false;
                 _currentState.WallSlots.Clear();
                 _currentState.Hand.Clear();
+                _currentState.HandTileIds.Clear();
+                _currentState.AuthorizedMarkedIds.Clear();
+                _currentState.DrawnTileId = null;
                 _currentState.HandDisabled.Clear();
                 _currentState.HandMarked.Clear();
                 _currentState.HandPreselected.Clear();
@@ -987,14 +1210,29 @@ namespace Mahjong.Unity.UI.Prototype
                 _currentState.DrawnMarked = false;
                 _currentState.DrawnPreselected = false;
                 _currentState.Selected = -1;
+                for (int s = 0; s < _currentState.Public.Length; s++)
+                {
+                    V3PublicSeat seat = _currentState.Public[s];
+                    seat.KnownHandSlotFaces.Clear(); seat.KnownHandTileIds.Clear(); seat.KnownHandFaces.Clear();
+                    for (int i = 0; i < seat.RiverMarked.Count; i++) seat.RiverMarked[i] = false;
+                    for (int i = 0; i < seat.Groups.Count; i++)
+                    {
+                        V3Group group = seat.Groups[i];
+                        seat.Groups[i] = new V3Group(group.Values, group.Called, group.Added, group.AddedValue,
+                            tileIds: group.TileIds, addedTileId: group.AddedTileId);
+                    }
+                }
+                for (int i = 0; i < _currentState.DoraIndicatorsMarked.Count; i++) _currentState.DoraIndicatorsMarked[i] = false;
                 if (_graphic != null)
                 {
                     _graphic.Model = _currentState;
                     _graphic.SetVerticesDirty();
                 }
             }
+            if (_motionGraphic != null) { _motionGraphic.Model = new V3TableRenderState(); _motionGraphic.SetVerticesDirty(); }
             SyncOwnHandSlots(_currentState);
             SyncOwnSleevePocket(_currentState);
+            SyncOpponentAnchors(_currentState);
         }
 
         public void Clear()
@@ -1166,10 +1404,15 @@ namespace Mahjong.Unity.UI.Prototype
                         badge.SetActive(marked || preselected);
                         if (marked || preselected)
                         {
+                            uint? id = i < handCount && i < state.HandTileIds.Count ? state.HandTileIds[i] :
+                                i == handCount ? state.DrawnTileId : null;
+                            float opacity = !preselected && id.HasValue && _markPulseIds.Contains(id.Value) && _graphic != null
+                                ? _graphic.MarkPulseBadgeOpacity : 1f;
                             Image? badgeImg = _ownSlotBadgeImages[i];
                             if (badgeImg != null)
                             {
                                 badgeImg.color = preselected ? CyanBadgeColor : GoldBadgeColor;
+                                Color color = badgeImg.color; color.a *= opacity; badgeImg.color = color;
                             }
                             TextMeshProUGUI? badgeTxt = _ownSlotBadgeTexts[i];
                             if (badgeTxt != null)
@@ -1178,6 +1421,7 @@ namespace Mahjong.Unity.UI.Prototype
                                 badgeTxt.color = preselected
                                     ? new Color(0.04f, 0.14f, 0.18f, 1f)
                                     : new Color(0.12f, 0.08f, 0.02f, 1f);
+                                Color color = badgeTxt.color; color.a *= opacity; badgeTxt.color = color;
                             }
                         }
                     }
@@ -1574,7 +1818,15 @@ namespace Mahjong.Unity.UI.Prototype
                     bool marked = i < state.SleeveTileMarked.Count && state.SleeveTileMarked[i];
                     card.SetActive(true);
                     ApplyCardVisual(_ownSleeveFaceImages[i], _ownSleeveFallbackTexts[i], face);
-                    if (_ownSleeveMarkBadges[i] != null) _ownSleeveMarkBadges[i]!.SetActive(marked);
+                    if (_ownSleeveMarkBadges[i] != null)
+                    {
+                        GameObject badge = _ownSleeveMarkBadges[i]!;
+                        badge.SetActive(marked);
+                        var group = badge.GetComponent<CanvasGroup>();
+                        if (group == null) group = badge.AddComponent<CanvasGroup>();
+                        group.alpha = i < state.SleeveTileIds.Count ? MarkExpiryAlpha(state.SleeveTileIds[i]) : 1f;
+                        group.blocksRaycasts = false;
+                    }
                 }
                 else
                 {
@@ -1598,7 +1850,11 @@ namespace Mahjong.Unity.UI.Prototype
             }
 
             V3PublicSeat seat = state.Public[_openBubbleSeat];
-            int count = Mathf.Min(seat.KnownHandTileIds.Count, MaxOpponentBubbleTiles);
+            var visibleIndices = new List<int>();
+            for (int i = 0; i < seat.KnownHandTileIds.Count && visibleIndices.Count < MaxOpponentBubbleTiles; i++)
+                if (MarkExpiryAlpha(seat.KnownHandTileIds[i]) > 0f) visibleIndices.Add(i);
+            int count = visibleIndices.Count;
+            if (count == 0) { CloseOpponentBubble(); return; }
             _visibleBubbleTileCount = count;
 
             if (_opponentBubbleBackdropGo != null) _opponentBubbleBackdropGo.SetActive(true);
@@ -1615,7 +1871,7 @@ namespace Mahjong.Unity.UI.Prototype
             string windPrefix = wind >= 0 ? $"[{V3TableRenderState.Winds[wind]}] " : string.Empty;
             if (_opponentBubbleTitle != null)
             {
-                _opponentBubbleTitle.text = $"{windPrefix}{seatName} 落汗 ({seat.KnownHandTileIds.Count}张)";
+                _opponentBubbleTitle.text = $"{windPrefix}{seatName} 落汗 ({count}张)";
             }
 
             const float cardW = 28f;
@@ -1641,12 +1897,16 @@ namespace Mahjong.Unity.UI.Prototype
                     rt.pivot = new Vector2(0f, 1f);
                     rt.anchoredPosition = new Vector2(10f + col * (cardW + gapX), -28f - row * (cardH + gapY));
 
-                    int face = i < seat.KnownHandFaces.Count
-                        ? seat.KnownHandFaces[i]
-                        : (V3FaceCatalog.TryMapTileIdToFaceIndex(seat.KnownHandTileIds[i], out int f) ? f : -1);
-                    uint entityId = seat.KnownHandTileIds[i];
+                    int sourceIndex = visibleIndices[i];
+                    int face = sourceIndex < seat.KnownHandFaces.Count
+                        ? seat.KnownHandFaces[sourceIndex]
+                        : (V3FaceCatalog.TryMapTileIdToFaceIndex(seat.KnownHandTileIds[sourceIndex], out int f) ? f : -1);
+                    uint entityId = seat.KnownHandTileIds[sourceIndex];
                     card.name = $"V3OpponentBubbleTile_{i}_id{entityId}";
                     card.SetActive(true);
+                    var group = card.GetComponent<CanvasGroup>();
+                    if (group == null) group = card.AddComponent<CanvasGroup>();
+                    group.alpha = MarkExpiryAlpha(entityId); group.blocksRaycasts = false;
                     ApplyCardVisual(_opponentBubbleTileFaces[i], _opponentBubbleTileFallbacks[i], face);
                 }
                 else
@@ -1657,6 +1917,9 @@ namespace Mahjong.Unity.UI.Prototype
 
             PositionOpponentBubble(_openBubbleSeat, bubbleW, bubbleH);
         }
+
+        private float MarkExpiryAlpha(uint id) => _markExpiryFade && _markPulseIds.Contains(id) && _graphic != null
+            ? _graphic.MarkPulseBadgeOpacity : 1f;
 
         private void PositionOpponentBubble(int screenSeat, float bubbleW, float bubbleH)
         {

@@ -7,6 +7,27 @@ namespace Mahjong.Unity.TableModel.Tests
     public sealed class V3HandTransitionTests
     {
         [Fact]
+        public void ExchangePairsPhysicalEntitiesAfterDisplaySorting()
+        {
+            Assert.True(V3HandTransition.TryPairExchange(new uint[] { 16, 17, 20, 52 },
+                new uint[] { 52, 16, 19, 20 }, 17, 19, out int outgoing, out int incoming, out int[] remaining));
+            Assert.Equal(1, outgoing); Assert.Equal(2, incoming);
+            Assert.Equal(new[] { 3, 0, -1, 2 }, remaining);
+        }
+
+        [Fact]
+        public void ExchangeRejectsAmbiguityAndDoesNotReturnPartialSlots()
+        {
+            Assert.False(V3HandTransition.TryPairExchange(new uint[] { 1, 2, 3 },
+                new uint[] { 1, 4, 4 }, 2, 4, out int outgoing, out int incoming, out int[] remaining));
+            Assert.Equal(-1, outgoing); Assert.Equal(-1, incoming); Assert.Empty(remaining);
+            Assert.False(V3HandTransition.TryPairExchange(new uint[] { 1, 1, 3 }, new uint[] { 1, 4, 3 }, 1, 4, out _, out _, out _));
+            Assert.False(V3HandTransition.TryPairExchange(new uint[] { 1, 2, 3 }, new uint[] { 1, 4, 5 }, 2, 4, out _, out _, out _));
+            Assert.False(V3HandTransition.TryPairExchange(new uint[] { 1, 2, 3 }, new uint[] { 1, 2, 3 }, 2, 2, out _, out _, out _));
+            Assert.False(V3HandTransition.TryPairExchange(new uint[] { 1, 2, 3 }, new uint[] { 1, 136, 3 }, 2, 136, out _, out _, out _));
+        }
+
+        [Fact]
         public void ClosedKanPairsAllFourEntitiesAndRejectsDuplicates()
         {
             Assert.True(V3HandTransition.TryPairClosedKan(new uint[] { 0, 16, 17, 18, 19, 4 },
@@ -83,6 +104,36 @@ namespace Mahjong.Unity.TableModel.Tests
     }
     public sealed class V3MotionPlanTests
     {
+        [Fact]
+        public void BeamPairUsesDistinctEntitiesOppositeArcsAndKeepsBlindFaceHidden()
+        {
+            var scheduler = new V3MotionScheduler();
+            var incoming = new V3MotionPlan(19, 0, 5, 0, Pose(0), Pose(100), 240, 2, -1,
+                kind: V3MotionKind.BeamIn, endFace: 34);
+            var outgoing = new V3MotionPlan(17, 0, 5, 0, Pose(100), Pose(0), 240, 2, 4,
+                kind: V3MotionKind.BeamOut, endFace: -1);
+            Assert.True(scheduler.TryAdd(incoming, 1000));
+            Assert.True(scheduler.TryAddCompanion(outgoing, 1000));
+            Assert.Equal(-1, incoming.Face);
+            Assert.True(incoming.Sample(0).DynamicOwnsTile);
+            Assert.True(incoming.Sample(120).DynamicOwnsTile);
+            Assert.NotEqual(incoming.Sample(120).Pose.A.Y, outgoing.Sample(120).Pose.A.Y);
+            Assert.False(incoming.Sample(240).DynamicOwnsTile);
+            Assert.True(scheduler.Advance(1240));
+            Assert.Empty(scheduler.Tracks);
+            Assert.False(scheduler.TryAdd(incoming, 1240));
+        }
+
+        [Fact]
+        public void SleeveDeliveryLiftsThenReturnsToTheActualDestination()
+        {
+            var plan = new V3MotionPlan(19, 0, 6, 0, Pose(0), Pose(100), 200, 1, 34, kind: V3MotionKind.SleeveDraw);
+            Assert.Equal(plan.Start.A.Y, plan.Sample(0).Pose.A.Y);
+            Assert.True(plan.Sample(100).Pose.A.Y < plan.Start.A.Y);
+            Assert.Equal(plan.End.A.Y, plan.Sample(200).Pose.A.Y);
+            Assert.False(plan.Sample(200).DynamicOwnsTile);
+        }
+
         [Fact]
         public void SidewaysGlyphTurnsOnlyDuringTheConfirmedFlightTail()
         {

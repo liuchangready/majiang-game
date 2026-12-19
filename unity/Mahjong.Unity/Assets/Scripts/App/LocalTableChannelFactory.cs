@@ -621,6 +621,7 @@ namespace Mahjong.Unity.App
                         Interlocked.Exchange(ref LiteForcedApplied[seat], 0);
                         Interlocked.Exchange(ref LiteFallbackApplied[seat], 0);
                     }
+                    options.Ai.DiscardDelay = LocalDiscardDelay;
                     options.Ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
                         Path.Combine(_localAiRoot, "python", "python.exe"),
                         Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
@@ -651,12 +652,15 @@ namespace Mahjong.Unity.App
 
         private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
 
+        private static readonly TimeSpan LocalDiscardDelay = TimeSpan.FromSeconds(4);
+
         private LocalAiOptions CreateProductRoundAi(LocalMatchFixtureKind fixtureKind = LocalMatchFixtureKind.None)
         {
             var ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
             if (fixtureKind == LocalMatchFixtureKind.None)
             {
+                ai.DiscardDelay = LocalDiscardDelay;
                 ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
                     Path.Combine(_localAiRoot, "python", "python.exe"),
                     Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));

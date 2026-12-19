@@ -75,6 +75,9 @@ namespace Mahjong.LocalHost
         /// <summary>Upper bound on waiting for an ordinary policy decision.</summary>
         public TimeSpan OrdinaryPolicyTimeout { get; set; } = TimeSpan.FromSeconds(8);
 
+        /// <summary>Minimum think time for computer discards, including inference. Simulations run unpaced.</summary>
+        public TimeSpan DiscardDelay { get; set; } = TimeSpan.Zero;
+
         /// <summary>Explicit seed for the random cheat branch (SplitMix64).</summary>
         public ulong Seed { get; set; } = 1UL;
 
@@ -95,6 +98,9 @@ namespace Mahjong.LocalHost
 
         internal void Validate()
         {
+            if (DiscardDelay < TimeSpan.Zero)
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "AI discard delay cannot be negative.");
+
             if (OrdinaryPolicyTimeout <= TimeSpan.Zero || OrdinaryPolicyTimeout > TimeSpan.FromMinutes(1))
             {
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions,

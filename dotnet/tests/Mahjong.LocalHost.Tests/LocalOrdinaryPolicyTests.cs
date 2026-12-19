@@ -19,7 +19,43 @@ namespace Mahjong.LocalHost.Tests
     public sealed class LocalOrdinaryPolicyTests
     {
         [Fact]
-        public async Task StaleResultCannotSubmitSameTileAfterAuthorityChangesWithoutMovingTiles()
+        public async Task ComputerDiscardWaitsFourSecondsIncludingInferenceWhileDriverKeepsTicking()
+        {
+            await using var harness = new P41Harness();
+            var policy = new TwoDecisionPolicy();
+            var observer = new Observer();
+            harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
+            harness.Options.UseFourSecondTurns = true;
+            harness.Options.AiDecisionObserver = observer;
+            harness.Options.Ai = new LocalAiOptions { OrdinaryPolicy = policy, DiscardDelay = TimeSpan.FromSeconds(4) };
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            bound.CancelAfter(TimeSpan.FromSeconds(15));
+            await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(harness.Options, bound.Token);
+            try
+            {
+                AiObservation original = await policy.First.Task.WaitAsync(bound.Token);
+                var runtime = room.AuthorityForTest!;
+                var driver = runtime.DriverForTest;
+                harness.Clock.MonotonicMillis += 1200;
+                policy.ReleaseFirst.TrySetResult(true);
+                await driver.WaitForIterationAfterForTest(driver.CompletedIterationsForTest, bound.Token);
+                harness.Clock.MonotonicMillis += 2799;
+                await driver.WaitForIterationAfterForTest(driver.CompletedIterationsForTest + 1, bound.Token);
+                Assert.Equal(original.DecisionId, runtime.ActorForTest.GetPendingDecisionId(original.Seat));
+                Assert.False(policy.Second.Task.IsCompleted);
+                Assert.DoesNotContain(observer.Records, r => r.ReasonCode == "ORDINARY_MODEL_APPLIED");
+                harness.Clock.MonotonicMillis++;
+                await policy.Second.Task.WaitAsync(bound.Token);
+                Assert.Single(observer.Records, r => r.ReasonCode == "ORDINARY_MODEL_APPLIED" &&
+                    r.StateVersion == original.StateVersion && r.Detail == "Accepted:Discard");
+            }
+            finally { policy.ReleaseFirst.TrySetResult(true); policy.ReleaseSecond.TrySetResult(true); }
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(4000)]
+        public async Task StaleResultCannotSubmitSameTileAfterAuthorityChangesWithoutMovingTiles(int delayMs)
         {
             await using var harness = new P41Harness();
             var policy = new TwoDecisionPolicy();
@@ -27,6 +63,7 @@ namespace Mahjong.LocalHost.Tests
             harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
             harness.Options.AiDecisionObserver = observer;
             harness.Options.Ai = new LocalAiOptions { ProfileId = LocalAiProfiles.Basic, OrdinaryPolicy = policy,
+                DiscardDelay = TimeSpan.FromMilliseconds(delayMs),
                 OrdinaryPolicyTimeout = TimeSpan.FromSeconds(30) };
             using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
             bound.CancelAfter(TimeSpan.FromSeconds(30));
@@ -35,6 +72,13 @@ namespace Mahjong.LocalHost.Tests
             {
                 AiObservation original = await policy.First.Task.WaitAsync(bound.Token);
                 LocalTableRuntime runtime = room.AuthorityForTest!;
+                if (delayMs > 0)
+                {
+                    policy.ReleaseFirst.TrySetResult(true);
+                    var driver = runtime.DriverForTest;
+                    await driver.WaitForIterationAfterForTest(driver.CompletedIterationsForTest, bound.Token);
+                    harness.Clock.MonotonicMillis += 2500;
+                }
                 RoundStateMachine before = runtime.ActorForTest.GetRoundStateForHost();
                 LegalActionOption oldChoice = original.LegalActions.First(x => x.Kind == LegalActionKind.Discard);
                 Assert.True(oldChoice.Tile.HasValue);
@@ -61,6 +105,8 @@ namespace Mahjong.LocalHost.Tests
                 Assert.Contains(observer.Records, x => x.ReasonCode == "ORDINARY_POLICY_STALE" && x.StateVersion == original.StateVersion);
                 Assert.DoesNotContain(observer.Records, x => x.ReasonCode == "ORDINARY_MODEL_APPLIED" && x.StateVersion == original.StateVersion);
                 Assert.Equal(afterMark.Tiles.StateHash, runtime.ActorForTest.GetRoundStateForHost().Tiles.StateHash);
+                if (delayMs > 0)
+                    harness.Clock.MonotonicMillis += original.DecisionId == successor.DecisionId ? 1500 : delayMs;
                 policy.ReleaseSecond.TrySetResult(true);
                 while (!observer.Records.Any(x => x.ReasonCode == "ORDINARY_MODEL_APPLIED" && x.StateVersion == successor.StateVersion))
                     await Task.Delay(10, bound.Token);
@@ -68,8 +114,10 @@ namespace Mahjong.LocalHost.Tests
             finally { policy.ReleaseFirst.TrySetResult(true); policy.ReleaseSecond.TrySetResult(true); }
         }
 
-        [Fact]
-        public async Task SelectedNonFirstPonUsesExactPhysicalTilesIncludingRedFive()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(4000)]
+        public async Task SelectedNonFirstPonUsesExactPhysicalTilesIncludingRedFive(int delayMs)
         {
             await using var harness = new P41Harness();
             var policy = new PonPolicy();
@@ -78,6 +126,7 @@ namespace Mahjong.LocalHost.Tests
             harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
             harness.Options.AiDecisionObserver = observer;
             harness.Options.Ai = new LocalAiOptions { ProfileId = LocalAiProfiles.Basic, OrdinaryPolicy = policy,
+                DiscardDelay = TimeSpan.FromMilliseconds(delayMs),
                 OrdinaryPolicyTimeout = TimeSpan.FromSeconds(30) };
             using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
             bound.CancelAfter(TimeSpan.FromSeconds(30));

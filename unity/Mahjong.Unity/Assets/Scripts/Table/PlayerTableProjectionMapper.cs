@@ -460,7 +460,7 @@ namespace Mahjong.Unity.Table
                 previous = slot;
             }
             return new PlayerLocalWallPositions(source.Start, source.EndExclusive, source.OccupiedSlots,
-                source.RinshanPointer, source.ReplacementCount);
+                source.RinshanPointer, source.ReplacementCount, source.DealtRoundOrdinal);
         }
 
         private static bool OwnTilesAreDisjoint(

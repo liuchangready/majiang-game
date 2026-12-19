@@ -904,7 +904,9 @@ namespace Mahjong.TableRuntime
                 }
                 uint start = occupied.Count == 0 ? (uint)round.Tiles.WallEndExclusive : occupied[0];
                 localWall = new LocalWallPositionView(start, (uint)round.Tiles.WallEndExclusive,
-                    occupied, (uint)round.Tiles.RinshanPointer, (uint)round.Tiles.ReplacementCount);
+                    occupied, (uint)round.Tiles.RinshanPointer, (uint)round.Tiles.ReplacementCount,
+                    cheat.TileMarks.DealtRoundOrdinal > 0 && string.Equals(cheat.TileMarks.CurrentRoundId, round.RoundId, StringComparison.Ordinal)
+                        ? cheat.TileMarks.DealtRoundOrdinal : (int?)null);
             }
             return new TableOwnerPrivateView(
                 seat,

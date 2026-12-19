@@ -1132,10 +1132,11 @@ namespace Mahjong.Contracts
     /// <summary>Opt-in local owner wall positions; never carries unmarked tile identities.</summary>
     public sealed class LocalWallPositionView
     {
-        public LocalWallPositionView(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount)
+        public LocalWallPositionView(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount, int? dealtRoundOrdinal = null)
         {
             if (start > endExclusive || endExclusive > 122 || rinshanPointer > 4 || replacementCount > 4)
                 throw new ArgumentOutOfRangeException(nameof(start));
+            if (dealtRoundOrdinal.HasValue && dealtRoundOrdinal.Value <= 0) throw new ArgumentOutOfRangeException(nameof(dealtRoundOrdinal));
             if (occupiedSlots == null) throw new ArgumentNullException(nameof(occupiedSlots));
             var copy = new List<uint>(occupiedSlots.Count);
             uint previous = 0;
@@ -1152,6 +1153,7 @@ namespace Mahjong.Contracts
             OccupiedSlots = copy.AsReadOnly();
             RinshanPointer = rinshanPointer;
             ReplacementCount = replacementCount;
+            DealtRoundOrdinal = dealtRoundOrdinal;
         }
 
         public uint Start { get; }
@@ -1159,6 +1161,8 @@ namespace Mahjong.Contracts
         public IReadOnlyList<uint> OccupiedSlots { get; }
         public uint RinshanPointer { get; }
         public uint ReplacementCount { get; }
+        /// <summary>Local owner-only authority fact, captured at the same projection watermark.</summary>
+        public int? DealtRoundOrdinal { get; }
     }
 
     public sealed class PrivatePlayerView

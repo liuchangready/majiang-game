@@ -62,6 +62,17 @@ namespace Mahjong.LocalHost.Tests
                         pendingId == null ? (DecisionId?)null : new DecisionId(pendingId), 0L, scope.ScopeId, "ROUND",
                         TablePayloadSha256.Compute(System.Text.Encoding.UTF8.GetBytes(key))), pumpCts.Token);
                     Assert.True(accepted.Status == TableOperationStatus.Accepted, accepted.ReasonCode + " " + accepted.Detail);
+                    if (i == 0 && scenario == "ordinary")
+                    {
+                        // The authority opens the discard window, but the default confirmed-draw
+                        // projection deliberately withholds it from the client.
+                        var cheatField = typeof(TableActor).GetField("_cheat",
+                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        var authoritativeCheat = (Mahjong.Domain.Cheat.CheatState)cheatField!.GetValue(runtime.ActorForTest)!;
+                        Assert.False(string.IsNullOrEmpty(authoritativeCheat.SleeveBloom.WindowIdFor(0)));
+                        while (session.PlayerSnapshot!.StateVersion < 1UL) await Task.Delay(10, pumpCts.Token);
+                        Assert.Equal(string.Empty, session.PlayerSnapshot.PrivateView.Cheat.WindowId);
+                    }
                 }
                 runtime.DriverForTest.Start();
                 while (session.PlayerSnapshot!.PublicView.Board.Phase != Mahjong.Contracts.Wire.GamePhase.Draw ||

@@ -49,6 +49,12 @@ namespace Mahjong.LocalHost.Tests
                 source.TryGetLocalWallPositions(sessionId, roundId, seat, epoch, version, eventSeq, stream, projection, out _);
             var cursor = snapshot.Cursor;
             Assert.Equal(enabled, Get(snapshot.SessionId, snapshot.RoundId, 0, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
+            if (enabled)
+            {
+                Assert.True(source.TryGetLocalWallPositions(snapshot.SessionId, snapshot.RoundId, 0, binding,
+                    snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq, out var ownerCapture));
+                Assert.Equal(1, ownerCapture!.DealtRoundOrdinal);
+            }
             Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 1, binding, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
             Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 0, binding + 1, snapshot.StateVersion, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
             Assert.False(Get(snapshot.SessionId, snapshot.RoundId, 0, binding, snapshot.StateVersion + 1, snapshot.EventSeq, cursor.StreamVersion, cursor.ProjectionSeq));
@@ -873,6 +879,7 @@ namespace Mahjong.LocalHost.Tests
                 Ai = options.Ai,
                 CheatLifecycleMode = options.CheatLifecycleMode,
                 RevealMarkedTileLocations = true,
+                RevealLocalWallPositions = true,
                 FixtureKind = LocalMatchFixtureKind.TileMarkCrossRoundTrackingV1,
                 Rules = options.Rules,
                 RoundFactory = (st, _) => BuildInstantSeatZeroTsumoRound(
@@ -973,6 +980,13 @@ namespace Mahjong.LocalHost.Tests
 
                     await PumpUntilAsync(sn, snap => snap.PublicView.Session.Finished || !string.IsNullOrEmpty(snap.PublicView.SettlementRoundId),
                         $"Round {ord} did not settle.", ct);
+                    PlayerSnapshot settled = sn.PlayerSnapshot!;
+                    Assert.Equal(settled.RoundId, settled.PublicView.SettlementRoundId);
+                    Assert.Single(settled.PrivateView.Cheat!.TileMark!.Groups);
+                    var positions = Assert.IsAssignableFrom<ILocalWallPositionSource>(rn.Channel);
+                    Assert.True(positions.TryGetLocalWallPositions(settled.SessionId, settled.RoundId, 0, sn.Binding!.BindingEpoch.Value,
+                        settled.StateVersion, settled.EventSeq, settled.Cursor.StreamVersion, settled.Cursor.ProjectionSeq, out var settlementSidecar));
+                    Assert.Equal(ord, settlementSidecar!.DealtRoundOrdinal);
                     await matchN.RecordRoundCompletionAsync(ct);
                     await sn.CloseAsync($"COLD_R{ord}_DONE", ct);
                     await rn.Channel.CloseAsync(new TableChannelCloseReason($"COLD_R{ord}_DONE", true), ct);

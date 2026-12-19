@@ -150,6 +150,22 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
+        public void OpponentMarkedEntitiesAreAvailableToBubbleWithoutInventingHandSlots()
+        {
+            var group = new PlayerTileMarkGroupState("g", new[] {
+                new PlayerMarkedTileState(0, "OPPONENT_HAND", 3, 0),
+                new PlayerMarkedTileState(1, "OPPONENT_HAND", 3, 0),
+                new PlayerMarkedTileState(19, "OPPONENT_HAND", 3, 0)
+            }, "r-unlocated", 0, 3);
+            var view = CreateView(0, PlayerTableRole.Player, true, "r-unlocated", new uint[] { 4, 8 }, 12,
+                markGroups: new[] { group });
+            var state = PlayerTableV3Mapper.Map(view);
+            CollectionAssert.AreEquivalent(new uint[] { 0, 1, 19 }, state.Public[1].KnownHandTileIds);
+            Assert.AreEqual(3, state.Public[1].KnownHandFaces.Count);
+            Assert.IsEmpty(state.Public[1].KnownHandSlotFaces, "The projection authorizes a seat, not concealed-hand indices.");
+        }
+
+        [Test]
         public void PlayerTableV3Mapper_EntityIdTracking_DisambiguatesSameFaceCopiesAndRedFives()
         {
             // Entity 0 = 1m (copy A), Entity 1 = 1m (copy B), Entity 16 = 5m (normal), Entity 19 = 5m red five

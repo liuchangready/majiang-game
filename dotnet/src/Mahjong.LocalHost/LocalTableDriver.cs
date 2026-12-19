@@ -30,6 +30,11 @@ namespace Mahjong.LocalHost
         private readonly IAiStrategy? _aiStrategy;
         private readonly RandomCheatBasicAiStrategy? _cheatStrategy;
         private readonly ILocalAiDecisionObserver? _aiObserver;
+        private readonly ITableClock _clock;
+        private string? _pacedDecisionId;
+        private long _discardDue;
+        private (AiObservation Observation, LegalActionOption Action, bool ByPolicy, bool Inferred,
+            bool Failed)? _delayedDiscard;
         private readonly CancellationTokenSource _stop = new CancellationTokenSource();
         private readonly long[] _controlEpochs = new long[4];
         private readonly bool[] _aiSeats = new bool[4];
@@ -65,6 +70,7 @@ namespace Mahjong.LocalHost
         {
             _actor = actor;
             _options = options;
+            _clock = (options.Environment ?? LocalHostEnvironment.System).ResolveClock();
             _store = store;
             _scopes = scopes;
             _isActive = isActive;
@@ -318,6 +324,28 @@ namespace Mahjong.LocalHost
             }
 
             int seat = snapshot.CurrentSeat;
+            // Keep ticking the authority while a computer is thinking. A new decision,
+            // control transfer or intervening state change invalidates the saved answer.
+            if (_delayedDiscard is { } delayed)
+            {
+                AiObservation original = delayed.Observation;
+                if (original.Seat == seat && original.RoundId == snapshot.RoundId &&
+                    original.StateVersion == (long)snapshot.StateVersion.Value &&
+                    original.ControlEpoch == _controlEpochs[seat] &&
+                    original.DecisionId == _actor.GetPendingDecisionId(seat) &&
+                    control.Seats[seat].Kind == SeatControllerKind.Computer)
+                {
+                    if (_clock.MonotonicMillis < _discardDue) return;
+                    _delayedDiscard = null;
+                    await SubmitAiChoiceAsync(original, delayed.Action, delayed.ByPolicy, delayed.Inferred, delayed.Failed)
+                        .ConfigureAwait(false);
+                    return;
+                }
+                _delayedDiscard = null;
+                Observe(original.RoundId, original.Seat, original.Phase, (ulong)original.StateVersion,
+                    "ordinary-fallback", string.Empty, "mahjong", "fallback",
+                    "ORDINARY_POLICY_STALE", "Delayed discard is no longer current.");
+            }
             _lastSeatForTest = seat;
             _lastPhaseForTest = snapshot.Phase.ToString();
             _lastAiForTest = _aiSeats[seat];
@@ -362,7 +390,32 @@ namespace Mahjong.LocalHost
                         return;
                     }
 
-                    if (_actor.GetPendingDecisionId(seat) != null)
+                    string? pendingId = _actor.GetPendingDecisionId(seat);
+                    if (!_aiSeats[seat] && _canOpenHumanDecision != null && !_canOpenHumanDecision(seat)) break;
+
+                    IReadOnlyList<LegalActionOption>? candidates = null;
+                    // Local Lite uses runtime arming. Legacy step-by-step hosts retain manual discards.
+                    // A restored turn may already have a decision. Use that same ID, and
+                    // never skip a sleeve choice, legal win, kan or other genuine choice.
+                    if (runtimeArming && control.Seats[seat].Kind == SeatControllerKind.LocalHuman &&
+                        !hasActiveOffer && round.IsRiichi(seat) &&
+                        round.Tiles.DrawnTile is { } draw && draw.Seat == seat)
+                    {
+                        candidates = pendingId == null
+                            ? LocalCandidateProvider.DeriveTurnCandidates(round, seat, _temporaryFuriten, _riichiFuriten)
+                            : _actor.GetPendingDecisionCandidates(seat);
+                        if (candidates.Count == 1 && candidates[0].Kind == LegalActionKind.Discard && candidates[0].Tile == draw.Tile)
+                        {
+                            var eligible = LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
+                                round, seat, draw.Tile, _temporaryFuriten, _riichiFuriten);
+                            await SubmitAsync(snapshot, seat, RoundCommand.Discard(round.RoundId, seat, draw.Tile, eligible),
+                                "AUTO_RIICHI_TSUMOGIRI", pendingId == null ? (DecisionId?)null : new DecisionId(pendingId))
+                                .ConfigureAwait(false);
+                            break;
+                        }
+                    }
+
+                    if (pendingId != null)
                     {
                         if (_aiSeats[seat] && !hasActiveOffer)
                         {
@@ -372,9 +425,7 @@ namespace Mahjong.LocalHost
                         break;
                     }
 
-                    if (!_aiSeats[seat] && _canOpenHumanDecision != null && !_canOpenHumanDecision(seat)) break;
-
-                    IReadOnlyList<LegalActionOption> candidates = LocalCandidateProvider.DeriveTurnCandidates(
+                    candidates ??= LocalCandidateProvider.DeriveTurnCandidates(
                         round,
                         seat,
                         _temporaryFuriten,
@@ -684,6 +735,7 @@ namespace Mahjong.LocalHost
 
         private async Task CompleteAiDecisionAsync(int seat)
         {
+            long started = _clock.MonotonicMillis;
             TableAiObservationResult captured = await _actor.CaptureAiObservationAsync(seat, _stop.Token)
                 .ConfigureAwait(false);
             if (!captured.IsCaptured || captured.Observation == null)
@@ -889,6 +941,29 @@ namespace Mahjong.LocalHost
                 string.Empty,
                 string.Empty);
 
+            if (!_takeoverSeats[seat] && _options.Ai.DiscardDelay > TimeSpan.Zero &&
+                (chosen.Kind == LegalActionKind.Discard || chosen.Kind == LegalActionKind.Riichi))
+            {
+                // Re-evaluating the same decision after a side action must not restart its timer.
+                if (_pacedDecisionId != observation.DecisionId)
+                {
+                    _pacedDecisionId = observation.DecisionId;
+                    _discardDue = started + (long)_options.Ai.DiscardDelay.TotalMilliseconds;
+                }
+                if (_clock.MonotonicMillis < _discardDue)
+                {
+                    _delayedDiscard = (observation, chosen, selectedByPolicy, policyInferred, policyFailed);
+                    return;
+                }
+            }
+
+            await SubmitAiChoiceAsync(observation, chosen, selectedByPolicy, policyInferred, policyFailed).ConfigureAwait(false);
+        }
+
+        private async Task SubmitAiChoiceAsync(AiObservation observation, LegalActionOption chosen,
+            bool selectedByPolicy, bool policyInferred, bool policyFailed)
+        {
+            int seat = observation.Seat;
             if (BeforeAiSubmitForTest != null)
             {
                 await BeforeAiSubmitForTest(seat, observation).ConfigureAwait(false);
@@ -901,7 +976,7 @@ namespace Mahjong.LocalHost
 
             // An injected policy may take longer than a built-in strategy.  Never apply
             // its answer to a later decision, even when the same physical tile remains legal.
-            if (_options.Ai.OrdinaryPolicy != null &&
+            if ((_options.Ai.OrdinaryPolicy != null || _options.Ai.DiscardDelay > TimeSpan.Zero) &&
                 (!string.Equals(snapshot.RoundId, observation.RoundId, StringComparison.Ordinal) ||
                  snapshot.StateVersion.Value != (ulong)observation.StateVersion ||
                  !string.Equals(pendingId, observation.DecisionId, StringComparison.Ordinal)))

@@ -1344,10 +1344,13 @@ namespace Mahjong.Unity.Tests.EditMode
 
             V3TableRenderState unsorted = PlayerTableV3Mapper.Map(view, null, sortOwnHand: false);
             CollectionAssert.AreEqual(new[] { 35, 0, 34, 0 }, unsorted.Hand);
+            CollectionAssert.AreEqual(new uint[] { 91, 1, 19, 0 }, unsorted.HandTileIds);
+            Assert.AreEqual(55u, unsorted.DrawnTileId);
             Assert.AreEqual(36, unsorted.Drawn);
 
             V3TableRenderState sorted = PlayerTableV3Mapper.Map(view, null, sortOwnHand: true);
             CollectionAssert.AreEqual(new[] { 0, 0, 34, 35 }, sorted.Hand);
+            CollectionAssert.AreEqual(new uint[] { 0, 1, 19, 91 }, sorted.HandTileIds);
             Assert.AreEqual(36, sorted.Drawn);
             // Authoritative closed tiles must remain untouched
             CollectionAssert.AreEqual(new uint[] { 91, 1, 19, 0 }, view.Own!.ClosedTiles);
@@ -1366,6 +1369,72 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.AreEqual(1, sorted.Public[1].Groups.Count);
             Assert.IsTrue(sorted.Public[1].Groups[0].Added);
             Assert.AreEqual(36, sorted.Public[1].Groups[0].AddedValue);
+        }
+
+        [Test]
+        public void HandMotionStopsWhenSameFaceEntitiesSwapSlots()
+        {
+            var go = new GameObject("EntityReorderFence", typeof(RectTransform));
+            try
+            {
+                var view = go.AddComponent<V3TableView>();
+                view.Initialize(V3TableThemeLoader.Load(), null, renderOwnHand: true);
+                var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+                state.Hand.AddRange(new[] { 0, 0 }); state.HandTileIds.AddRange(new uint[] { 0, 1 });
+                view.ApplyState(state);
+                Assert.IsTrue(view.TryCaptureOwnSlot(0, out var hand, out _, out _));
+                Assert.IsTrue(view.TryCaptureOwnSlot(1, out var wall, out _, out _));
+                Assert.IsTrue(view.BeginConfirmedBeamSwap(1, 2, 7, 1, 0, 0, false, wall, hand, false));
+                var sorted = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+                sorted.Hand.AddRange(new[] { 0, 0 }); sorted.HandTileIds.AddRange(new uint[] { 1, 0 });
+                view.ApplyState(sorted);
+                Assert.AreEqual(0, view.ActiveMotionCount, "Identical faces do not make different physical entities interchangeable.");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); }
+        }
+
+        [Test]
+        public void MarkPulseUsesAuthorizedPhysicalEntitiesAndClearsOnRevocation()
+        {
+            var go = new GameObject("MarkPulseTest", typeof(RectTransform));
+            try
+            {
+                var view = go.AddComponent<V3TableView>();
+                view.Initialize(V3TableThemeLoader.Load(), null, renderOwnHand: true);
+                var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+                state.Hand.AddRange(new[] { 0, 0, 34, 1 });
+                state.HandTileIds.AddRange(new uint[] { 0, 1, 19, 4 });
+                state.HandMarked.AddRange(new[] { true, true, true, true });
+                state.AuthorizedMarkedIds.UnionWith(new uint[] { 0, 1, 19, 4 });
+                view.ApplyState(state);
+                var field = typeof(V3TableView).GetField("_markPulseIds", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                var ids = (System.Collections.Generic.HashSet<uint>)field.GetValue(view);
+                view.BeginConfirmedMarkPulse(new uint[] { 0, 1, 19, 4 });
+                Assert.AreEqual(4, ids.Count);
+                var startField = typeof(V3TableView).GetField("_markPulseStart", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                var update = typeof(V3TableView).GetMethod("Update", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+                var badge = view.GetOwnSlotButton(0)!.transform.Find("V3OwnTileMarkBadge").GetComponent<Image>();
+                startField.SetValue(view, (long)(Time.realtimeSinceStartupAsDouble * 1000.0) - 50L);
+                update.Invoke(view, null);
+                Assert.AreEqual(0f, badge.color.a, .01f, "The corner badge is hidden while the outline brightens.");
+                startField.SetValue(view, (long)(Time.realtimeSinceStartupAsDouble * 1000.0) - 175L);
+                update.Invoke(view, null);
+                Assert.That(badge.color.a, Is.InRange(.35f, .65f), "The badge appears during the 150ms contraction.");
+                view.BeginConfirmedMarkPulse(new uint[] { 0, 0, 19, 4 });
+                Assert.AreEqual(0, ids.Count);
+                view.BeginConfirmedMarkPulse(new uint[] { 0, 1, 19, 4 });
+                var moved = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+                moved.Hand.AddRange(new[] { 0, 34, 1 });
+                moved.HandTileIds.AddRange(new uint[] { 0, 19, 4 });
+                moved.HandMarked.AddRange(new[] { true, true, true });
+                moved.AuthorizedMarkedIds.UnionWith(new uint[] { 0, 1, 19, 4 });
+                view.ApplyState(moved);
+                Assert.AreEqual(4, ids.Count, "An authorized group survives a tile leaving the hand.");
+                var revoked = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false };
+                view.ApplyState(revoked);
+                Assert.AreEqual(0, ids.Count);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(go); }
         }
 
         [Test]

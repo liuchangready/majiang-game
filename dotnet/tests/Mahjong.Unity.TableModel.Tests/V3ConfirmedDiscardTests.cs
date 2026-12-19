@@ -20,6 +20,44 @@ namespace Mahjong.Unity.TableModel.Tests
         private static PlayerTableViewState Project(PlayerSnapshot snapshot) =>
             new PlayerTableProjectionMapper(new ManualTableClock()).Project(P43TestData.View(snapshot));
 
+        [Fact]
+        public void SettlementExpiryRequiresCurrentRoundOrdinalAndContinuousOwnerAuthority()
+        {
+            var before = P43TestData.PlayerSnapshot();
+            var groups = before.PrivateView.Cheat.TileMark.Groups;
+            groups.Clear();
+            TileMarkGroupView Group(string id, string round, int created, int expires, params uint[] tiles)
+            {
+                var g = new TileMarkGroupView { GroupId = id, CreatedRoundId = round, CreatedRoundOrdinal = created, ExpiresAfterRoundOrdinal = expires };
+                foreach (uint tile in tiles) g.Tiles.Add(new MarkedTileView { TileId = tile, Area = "OWN_HAND", Seat = 0 });
+                return g;
+            }
+            groups.Add(Group("due", "old-round", 1, 4, 0, 1, 2, 3));
+            groups.Add(Group("later", "other-round", 2, 5, 4, 5, 6, 7));
+            groups.Add(Group("anchor", before.RoundId, 4, 7, 8, 9, 10, 11));
+            var after = before.Clone(); after.StateVersion++; after.EventSeq++;
+            after.PublicView.Board.Phase = GamePhase.RoundEnd; after.PublicView.SettlementRoundId = after.RoundId;
+            Assert.Equal(new uint[] { 0, 1, 2, 3 }, V3ConfirmedMarkExpiry.Find(Project(before), Project(after), false));
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), Project(after), true));
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(after), Project(after), false));
+            var noAnchor = after.Clone(); noAnchor.PrivateView.Cheat.TileMark.Groups.RemoveAt(2);
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), Project(noAnchor), false));
+            var authority = new Mahjong.Contracts.LocalWallPositionView(0, 1, new uint[] { 0 }, 0, 0, 4);
+            var authorizedNoAnchor = new PlayerTableProjectionMapper(new ManualTableClock()).Project(P43TestData.View(noAnchor, localWallPositions: authority));
+            Assert.Equal(new uint[] { 0, 1, 2, 3 }, V3ConfirmedMarkExpiry.Find(Project(before), authorizedNoAnchor, false));
+            var conflicting = new Mahjong.Contracts.LocalWallPositionView(0, 1, new uint[] { 0 }, 0, 0, 5);
+            var conflictingView = new PlayerTableProjectionMapper(new ManualTableClock()).Project(P43TestData.View(after, localWallPositions: conflicting));
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), conflictingView, false));
+            var cleared = after.Clone(); cleared.PrivateView.Cheat.TileMark.Groups.RemoveAt(0);
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), Project(cleared), false));
+            var wrongSettlement = after.Clone(); wrongSettlement.PublicView.SettlementRoundId = "other";
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), Project(wrongSettlement), false));
+            var switched = after.Clone(); switched.PrivateView.Control.ControlEpoch++;
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), Project(switched), false));
+            var nextRound = after.Clone(); nextRound.RoundId = "another-round";
+            Assert.Empty(V3ConfirmedMarkExpiry.Find(Project(before), Project(nextRound), false));
+        }
+
         private static (PlayerTableViewState before, PlayerTableViewState after) Pair(uint discarded = 13)
         {
             var before = P43TestData.PlayerSnapshot();
@@ -138,6 +176,27 @@ namespace Mahjong.Unity.TableModel.Tests
             Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { other }));
             after.PrivateView.ClosedTiles.Remove(0);
             Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { evt }));
+        }
+
+        [Fact]
+        public void ReservationDeliveryRequiresNormalPrivateDrawAndConsumedReservation()
+        {
+            var before = P43TestData.PlayerSnapshot();
+            before.PrivateView.ClearDrawnTileId();
+            before.PrivateView.Cheat.SleeveBloomReservation = new SleeveBloomReservationView { OfferId = "reserve", TileId = 13, WindowId = "window" };
+            var after = before.Clone();
+            after.StateVersion = 6; after.EventSeq = 106; after.Cursor.ProjectionSeq++;
+            after.PrivateView.DrawnTileId = 13;
+            after.PrivateView.Cheat.SleeveBloomReservation = null;
+            var draw = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.TileDrawn, ConfirmedEventVisibility.Private, 0, 0, 13);
+            var rinshan = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.RinshanDraw, ConfirmedEventVisibility.Private, 0, 0, 13);
+            Assert.True(V3ConfirmedDiscard.IsReservedNormalDraw(Project(before), Project(after), draw));
+            Assert.False(V3ConfirmedDiscard.IsReservedNormalDraw(Project(before), Project(after), rinshan));
+            after.PrivateView.Cheat.SleeveBloomReservation = before.PrivateView.Cheat.SleeveBloomReservation.Clone();
+            Assert.False(V3ConfirmedDiscard.IsReservedNormalDraw(Project(before), Project(after), draw));
+            after.PrivateView.Cheat.SleeveBloomReservation = null;
+            after.PrivateView.Control.ControlEpoch++;
+            Assert.False(V3ConfirmedDiscard.IsReservedNormalDraw(Project(before), Project(after), draw));
         }
 
         [Fact]

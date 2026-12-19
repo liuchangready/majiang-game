@@ -94,13 +94,17 @@ namespace Mahjong.Unity.Table
             state.ReplacementCount = (int)wall.ReplacementCount;
             var occupied = new HashSet<uint>(wall.OccupiedSlots);
             var marks = new Dictionary<uint, uint>();
+            var markedIds = new HashSet<uint>();
             PlayerTileMarkState? tileMark = own.Cheat?.TileMark;
             if (tileMark != null)
             {
                 foreach (PlayerTileMarkGroupState group in tileMark.Groups)
                 foreach (PlayerMarkedTileState tile in group.Tiles)
+                {
+                    markedIds.Add(tile.TileId);
                     if (string.Equals(tile.Area, "LOCAL_WALL", StringComparison.Ordinal) && occupied.Contains(tile.RiverPosition))
                         marks[tile.RiverPosition] = tile.TileId;
+                }
             }
             PlayerBeamSwapState? beam = showBeamCandidates ? own.Cheat?.BeamSwap : null;
             state.WallOfferId = beam?.OfferId ?? string.Empty;
@@ -113,6 +117,7 @@ namespace Mahjong.Unity.Table
                 if (projected.Occupied && marks.TryGetValue(slot, out uint tileId))
                 {
                     projected.Marked = true;
+                    projected.MarkedTileId = tileId;
                     projected.Face = TileFaceMapper.ToV3FaceIndex(tileId);
                 }
                 if (beam != null && projected.Occupied)
@@ -123,7 +128,13 @@ namespace Mahjong.Unity.Table
                         projected.Selectable = true;
                         projected.CandidateId = candidate.CandidateId;
                         projected.CandidateTileId = candidate.TileId;
-                        if (candidate.TileId.HasValue) projected.Face = TileFaceMapper.ToV3FaceIndex(candidate.TileId.Value);
+                        if (candidate.TileId.HasValue && markedIds.Contains(candidate.TileId.Value))
+                        { projected.Marked = true; projected.MarkedTileId = candidate.TileId.Value; }
+                        if (candidate.TileId.HasValue)
+                        {
+                            projected.Face = TileFaceMapper.ToV3FaceIndex(candidate.TileId.Value);
+                            projected.FaceIndependentlyVisible = own.Cheat?.LifecycleMode != PlayerCheatLifecycleMode.RuntimeArming;
+                        }
                         break;
                     }
                 }
@@ -140,7 +151,10 @@ namespace Mahjong.Unity.Table
                     {
                         int indicator = (index - 4) / 2;
                         if (indicator < board.DoraIndicators.Count)
+                        {
                             projected.Face = TileFaceMapper.ToV3FaceIndex(board.DoraIndicators[indicator]);
+                            projected.FaceIndependentlyVisible = true;
+                        }
                     }
                     bool revealedIndicator = kind == 2 && index >= 4 && index % 2 == 0 &&
                                              (index - 4) / 2 < board.DoraIndicators.Count;
@@ -152,7 +166,13 @@ namespace Mahjong.Unity.Table
                             projected.Selectable = true;
                             projected.CandidateId = candidate.CandidateId;
                             projected.CandidateTileId = candidate.TileId;
-                            if (candidate.TileId.HasValue) projected.Face = TileFaceMapper.ToV3FaceIndex(candidate.TileId.Value);
+                            if (candidate.TileId.HasValue && markedIds.Contains(candidate.TileId.Value))
+                            { projected.Marked = true; projected.MarkedTileId = candidate.TileId.Value; }
+                            if (candidate.TileId.HasValue)
+                            {
+                                projected.Face = TileFaceMapper.ToV3FaceIndex(candidate.TileId.Value);
+                                projected.FaceIndependentlyVisible = own.Cheat?.LifecycleMode != PlayerCheatLifecycleMode.RuntimeArming;
+                            }
                             break;
                         }
                     }
@@ -269,6 +289,9 @@ namespace Mahjong.Unity.Table
             else state.WallDrawHint = "摸牌顺序未知";
 
             PlayerTileMarkState? tileMark = isPrivateAuthorized ? view.Own!.Cheat?.TileMark : null;
+            if (tileMark != null)
+                foreach (PlayerTileMarkGroupState group in tileMark.Groups)
+                    foreach (PlayerMarkedTileState tile in group.Tiles) state.AuthorizedMarkedIds.Add(tile.TileId);
             V3MarkIndex markIndex = BuildMarkIndex(tileMark, ownSeat);
             if (isPrivateAuthorized && view.Own!.Control != null && !view.Own.Control.ControlledByComputer &&
                 !view.Paused && activeTurnAllowed && view.Own.LocalWallPositions != null)
@@ -288,6 +311,7 @@ namespace Mahjong.Unity.Table
                 if (faceIndex >= 0)
                 {
                     state.DoraIndicators.Add(faceIndex);
+                    state.DoraIndicatorIds.Add(tileId);
                     state.DoraIndicatorsMarked.Add(markIndex.IsExposedIndicatorMarked(tileId));
                 }
             }
@@ -332,14 +356,18 @@ namespace Mahjong.Unity.Table
                     if (screenSeat >= 1 && screenSeat <= 3)
                     {
                         IReadOnlyList<uint> knownIds = markIndex.GetOpponentHandTileIds(absSeat);
-                        effectiveTracker.AssignSlots(
-                            screenSeat,
-                            target.Count,
-                            target.SplitDraw,
-                            knownIds,
-                            target.KnownHandSlotFaces,
-                            target.KnownHandTileIds,
-                            target.KnownHandFaces);
+                        // The owner projection identifies the opponent and marked
+                        // entities, but explicitly does not reveal hand order.
+                        // Keep the authorized bubble without fabricating slots.
+                        effectiveTracker.ClearSeat(screenSeat);
+                        var seen = new HashSet<uint>();
+                        foreach (uint id in knownIds)
+                        {
+                            int face = TileFaceMapper.ToV3FaceIndex(id);
+                            if (face < 0 || !seen.Add(id)) continue;
+                            target.KnownHandTileIds.Add(id);
+                            target.KnownHandFaces.Add(face);
+                        }
                     }
                 }
                 else if (screenSeat >= 1 && screenSeat <= 3)
@@ -359,6 +387,7 @@ namespace Mahjong.Unity.Table
                     if (faceIndex >= 0)
                     {
                         state.Hand.Add(faceIndex);
+                        state.HandTileIds.Add(tileId);
                         state.HandMarked.Add(markIndex.IsOwnHandMarked(tileId));
                     }
                 }
@@ -367,6 +396,7 @@ namespace Mahjong.Unity.Table
                 {
                     uint drawnId = view.Own.DrawnTileId.Value;
                     state.Drawn = TileFaceMapper.ToV3FaceIndex(drawnId);
+                    state.DrawnTileId = state.Drawn >= 0 ? drawnId : (uint?)null;
                     state.DrawnMarked = state.Drawn >= 0 && markIndex.IsOwnHandMarked(drawnId);
                 }
 
@@ -398,6 +428,7 @@ namespace Mahjong.Unity.Table
                 int faceIndex = TileFaceMapper.ToV3FaceIndex(discard.TileId);
                 if (faceIndex < 0) continue;
                 target.River.Add(faceIndex);
+                target.RiverTileIds.Add(discard.TileId);
                 target.RiverMarked.Add(markIndex.IsDiscardMarked(discard.TileId, absSeat, (uint)i));
                 if (discard.RiichiDiscard && target.Marker == 0)
                 {
@@ -434,7 +465,8 @@ namespace Mahjong.Unity.Table
                             t2 >= 0 && markIndex.IsExposedMeldMarked(meld.TileIds[2], absSeat),
                             false
                         };
-                        target.Groups.Add(new V3Group(new[] { -1, t1, t2, -1 }, -1, false, -1, closedMarked, false));
+                        target.Groups.Add(new V3Group(new[] { -1, t1, t2, -1 }, -1, false, -1, closedMarked, false,
+                            new uint?[] { null, t1 >= 0 ? meld.TileIds[1] : (uint?)null, t2 >= 0 ? meld.TileIds[2] : (uint?)null, null }));
                     }
                     else
                     {
@@ -452,6 +484,7 @@ namespace Mahjong.Unity.Table
 
                 var values = new int[tileCount];
                 var marked = new bool[tileCount];
+                var tileIds = new uint?[tileCount];
                 int calledFace = meld.CalledTileId.HasValue
                     ? TileFaceMapper.ToV3FaceIndex(meld.CalledTileId.Value)
                     : -1;
@@ -472,6 +505,7 @@ namespace Mahjong.Unity.Table
                 {
                     uint calledId = meld.CalledTileId!.Value;
                     values[calledIndex] = calledFace;
+                    tileIds[calledIndex] = calledId;
                     marked[calledIndex] = markIndex.IsExposedMeldMarked(calledId, absSeat);
                     bool skippedCalled = false;
                     bool skippedAdded = false;
@@ -494,6 +528,7 @@ namespace Mahjong.Unity.Table
                         }
                         int face = TileFaceMapper.ToV3FaceIndex(id);
                         values[write] = face;
+                        if (face >= 0) tileIds[write] = id;
                         marked[write] = face >= 0 && markIndex.IsExposedMeldMarked(id, absSeat);
                         write++;
                     }
@@ -505,13 +540,15 @@ namespace Mahjong.Unity.Table
                         uint id = meld.TileIds[t];
                         int face = TileFaceMapper.ToV3FaceIndex(id);
                         values[t] = face;
+                        if (face >= 0) tileIds[t] = id;
                         marked[t] = face >= 0 && markIndex.IsExposedMeldMarked(id, absSeat);
                     }
                 }
 
                 bool stackAdded = added && addedValue >= 0;
                 bool addedMarked = stackAdded && addedTileId.HasValue && markIndex.IsExposedMeldMarked(addedTileId.Value, absSeat);
-                target.Groups.Add(new V3Group(values, calledIndex, stackAdded, stackAdded ? addedValue : -1, marked, addedMarked));
+                target.Groups.Add(new V3Group(values, calledIndex, stackAdded, stackAdded ? addedValue : -1, marked, addedMarked,
+                    tileIds, stackAdded ? addedTileId : null));
             }
         }
 

@@ -886,19 +886,21 @@ namespace Mahjong.Unity.Table
 
     public sealed class PlayerLocalWallPositions
     {
-        public PlayerLocalWallPositions(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount)
+        public PlayerLocalWallPositions(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount, int? dealtRoundOrdinal = null)
         {
             Start = start;
             EndExclusive = endExclusive;
             OccupiedSlots = PlayerTableCopy.UInt32List(occupiedSlots);
             RinshanPointer = rinshanPointer;
             ReplacementCount = replacementCount;
+            DealtRoundOrdinal = dealtRoundOrdinal;
         }
         public uint Start { get; }
         public uint EndExclusive { get; }
         public IReadOnlyList<uint> OccupiedSlots { get; }
         public uint RinshanPointer { get; }
         public uint ReplacementCount { get; }
+        public int? DealtRoundOrdinal { get; }
     }
 
     public sealed class PlayerOwnState
