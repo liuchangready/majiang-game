@@ -7,7 +7,9 @@ using Mahjong.LocalHost;
 using Mahjong.Domain.Stacking;
 using Mahjong.Domain;
 using Mahjong.Unity.UI;
+using Mahjong.Unity.UI.Session;
 using Mahjong.Unity.Table;
+using Mahjong.Client;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -26,7 +28,8 @@ namespace Mahjong.Unity.App
 
     public sealed class AppRouter : IAppNavigation, ILocalLiteNavigation,
         ILocalLiteOpeningShuffleNavigation, ILocalLitePreparationNavigation, ILocalLiteMatchNavigation,
-        ILocalLiteRoundSettlementSource
+        ILocalLiteRoundSettlementSource, ILocalLiteDisplayedScoreBridge, ILocalLiteSettlementReconciliation,
+        ILocalLiteContinuationReconciliation
     {
         private readonly AppComposition _composition;
         private readonly BackRouter _backRouter;
@@ -39,7 +42,60 @@ namespace Mahjong.Unity.App
         private bool _currentRoundRecorded;
         private bool _settlementOpening;
         private string? _lastAutoOpenedSettlementRoundId;
+        private string? _pendingSettlementRoundId;
+        private string? _uncertainSettlementRoundId;
+        private bool _settlementRecordUncertain;
+        private string? _pendingSettlementMatchId;
+        private ulong _settlementObservedVersion, _settlementRejectedVersion;
+        private bool _settlementRejected;
+        private double _settlementLoadRetryAt;
+        private SessionCoordinator? _settlementSession;
+#if UNITY_EDITOR
+        // Editor-only boundary wrappers let integration tests inject transport and
+        // scene failures while the real LocalHost remains the record authority.
+        private Func<Func<Task<LocalMatchSnapshot>>, Task<LocalMatchSnapshot>>? _settlementRecordTestBoundary;
+        private Func<Func<Task<bool>>, Task<bool>>? _settlementLoadTestBoundary;
+#endif
         private LocalLiteRoundSettlementSummary? _lastRoundSettlementSummary;
+        private string? _displayedScoreSession, _displayedScoreRoom, _displayedScoreRound, _displayedScoreScope;
+        private long _displayedScoreGeneration;
+        private ulong _displayedScoreOwnerEpoch, _displayedScoreBindingEpoch, _displayedScoreConnectionEpoch;
+        private long[]? _displayedScores;
+        private bool _displayedScoreAnimate;
+
+        public void CaptureDisplayedScores(string sessionId, string roomId, string roundId, string scopeId, long generation,
+            ulong ownerEpoch, ulong bindingEpoch, ulong connectionEpoch,
+            IReadOnlyList<long> scores, bool animate)
+        {
+            if (!_composition.Config.localLiteMode || _currentScene != SceneId.Table || scores.Count != 4 ||
+                string.IsNullOrEmpty(sessionId) || string.IsNullOrEmpty(roomId) || string.IsNullOrEmpty(roundId) ||
+                _composition.CurrentProductMatch?.RoundId != roundId) return;
+            _displayedScoreSession = sessionId; _displayedScoreRoom = roomId; _displayedScoreRound = roundId; _displayedScoreScope = scopeId;
+            _displayedScoreGeneration = generation;
+            _displayedScoreOwnerEpoch = ownerEpoch; _displayedScoreBindingEpoch = bindingEpoch;
+            _displayedScoreConnectionEpoch = connectionEpoch;
+            _displayedScores = new[] { scores[0], scores[1], scores[2], scores[3] };
+            _displayedScoreAnimate = animate;
+        }
+
+        public bool TryTakeDisplayedScores(string sessionId, string roomId, string roundId, string scopeId, long generation,
+            ulong ownerEpoch, ulong bindingEpoch, ulong connectionEpoch,
+            out IReadOnlyList<long> scores, out bool animate)
+        {
+            scores = Array.Empty<long>(); animate = false;
+            if (_displayedScores == null) return false;
+            if (_displayedScoreSession != sessionId || _displayedScoreRoom != roomId || _displayedScoreRound != roundId ||
+                _displayedScoreScope != scopeId || _displayedScoreGeneration != generation ||
+                _displayedScoreOwnerEpoch != ownerEpoch || _displayedScoreBindingEpoch != bindingEpoch ||
+                _displayedScoreConnectionEpoch != connectionEpoch)
+            {
+                _displayedScores = null;
+                return false;
+            }
+            scores = _displayedScores; animate = _displayedScoreAnimate;
+            _displayedScores = null;
+            return true;
+        }
         private SessionCoordinator? _openingSession;
         private string? _openingMatchId, _openingRoundId;
         private ulong _openingVersion, _openingSequence;
@@ -98,7 +154,7 @@ namespace Mahjong.Unity.App
 
         public void OpenSettlement()
         {
-            _ = OpenSettlementAsync();
+            _ = OpenSettlementAsync(_pendingSettlementRoundId);
         }
 
         public bool TryOpenLocalMatchSettlement(string roundId)
@@ -108,26 +164,140 @@ namespace Mahjong.Unity.App
                 string.Equals(_lastAutoOpenedSettlementRoundId, roundId, StringComparison.Ordinal) ||
                 _composition.CurrentProductMatch is not { } match ||
                 !string.Equals(match.RoundId, roundId, StringComparison.Ordinal)) return false;
-            _lastAutoOpenedSettlementRoundId = roundId;
-            OpenSettlement();
+            _pendingSettlementRoundId = roundId;
+            _pendingSettlementMatchId = match.MatchId;
+            _settlementSession = _composition.SessionCoordinator;
+            _settlementLoadRetryAt = 0;
+            _ = OpenSettlementAsync(roundId);
             return true;
         }
 
-        private async Task OpenSettlementAsync()
+        public void ReconcilePendingSettlement(string roundId, ulong stateVersion)
+        {
+            if (_currentScene != SceneId.Table) return;
+            if (_pendingSettlementRoundId == null || _pendingSettlementRoundId == roundId)
+                _settlementObservedVersion = Math.Max(_settlementObservedVersion, stateVersion);
+            if (_settlementOpening || _isTransitioning || _pendingSettlementRoundId != roundId) return;
+            var match = _composition.CurrentProductMatch;
+            if (match == null || match.MatchId != _pendingSettlementMatchId ||
+                !ReferenceEquals(_settlementSession, _composition.SessionCoordinator)) return;
+            if (_settlementLoadRetryAt > 0 && Time.realtimeSinceStartupAsDouble >= _settlementLoadRetryAt &&
+                _currentRoundRecorded && HasRoundRecord(match, roundId))
+            {
+                _settlementLoadRetryAt = 0;
+                _ = OpenSettlementAsync(roundId);
+                return;
+            }
+            if (_settlementRejected && _settlementObservedVersion > _settlementRejectedVersion && match.RoundId == roundId)
+            {
+                _settlementRejected = false;
+                _ = OpenSettlementAsync(roundId);
+                return;
+            }
+            if (!_settlementRecordUncertain || !HasRoundRecord(match, roundId)) return;
+            _settlementRecordUncertain = false;
+            _uncertainSettlementRoundId = null;
+            _currentRoundRecorded = true;
+            _ = OpenSettlementAsync(roundId);
+        }
+
+        private static bool HasRoundRecord(LocalMatchSnapshot? match, string? roundId)
+        {
+            if (match == null || string.IsNullOrEmpty(roundId)) return false;
+            foreach (LocalMatchRoundRecord record in match.Records)
+                if (string.Equals(record.RoundId, roundId, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        private async Task OpenSettlementAsync(string? expectedRoundId)
         {
             if (_settlementOpening) return;
             _settlementOpening = true;
             long generation = Volatile.Read(ref _navigationGeneration);
+            var session = _composition.SessionCoordinator;
+            string? matchId = _composition.CurrentProductMatch?.MatchId;
+            ulong attemptedVersion = _settlementObservedVersion;
             try
             {
                 if (_composition.CurrentProductMatch != null && !_currentRoundRecorded)
                 {
-                    await _composition.CompleteProductRoundAsync(CancellationToken.None);
-                    if (generation != Volatile.Read(ref _navigationGeneration)) return;
-                    _currentRoundRecorded = true;
+                    var before = _composition.CurrentProductMatch;
+                    if (HasRoundRecord(before, expectedRoundId)) _currentRoundRecorded = true;
+                    else
+                    {
+                        if (_settlementRecordUncertain &&
+                            string.Equals(_uncertainSettlementRoundId, expectedRoundId, StringComparison.Ordinal)) return;
+                        try
+                        {
+#if UNITY_EDITOR
+                            if (_settlementRecordTestBoundary != null)
+                                await _settlementRecordTestBoundary(() => _composition.CompleteProductRoundAsync(CancellationToken.None));
+                            else
+#endif
+                                await _composition.CompleteProductRoundAsync(CancellationToken.None);
+                        }
+                        catch (InvalidOperationException ex) when (ex.Data[LocalRoundRecordFailure.NotTerminalMarker] is true)
+                        {
+                            if (generation != Volatile.Read(ref _navigationGeneration) ||
+                                !ReferenceEquals(session, _composition.SessionCoordinator) ||
+                                _composition.CurrentProductMatch?.MatchId != matchId) return;
+                            _uncertainSettlementRoundId = null;
+                            _settlementRecordUncertain = false;
+                            _settlementRejected = true;
+                            // A newer projection can arrive while the rejected
+                            // recording call is in flight; do not lose that update.
+                            _settlementRejectedVersion = attemptedVersion;
+                            LocalLiteRunContext.SetPublicError("LOCAL_MATCH_ROUND_NOT_TERMINAL");
+                            return;
+                        }
+                        catch
+                        {
+                            if (generation != Volatile.Read(ref _navigationGeneration) ||
+                                !ReferenceEquals(session, _composition.SessionCoordinator) ||
+                                _composition.CurrentProductMatch?.MatchId != matchId) return;
+                            // Reconcile against the match record before deciding whether
+                            // the result was committed. Never replay an unknown outcome.
+                            var afterFailure = _composition.CurrentProductMatch;
+                            if (afterFailure?.MatchId != matchId || !HasRoundRecord(afterFailure, expectedRoundId))
+                            {
+                                _uncertainSettlementRoundId = expectedRoundId;
+                                _settlementRecordUncertain = true;
+                                throw;
+                            }
+                        }
+                        if (generation != Volatile.Read(ref _navigationGeneration) ||
+                            !ReferenceEquals(session, _composition.SessionCoordinator) ||
+                            _composition.CurrentProductMatch?.MatchId != matchId) return;
+                        _currentRoundRecorded = true;
+                    }
                 }
                 _lastRoundSettlementSummary = _composition.CurrentTerminalRoundSummary ?? _lastRoundSettlementSummary;
-                await LoadAsync(SceneId.Settlement);
+                Task<bool> load;
+#if UNITY_EDITOR
+                if (_settlementLoadTestBoundary != null)
+                    load = _settlementLoadTestBoundary(() => LoadAsync(SceneId.Settlement));
+                else
+#endif
+                    load = LoadAsync(SceneId.Settlement);
+                long loadGeneration = Volatile.Read(ref _navigationGeneration);
+                bool loaded = await load;
+                if (loadGeneration != Volatile.Read(ref _navigationGeneration) ||
+                    !ReferenceEquals(session, _composition.SessionCoordinator) ||
+                    _composition.CurrentProductMatch?.MatchId != matchId) return;
+                if (loaded)
+                {
+                    _lastAutoOpenedSettlementRoundId = expectedRoundId;
+                    _pendingSettlementRoundId = null;
+                    _pendingSettlementMatchId = null;
+                    _uncertainSettlementRoundId = null;
+                    _settlementRecordUncertain = false;
+                    _settlementRejected = false;
+                    _settlementLoadRetryAt = 0;
+                    _settlementSession = null;
+                }
+                else if (_currentScene == SceneId.Table && _pendingSettlementRoundId == expectedRoundId &&
+                         HasRoundRecord(_composition.CurrentProductMatch, expectedRoundId))
+                    _settlementLoadRetryAt = Time.realtimeSinceStartupAsDouble + 1;
             }
             catch (Exception ex)
             {
@@ -151,7 +321,7 @@ namespace Mahjong.Unity.App
                     match.RoundWind, match.RoundNumber, match.Honba,
                     match.Finished ? match.FinalScores : match.Scores,
                     match.Finished, match.RankingSeats,
-                    LastRoundSettlement);
+                    LastRoundSettlement, match.FinishReason);
             }
         }
 
@@ -226,14 +396,36 @@ namespace Mahjong.Unity.App
             IReadOnlyList<ShuffleSelection?>? selections = TakePreparedSelections(preparation);
             LocalMatchSnapshot? match = _composition.CurrentProductMatch;
             if (selections == null || match == null || match.Finished || !_currentRoundRecorded)
-                return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
-            if (_startInFlight != 0 || _isTransitioning) return LocalGameStartResult.Busy();
+                return LocalGameStartResult.Rejected(LocalGameStartResult.UnexpectedFailureCode);
+            if (_startInFlight != 0 || _isTransitioning) return LocalGameStartResult.RejectedBusy();
             ShutdownResult closed = await _composition.ShutdownAsync("NEXT_MATCH_ROUND");
             if (!closed.MenuAllowed) return TerminalStartResult();
             LocalGameStartResult result = await StartLocalGameCoreAsync(
                 null, _lastCharacterId, null, selections, true);
             if (result.Status == LocalGameStartStatus.Started) _currentRoundRecorded = false;
             return result;
+        }
+
+        public LocalLiteContinuationEvidence CheckContinuation(string settledRoundId, string sessionId, string roomId, string scopeId, string accountId,
+            ulong ownerEpoch, ulong bindingEpoch, ulong connectionEpoch)
+        {
+            if (_composition.IsTerminal) return LocalLiteContinuationEvidence.Terminal;
+            if (IsStartInFlight || _isTransitioning || _composition.IsShutdownInProgress) return LocalLiteContinuationEvidence.Unknown;
+            LocalMatchSnapshot? match = _composition.CurrentProductMatch;
+            SessionViewState? current = _composition.SessionCoordinator?.Current;
+            if (match == null || !HasRoundRecord(match, settledRoundId) || current?.Binding == null ||
+                current.State != TableConnectionState.Ready || current.Binding.SessionId != sessionId ||
+                current.Binding.RoomId != roomId || current.Binding.ScopeId != scopeId || current.Binding.AccountId != accountId ||
+                current.Binding.OwnerEpoch != ownerEpoch || current.Binding.BindingEpoch != bindingEpoch ||
+                current.Binding.ConnectionEpoch != connectionEpoch) return LocalLiteContinuationEvidence.Unknown;
+            if (_currentScene == SceneId.Table && current.PlayerSnapshot?.RoundId == match.RoundId && match.RoundId != settledRoundId)
+                return LocalLiteContinuationEvidence.Started;
+            if (_currentScene == SceneId.Settlement && current.PlayerSnapshot?.RoundId == settledRoundId &&
+                current.Binding.Role == 1 && current.PlayerSnapshot.PrivateView?.Seat == current.Binding.SeatId &&
+                current.PlayerSnapshot.PrivateView?.Control is { ControlledByComputer: false } &&
+                current.Binding.SessionId == sessionId && current.Binding.RoomId == roomId && current.Binding.ScopeId == scopeId)
+                return LocalLiteContinuationEvidence.NotStarted;
+            return LocalLiteContinuationEvidence.Unknown;
         }
 
         private IReadOnlyList<ShuffleSelection?>? TakePreparedSelections(ILocalLiteOpeningPreparation preparation)
@@ -438,6 +630,12 @@ namespace Mahjong.Unity.App
 
                 _lastCharacterId = characterId;
                 _lastAutoOpenedSettlementRoundId = null;
+                _pendingSettlementRoundId = null;
+                _pendingSettlementMatchId = null;
+                _uncertainSettlementRoundId = null;
+                _settlementRecordUncertain = false;
+                _settlementRejected = false; _settlementObservedVersion = 0; _settlementRejectedVersion = 0;
+                _settlementLoadRetryAt = 0; _settlementSession = null;
                 _lastRoundSettlementSummary = null;
                 if (_composition.Config.localLiteMode)
                     LocalLiteRunContext.RecordStage(scenarioId, "table");
@@ -614,6 +812,11 @@ namespace Mahjong.Unity.App
                 await _composition.EndProductMatchAsync(CancellationToken.None);
                 _currentRoundRecorded = false;
                 _lastAutoOpenedSettlementRoundId = null;
+                _pendingSettlementRoundId = null;
+                _pendingSettlementMatchId = null;
+                _uncertainSettlementRoundId = null;
+                _settlementRecordUncertain = false;
+                _settlementRejected = false; _settlementObservedVersion = 0; _settlementRejectedVersion = 0;
                 _lastRoundSettlementSummary = null;
                 bool loaded = await LoadAsyncInternal(SceneId.Menu);
                 if (loaded && _composition.Config.localLiteMode)

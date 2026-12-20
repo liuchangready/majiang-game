@@ -284,7 +284,7 @@ namespace Mahjong.Unity.Spectator
             return true;
         }
 
-        private static PublicMatchView? GetAuthorizedMatchView(SessionViewState state)
+        public static PublicMatchView? GetAuthorizedMatchView(SessionViewState state)
         {
             if (!IsContextConsistent(state)) return null;
 
@@ -307,6 +307,11 @@ namespace Mahjong.Unity.Spectator
             }
 
             string roundId = matchView.SettlementRoundId ?? state.PublicSnapshot?.RoundId ?? state.PlayerSnapshot?.RoundId ?? string.Empty;
+            return ExtractRoundFromView(matchView, roundId);
+        }
+
+        public static RoundSettlementView? ExtractRoundFromView(PublicMatchView matchView, string roundId)
+        {
             if (matchView.SettlementEvents == null || matchView.SettlementEvents.Count == 0)
             {
                 return null;
@@ -325,9 +330,27 @@ namespace Mahjong.Unity.Spectator
             var tenpaiSeats = new List<int>();
             var payments = new List<PointTransferItem>();
             var newScores = new List<SeatScoreItem>();
+            // A sequence identifies an event within this authorized round snapshot.
+            // Conflicting payloads for the same sequence are not two transfers and
+            // neither can be selected safely without a fresh authoritative view.
+            var bySequence = new Dictionary<ulong, PublicEventEnvelope>();
+            foreach (PublicEventEnvelope env in matchView.SettlementEvents)
+            {
+                if (env.EventSeq == 0) continue;
+                if (bySequence.TryGetValue(env.EventSeq, out var prior))
+                {
+                    if (!prior.Equals(env)) return null;
+                }
+                else bySequence.Add(env.EventSeq, env);
+            }
+            // Envelopes are immutable snapshots here. Exact duplicate envelopes may
+            // be delivered again as settlement projections are refreshed. Do not
+            // deduplicate individual payments: equal transfers can both be real.
+            var seenEvents = new HashSet<PublicEventEnvelope>();
 
             foreach (PublicEventEnvelope env in matchView.SettlementEvents)
             {
+                if (!seenEvents.Add(env)) continue;
                 if (env.TsumoWin != null)
                 {
                     kind = WinKind.Tsumo;

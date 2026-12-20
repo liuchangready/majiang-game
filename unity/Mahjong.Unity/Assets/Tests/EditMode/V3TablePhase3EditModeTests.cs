@@ -617,8 +617,8 @@ namespace Mahjong.Unity.Tests.EditMode
                     new long[] { 0, 0, 0, 0 });
                 var drawState = new SessionViewState(3, TableConnectionState.Ready, binding, null, drawSnap, null, null, null);
                 presenter.UpdateSessionState(drawState);
-                StringAssert.Contains("尚未到达", paymentsText.text, "Mismatched roundId summary must be ignored.");
-                StringAssert.Contains("尚未到达", newScoresText.text, "Mismatched roundId summary must not fill NewScores.");
+                Assert.AreEqual("【点棒收付变动】\n权威点棒明细暂无", paymentsText.text, "Mismatched roundId summary must be ignored.");
+                Assert.AreEqual("【结算后点棒】: 数据暂无", newScoresText.text, "Mismatched roundId summary must not fill NewScores.");
 
                 // 3b. Authoritative Noten-bappu deltas arrived with matching roundId
                 nav.LastRoundSettlement = new LocalLiteRoundSettlementSummary(

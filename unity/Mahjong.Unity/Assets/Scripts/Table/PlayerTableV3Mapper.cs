@@ -112,6 +112,15 @@ namespace Mahjong.Unity.Table
             return $"{windChar}{roundPart}局";
         }
 
+        // Local Lite's authority uses 1..4 for the round wind. The shared V3
+        // mapper and seat winds retain their existing zero-based contract.
+        public static string FormatLocalLiteRoundName(uint roundWind, uint roundNumber)
+        {
+            return roundWind is >= 1 and <= 4
+                ? FormatRoundName(roundWind - 1, roundNumber)
+                : string.Empty;
+        }
+
         public static bool IsBeamCandidateSelectable(PlayerOwnState? own, PlayerBoardState board, PlayerBeamSwapCandidateState? candidate)
         {
             var wall = own?.LocalWallPositions;

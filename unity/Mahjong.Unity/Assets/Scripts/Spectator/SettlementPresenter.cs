@@ -35,12 +35,49 @@ namespace Mahjong.Unity.Spectator
         private bool _restarting;
         private bool _returningToMenu;
         private ILocalLiteOpeningPreparation? _activePreparation;
+        private LocalLiteOpeningPreparationDialog? _openingDialog;
+        private long _continuationEpoch;
+        private bool _matchFinished;
+        private bool _settlementReady;
+        private bool _authorityCanContinue;
+        private ulong? _lastControlEpoch;
+        private string? _pendingContinuationRoundId;
+        private SessionBindingView? _settlementBinding;
+        private SessionBindingView? _revokedSettlementBinding;
+        private string? _revokedRoundId, _revokedPendingRoundId;
+        private double _revokedContinueAt, _revokedCountdownStart;
+        private bool _revokedCountdownFast;
         private string? _countdownRoundId;
         private double _continueAt = double.PositiveInfinity;
+        private double _countdownStartedAt;
+        private bool _countdownFast;
+        private string? _countdownTitlePrefix;
+        private string? _scoreRoundId;
+        private long[]? _scoreFrom, _scoreTo;
+        private bool _scoreMotion;
+        private double _scoreStartedAt;
+        private RectTransform? _settlementPanel;
+        private CanvasGroup? _settlementPanelGroup;
+        private Vector2 _settlementPanelPosition;
+        private float _paymentsBaseAlpha = 1f;
+        private double _settlementEntranceAt;
+        private string? _mergedRoundId;
+        private readonly List<PublicEventEnvelope> _mergedEvents = new List<PublicEventEnvelope>();
+        private bool _mergedConflict;
+        private ulong _lastSettlementEventSequence;
+        private int _scoreDealer = -1, _scoreWinner = -1;
+        private uint? _settlementHonba, _settlementSticks;
+        private readonly bool[] _scorePayers = new bool[4];
+        private int[]? _rankingSeats;
+        private long[]? _rankingScores;
+        private string _rankingReason = string.Empty;
+        private double _rankingStartedAt;
+        private bool _rankingMotion;
 
         private IAppNavigation? _navigation;
         private ISessionView? _sessionView;
         private long _lastGeneration = -1;
+        private long _lastAcceptanceSequence;
         private string? _lastLiteSettlementRound;
         private readonly FocusRouter _focusRouter = new FocusRouter();
 
@@ -96,8 +133,15 @@ namespace Mahjong.Unity.Spectator
 
         public void Initialize(IAppNavigation navigation, ISessionView? sessionView = null)
         {
+            // AppRoot and the scene binding can initialize the same presenter in
+            // the same frame. Preserve the consumed score bridge and deadline.
+            if (ReferenceEquals(_navigation, navigation) && ReferenceEquals(_sessionView, sessionView) &&
+                _localLiteMode == LocalLiteRunContext.Enabled) return;
             _navigation = navigation;
             _localLiteMode = LocalLiteRunContext.Enabled;
+            if (_localLiteMode && _restartButton != null)
+                SetLiteLabel(_restartButton, (navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress != null ? "确定" : "再开一局",
+                    (navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress != null ? "Confirm" : "New round");
             Rebind(sessionView);
         }
 
@@ -110,6 +154,9 @@ namespace Mahjong.Unity.Spectator
 
             _sessionView = sessionView;
             _lastGeneration = -1;
+            _lastAcceptanceSequence = 0;
+            _revokedSettlementBinding = null;
+            _revokedRoundId = null; _revokedPendingRoundId = null;
             ClearDisplay();
 
             if (isActiveAndEnabled && _sessionView != null)
@@ -178,10 +225,43 @@ namespace Mahjong.Unity.Spectator
 
         private void Update()
         {
+            RefreshCountdownTitle();
+            RenderSettlementEntrance();
+            RenderAnimatedScores();
+            RenderRankingRows();
+            ReconcilePendingContinuation();
             if (Time.realtimeSinceStartupAsDouble < _continueAt) return;
+            if (!_settlementReady) return;
             _continueAt = double.PositiveInfinity;
             if ((_navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress is { Finished: false })
                 BeginNextRound();
+        }
+
+        private void ReconcilePendingContinuation()
+        {
+            if (_restarting || _matchFinished || !_settlementReady || _settlementBinding == null ||
+                string.IsNullOrEmpty(_pendingContinuationRoundId) ||
+                _navigation is not ILocalLiteContinuationReconciliation reconciliation) return;
+            var evidence = reconciliation.CheckContinuation(_pendingContinuationRoundId!, _settlementBinding.SessionId,
+                _settlementBinding.RoomId, _settlementBinding.ScopeId, _settlementBinding.AccountId,
+                _settlementBinding.OwnerEpoch, _settlementBinding.BindingEpoch, _settlementBinding.ConnectionEpoch);
+            if (evidence == LocalLiteContinuationEvidence.NotStarted)
+            {
+                _pendingContinuationRoundId = null;
+                if (_restartButton != null && _restartButton.isActiveAndEnabled) _restartButton.interactable = true;
+                if (_titleText != null) _titleText.text = "下局未开始，可以重试";
+            }
+            else if (evidence == LocalLiteContinuationEvidence.Terminal)
+            {
+                if (_restartButton != null) _restartButton.interactable = false;
+            }
+        }
+
+        private void RefreshCountdownTitle()
+        {
+            if (_titleText == null || _countdownTitlePrefix == null || double.IsInfinity(_continueAt)) return;
+            double remaining = Math.Max(0, _continueAt - Time.realtimeSinceStartupAsDouble);
+            _titleText.text = _countdownTitlePrefix + $"（{remaining:0.0} 秒后开始下局）";
         }
 
         private void OnDestroy()
@@ -226,7 +306,95 @@ namespace Mahjong.Unity.Spectator
             {
                 return;
             }
+            bool newerGeneration = state.Generation > _lastGeneration;
+            if (!newerGeneration && state.AcceptanceSequence > 0 && state.AcceptanceSequence < _lastAcceptanceSequence) return;
+
+            if (_localLiteMode)
+            {
+                SessionBindingView? binding = state.Binding;
+                if (binding == null)
+                {
+                    if (_settlementBinding != null)
+                    {
+                        _revokedSettlementBinding = _settlementBinding;
+                        _revokedRoundId = _countdownRoundId;
+                        _revokedPendingRoundId = _restarting ? _countdownRoundId : _pendingContinuationRoundId;
+                        _revokedCountdownStart = _countdownStartedAt;
+                        _revokedCountdownFast = _countdownFast;
+                        _revokedContinueAt = _activePreparation != null && double.IsInfinity(_continueAt) && _countdownStartedAt > 0
+                            ? _countdownStartedAt + (_countdownFast ? FourWindsNoticeSeconds : AutoContinueSeconds) : _continueAt;
+                    }
+                    if (newerGeneration) _lastAcceptanceSequence = 0;
+                    _lastGeneration = state.Generation;
+                    if (state.AcceptanceSequence > 0) _lastAcceptanceSequence = state.AcceptanceSequence;
+                    ClearDisplay();
+                    if (_restartButton != null) _restartButton.gameObject.SetActive(false);
+                    return;
+                }
+                if (_revokedSettlementBinding != null && SameSettlementSession(_revokedSettlementBinding, binding) &&
+                    (binding.OwnerEpoch < _revokedSettlementBinding.OwnerEpoch ||
+                     binding.BindingEpoch < _revokedSettlementBinding.BindingEpoch ||
+                     binding.ConnectionEpoch < _revokedSettlementBinding.ConnectionEpoch ||
+                     (binding.OwnerEpoch == _revokedSettlementBinding.OwnerEpoch &&
+                      binding.BindingEpoch == _revokedSettlementBinding.BindingEpoch &&
+                      binding.ConnectionEpoch == _revokedSettlementBinding.ConnectionEpoch))) return;
+                if (_revokedSettlementBinding != null && SameSettlementSession(_revokedSettlementBinding, binding))
+                {
+                    string? incomingRound = state.PublicSnapshot?.View?.SettlementRoundId ?? state.PlayerSnapshot?.PublicView?.SettlementRoundId;
+                    if (!string.IsNullOrEmpty(_revokedRoundId) && _revokedRoundId == incomingRound)
+                    {
+                        _countdownRoundId = _revokedRoundId; _continueAt = _revokedContinueAt;
+                        _countdownStartedAt = _revokedCountdownStart; _countdownFast = _revokedCountdownFast;
+                        _pendingContinuationRoundId = _revokedPendingRoundId;
+                    }
+                }
+                _revokedSettlementBinding = null; _revokedRoundId = null; _revokedPendingRoundId = null;
+                if (_settlementBinding != null && !SameSettlementBinding(_settlementBinding, binding))
+                {
+                    bool sameSession = SameSettlementSession(_settlementBinding, binding);
+                    if (sameSession && (binding.OwnerEpoch < _settlementBinding.OwnerEpoch ||
+                        binding.BindingEpoch < _settlementBinding.BindingEpoch ||
+                        binding.ConnectionEpoch < _settlementBinding.ConnectionEpoch)) return;
+                    string? oldRound = _countdownRoundId;
+                    double deadline = _continueAt, started = _countdownStartedAt;
+                    bool fast = _countdownFast;
+                    bool hadPreparation = _activePreparation != null;
+                    string? pending = _restarting ? oldRound : _pendingContinuationRoundId;
+                    ClearDisplay();
+                    string? incomingRound = state.PublicSnapshot?.View?.SettlementRoundId ?? state.PlayerSnapshot?.PublicView?.SettlementRoundId;
+                    if (sameSession && !string.IsNullOrEmpty(oldRound) && oldRound == incomingRound)
+                    {
+                        if (hadPreparation && double.IsInfinity(deadline) && started > 0)
+                            deadline = started + (fast ? FourWindsNoticeSeconds : AutoContinueSeconds);
+                        _countdownRoundId = oldRound; _continueAt = deadline;
+                        _countdownStartedAt = started; _countdownFast = fast;
+                        _pendingContinuationRoundId = pending;
+                    }
+                }
+                _settlementBinding = binding;
+                var privateView = state.PlayerSnapshot?.PrivateView;
+                var control = privateView?.Control;
+                bool privateMatches = state.PlayerSnapshot?.SessionId == binding.SessionId && privateView?.Seat == binding.SeatId;
+                if (binding.Role == 1 && privateMatches && control != null)
+                {
+                    if (_lastControlEpoch.HasValue && control.ControlEpoch < _lastControlEpoch.Value) return;
+                    if (_lastControlEpoch.HasValue && control.ControlEpoch != _lastControlEpoch.Value)
+                    {
+                        _continuationEpoch++;
+                        if (_activePreparation != null && double.IsInfinity(_continueAt) && _countdownStartedAt > 0)
+                            _continueAt = _countdownStartedAt + (_countdownFast ? FourWindsNoticeSeconds : AutoContinueSeconds);
+                        _activePreparation = null;
+                        if (_openingDialog != null) Destroy(_openingDialog.gameObject);
+                        _openingDialog = null;
+                    }
+                    _lastControlEpoch = control.ControlEpoch;
+                }
+                _authorityCanContinue = state.State == TableConnectionState.Ready &&
+                    binding.Role == 1 && privateMatches && control is { ControlledByComputer: false };
+            }
+            if (newerGeneration) _lastAcceptanceSequence = 0;
             _lastGeneration = state.Generation;
+            if (state.AcceptanceSequence > 0) _lastAcceptanceSequence = state.AcceptanceSequence;
 
             if (_connectionBanner != null)
             {
@@ -250,6 +418,83 @@ namespace Mahjong.Unity.Spectator
             }
 
             SettlementViewModel settlement = SettlementModelExtractor.Extract(state);
+            if (_localLiteMode)
+            {
+                PublicMatchView? authorized = SettlementViewModel.GetAuthorizedMatchView(state);
+                string roundId = authorized?.SettlementRoundId ?? string.Empty;
+                if (authorized == null)
+                {
+                    ClearDisplay();
+                    if (_restartButton != null) _restartButton.gameObject.SetActive(false);
+                    return;
+                }
+                if (authorized != null && !string.IsNullOrEmpty(roundId))
+                {
+                    ulong eventSequence = 0;
+                    foreach (var item in authorized.SettlementEvents)
+                        eventSequence = Math.Max(eventSequence, item.EventSeq);
+                    if (_mergedRoundId != null && _mergedRoundId != roundId && eventSequence != 0 &&
+                        _lastSettlementEventSequence != 0 && eventSequence < _lastSettlementEventSequence) return;
+                    _lastSettlementEventSequence = Math.Max(_lastSettlementEventSequence, eventSequence);
+                    string? snapshotRound = state.PublicSnapshot?.RoundId ?? state.PlayerSnapshot?.RoundId;
+                    _scoreDealer = authorized.Board != null && string.Equals(snapshotRound, roundId, StringComparison.Ordinal)
+                        ? authorized.Board.DealerSeat : -1;
+                    _settlementHonba = authorized.Board != null && string.Equals(snapshotRound, roundId, StringComparison.Ordinal)
+                        ? authorized.Board.Honba : null;
+                    _settlementSticks = authorized.Board != null && string.Equals(snapshotRound, roundId, StringComparison.Ordinal)
+                        ? authorized.Board.RiichiSticks : null;
+                    if (!string.Equals(_mergedRoundId, roundId, StringComparison.Ordinal) || state.IsFullBaseline)
+                    {
+                        _mergedRoundId = roundId;
+                        _mergedEvents.Clear();
+                        _mergedConflict = false;
+                    }
+                    foreach (PublicEventEnvelope item in authorized.SettlementEvents)
+                    {
+                        bool duplicate = false;
+                        foreach (PublicEventEnvelope previous in _mergedEvents)
+                        {
+                            if (previous.Equals(item)) { duplicate = true; break; }
+                            if (item.EventSeq != 0 && previous.EventSeq == item.EventSeq)
+                            { _mergedConflict = true; break; }
+                        }
+                        if (_mergedConflict) break;
+                        if (!duplicate) _mergedEvents.Add(item.Clone());
+                    }
+                    RoundSettlementView? mergedRound = null;
+                    if (_mergedConflict)
+                    {
+                        _scoreFrom = null; _scoreTo = null; _scoreMotion = false;
+                    }
+                    if (!_mergedConflict)
+                    {
+                        var merged = new PublicMatchView();
+                        merged.SettlementEvents.Add(_mergedEvents);
+                        mergedRound = SettlementViewModel.ExtractRoundFromView(merged, roundId);
+                    }
+                    settlement = new SettlementViewModel(mergedRound, settlement.Match, settlement.Ledger);
+                }
+                else
+                {
+                    _scoreFrom = null; _scoreTo = null; _scoreMotion = false;
+                    _mergedRoundId = null; _mergedEvents.Clear(); _mergedConflict = false;
+                }
+            }
+            if (_localLiteMode && settlement.Round != null && state.Binding != null &&
+                !string.Equals(_scoreRoundId, settlement.Round.RoundId, StringComparison.Ordinal))
+            {
+                _scoreRoundId = settlement.Round.RoundId;
+                _scoreFrom = null; _scoreTo = null; _scoreMotion = false;
+                if (_authorityCanContinue && _navigation is ILocalLiteDisplayedScoreBridge bridge &&
+                    bridge.TryTakeDisplayedScores(state.Binding.SessionId, state.Binding.RoomId,
+                        _scoreRoundId, state.Binding.ScopeId, state.Generation, state.Binding.OwnerEpoch,
+                        state.Binding.BindingEpoch, state.Binding.ConnectionEpoch, out var scores, out bool animate) && scores.Count == 4)
+                {
+                    _scoreFrom = new[] { scores[0], scores[1], scores[2], scores[3] };
+                    _scoreMotion = animate;
+                    if (animate) BeginSettlementEntrance();
+                }
+            }
             UpdateDisplay(settlement);
             if (_localLiteMode && settlement.Round != null &&
                 !string.Equals(_lastLiteSettlementRound, settlement.Round.RoundId, StringComparison.Ordinal))
@@ -264,10 +509,58 @@ namespace Mahjong.Unity.Spectator
             var round = model.Round;
             var match = model.Match;
             var ledger = model.Ledger;
+            _scoreWinner = round?.WinnerSeat ?? -1;
+            Array.Clear(_scorePayers, 0, _scorePayers.Length);
+            if (round != null)
+                foreach (var payment in round.Payments)
+                    if (payment.FromSeat >= 0 && payment.FromSeat < 4 && payment.Amount > 0)
+                        _scorePayers[payment.FromSeat] = true;
             LocalLiteMatchProgress? liteMatch =
                 (_navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress;
+            LocalLiteRoundSettlementSummary? authorizedPaymentSummary = _localLiteMode && _authorityCanContinue
+                ? liteMatch?.LastRoundSettlement ?? (_navigation as ILocalLiteRoundSettlementSource)?.LastRoundSettlement
+                : null;
+            bool hasWinPayments = round != null && authorizedPaymentSummary != null &&
+                string.Equals(round.RoundId, authorizedPaymentSummary.RoundId, StringComparison.Ordinal) &&
+                authorizedPaymentSummary.WinnerSeat >= 0 && authorizedPaymentSummary.WinnerSeat < 4 &&
+                authorizedPaymentSummary.SettlementDeltas.Count == 4;
+            if (hasWinPayments && round!.Payments.Count == 0)
+            {
+                _scoreWinner = authorizedPaymentSummary!.WinnerSeat;
+                for (int seat = 0; seat < 4; seat++)
+                    _scorePayers[seat] = seat != _scoreWinner && authorizedPaymentSummary.SettlementDeltas[seat] < 0;
+            }
+            bool matchFinished = _localLiteMode && (_matchFinished || liteMatch?.Finished == true || match.IsFinished);
+            if (matchFinished && !_matchFinished)
+            {
+                _rankingMotion = _scoreMotion && _scoreFrom != null;
+                _rankingStartedAt = Time.realtimeSinceStartupAsDouble;
+                _scoreMotion = false;
+                FinishSettlementEntrance();
+                RenderAnimatedScores();
+                _continuationEpoch++;
+                _activePreparation = null;
+                if (_openingDialog != null) Destroy(_openingDialog.gameObject);
+                _openingDialog = null;
+                _continueAt = double.PositiveInfinity;
+            }
+            _matchFinished = matchFinished;
             bool fourWinds = round?.DrawReason == "FOUR_WINDS";
-            bool fastContinue = fourWinds && liteMatch is { Finished: false };
+            bool fastContinue = fourWinds && !matchFinished && liteMatch is { Finished: false };
+            // An in-flight continuation is not an authority loss. Keep the
+            // lifecycle epoch stable while disabling additional submissions.
+            bool ready = round != null && !string.IsNullOrEmpty(round.RoundId) && !matchFinished &&
+                (!_localLiteMode || _authorityCanContinue);
+            if (_localLiteMode && !ready && _settlementReady)
+            {
+                _continuationEpoch++;
+                if (_activePreparation != null && double.IsInfinity(_continueAt) && _countdownStartedAt > 0)
+                    _continueAt = _countdownStartedAt + (_countdownFast ? FourWindsNoticeSeconds : AutoContinueSeconds);
+                _activePreparation = null;
+                if (_openingDialog != null) Destroy(_openingDialog.gameObject);
+                _openingDialog = null;
+            }
+            _settlementReady = ready;
 
             if (_titleText != null)
             {
@@ -281,18 +574,24 @@ namespace Mahjong.Unity.Spectator
                 };
                 _titleText.text = _localLiteMode
                     ? liteMatch == null ? "【单局结算】 G2 Local Lite"
-                        : liteMatch.Finished ? "【整场结算】"
+                        : matchFinished ? "【整场结算】"
                         : fastContinue ? "四风连打，进入下一小局"
                         : "【本局结算】 下一局：" +
                           nextWindLabel +
-                          (liteMatch.RoundNumber + 1) + "局（5 秒后继续）"
+                          (liteMatch.RoundNumber + 1) + "局"
                     : match.IsFinished ? "【终局对局结算】" : "【本局结算】";
             }
 
+            _countdownTitlePrefix = _localLiteMode && !matchFinished && liteMatch is { Finished: false } && round != null
+                ? (fastContinue ? "四风连打，进入下一小局" : _titleText?.text)
+                : null;
+
             if (_localLiteMode && _restartButton != null && liteMatch != null)
             {
-                bool canContinue = round != null && !string.IsNullOrEmpty(round.RoundId) && !liteMatch.Finished;
+                bool canContinue = ready;
                 _restartButton.gameObject.SetActive(canContinue);
+                _restartButton.interactable = canContinue && !_restarting &&
+                    !string.Equals(_pendingContinuationRoundId, round?.RoundId, StringComparison.Ordinal);
                 if (_backButton != null)
                 {
                     RectTransform? backRt = _backButton.GetComponent<RectTransform>();
@@ -301,25 +600,44 @@ namespace Mahjong.Unity.Spectator
                         backRt.anchoredPosition = canContinue ? new Vector2(-150f, -325f) : new Vector2(0f, -325f);
                     }
                 }
-                if (!canContinue)
+                if (matchFinished)
                 {
                     _continueAt = double.PositiveInfinity;
                 }
-                else if (!string.Equals(_countdownRoundId, round!.RoundId, StringComparison.Ordinal))
+                else if (canContinue && !string.Equals(_countdownRoundId, round!.RoundId, StringComparison.Ordinal))
                 {
+                    _continuationEpoch++;
+                    _activePreparation = null;
+                    if (_openingDialog != null) Destroy(_openingDialog.gameObject);
+                    _openingDialog = null;
+                    _restarting = false;
+                    _restartButton.interactable = true;
                     _countdownRoundId = round.RoundId;
                     if (isActiveAndEnabled && !_returningToMenu && !_restarting && _activePreparation == null)
-                        _continueAt = Time.realtimeSinceStartupAsDouble +
-                            (fastContinue ? FourWindsNoticeSeconds : AutoContinueSeconds);
+                    {
+                        _countdownStartedAt = Time.realtimeSinceStartupAsDouble;
+                        _countdownFast = fastContinue;
+                        _continueAt = _countdownStartedAt + (fastContinue ? FourWindsNoticeSeconds : AutoContinueSeconds);
+                    }
+                }
+                else if (canContinue && fastContinue && !_countdownFast && !double.IsInfinity(_continueAt))
+                {
+                    _countdownFast = true;
+                    _continueAt = _countdownStartedAt + FourWindsNoticeSeconds;
                 }
             }
+
+            RefreshCountdownTitle();
 
             // Round settlement
             if (round != null)
             {
                 if (_roundInfoText != null)
                 {
-                    _roundInfoText.text = $"局: {round.RoundId} | 结果: {round.SummaryText}";
+                    string tableFacts = _localLiteMode && _settlementHonba.HasValue && _settlementSticks.HasValue
+                        ? $" | {_settlementHonba.Value}本场 | 供托{_settlementSticks.Value}"
+                        : string.Empty;
+                    _roundInfoText.text = $"局: {round.RoundId} | 结果: {round.SummaryText}{tableFacts}";
                 }
 
                 if (_winSummaryText != null)
@@ -398,7 +716,9 @@ namespace Mahjong.Unity.Spectator
                         }
                         else
                         {
-                            _scoreBreakdownText.text = "【流局听牌席位】\n无人听牌";
+                            // The wire format has no presence bit for an empty
+                            // tenpai list, so it cannot prove that nobody is ready.
+                            _scoreBreakdownText.text = string.Empty;
                         }
                     }
                     else
@@ -416,6 +736,20 @@ namespace Mahjong.Unity.Spectator
 
                 if (_paymentsText != null)
                 {
+                    void AppendWinSupplement(StringBuilder sb)
+                    {
+                        if (!hasWinPayments || authorizedPaymentSummary == null) return;
+                        if (authorizedPaymentSummary.StickAward is long award && award > 0)
+                            sb.AppendLine($"席位{_scoreWinner}获得供托: {award}点");
+                        if (authorizedPaymentSummary.TotalDeltas.Count != 4) return;
+                        sb.Append("整局点数变动: ");
+                        for (int seat = 0; seat < 4; seat++)
+                        {
+                            if (seat != 0) sb.Append(" | ");
+                            long delta = authorizedPaymentSummary.TotalDeltas[seat];
+                            sb.Append($"席位{seat}: {(delta > 0 ? "+" : "")}{delta}点");
+                        }
+                    }
                     if (round.Payments.Count > 0)
                     {
                         var sb = new StringBuilder("【点棒收付变动】\n");
@@ -423,6 +757,16 @@ namespace Mahjong.Unity.Spectator
                         {
                             sb.AppendLine(p.FormatTransfer());
                         }
+                        AppendWinSupplement(sb);
+                        _paymentsText.text = sb.ToString().TrimEnd();
+                    }
+                    else if (hasWinPayments)
+                    {
+                        var sb = new StringBuilder("【本次和牌支付】\n");
+                        for (int seat = 0; seat < 4; seat++)
+                            if (_scorePayers[seat])
+                                sb.AppendLine($"席位{seat} -> 席位{_scoreWinner}: {-authorizedPaymentSummary!.SettlementDeltas[seat]}点");
+                        AppendWinSupplement(sb);
                         _paymentsText.text = sb.ToString().TrimEnd();
                     }
                     else if (_localLiteMode && hasMatchedLiteSummary && liteSummary!.TotalDeltas.Count == 4)
@@ -443,7 +787,7 @@ namespace Mahjong.Unity.Spectator
                         }
                         else
                         {
-                            var sb = new StringBuilder("【点棒收付变动】\n");
+                            var sb = new StringBuilder("【整局点数变动（支付明细暂无）】\n");
                             for (int s = 0; s < 4; s++)
                             {
                                 if (s > 0) sb.Append(" | ");
@@ -456,7 +800,7 @@ namespace Mahjong.Unity.Spectator
                     }
                     else if (_localLiteMode)
                     {
-                        _paymentsText.text = "【点棒收付变动】\n权威点棒明细尚未到达";
+                        _paymentsText.text = "【点棒收付变动】\n权威点棒明细暂无";
                     }
                     else
                     {
@@ -479,6 +823,35 @@ namespace Mahjong.Unity.Spectator
 
                     if (effectiveScores.Count > 0)
                     {
+                        if (_localLiteMode && effectiveScores.Count == 4)
+                        {
+                            var final = new long[4];
+                            var seen = new bool[4];
+                            bool valid = true;
+                            foreach (var item in effectiveScores)
+                            {
+                                if (item.Seat < 0 || item.Seat >= 4 || seen[item.Seat]) { valid = false; break; }
+                                seen[item.Seat] = true; final[item.Seat] = item.Score;
+                            }
+                            if (valid)
+                            {
+                                if (_scoreTo == null)
+                                {
+                                    _scoreTo = final;
+                                    _scoreStartedAt = Time.realtimeSinceStartupAsDouble;
+                                }
+                                else
+                                {
+                                    // Late authoritative corrections are shown immediately.
+                                    for (int s = 0; s < 4; s++)
+                                        if (_scoreTo[s] != final[s]) { _scoreTo = final; _scoreMotion = false; break; }
+                                }
+                                RenderAnimatedScores();
+                            }
+                            else _newScoresText.text = "【结算后点棒】: 数据暂无";
+                        }
+                        else
+                        {
                         var sb = new StringBuilder("【结算后点棒】: ");
                         for (int i = 0; i < effectiveScores.Count; i++)
                         {
@@ -486,10 +859,11 @@ namespace Mahjong.Unity.Spectator
                             sb.Append($"席位{effectiveScores[i].Seat}: {effectiveScores[i].Score}点");
                         }
                         _newScoresText.text = sb.ToString();
+                        }
                     }
                     else if (_localLiteMode)
                     {
-                        _newScoresText.text = "【结算后点棒】: 数据尚未到达";
+                        _newScoresText.text = "【结算后点棒】: 数据暂无";
                     }
                     else
                     {
@@ -510,7 +884,7 @@ namespace Mahjong.Unity.Spectator
             // Match rankings
             if (_matchSummaryRoot != null)
             {
-                _matchSummaryRoot.SetActive(liteMatch?.Finished == true ||
+                _matchSummaryRoot.SetActive(matchFinished ||
                     (!_localLiteMode && (match.IsFinished || match.Rankings.Count > 0)));
             }
 
@@ -518,11 +892,37 @@ namespace Mahjong.Unity.Spectator
             {
                 if (liteMatch?.Finished == true)
                 {
+                    if (_rankingSeats == null && liteMatch.RankingSeats.Count > 0 && liteMatch.Scores.Count == 4)
+                    {
+                        _rankingSeats = new int[liteMatch.RankingSeats.Count];
+                        for (int i = 0; i < _rankingSeats.Length; i++) _rankingSeats[i] = liteMatch.RankingSeats[i];
+                        _rankingScores = new[] { liteMatch.Scores[0], liteMatch.Scores[1], liteMatch.Scores[2], liteMatch.Scores[3] };
+                        _rankingReason = liteMatch.FinishReason;
+                    }
+                    else if (_rankingSeats != null && liteMatch.RankingSeats.Count > 0 && liteMatch.Scores.Count == 4)
+                    {
+                        bool changed = _rankingSeats.Length != liteMatch.RankingSeats.Count;
+                        for (int i = 0; !changed && i < _rankingSeats.Length; i++)
+                            changed = _rankingSeats[i] != liteMatch.RankingSeats[i];
+                        for (int i = 0; !changed && i < 4; i++)
+                            changed = _rankingScores![i] != liteMatch.Scores[i];
+                        if (changed)
+                        {
+                            _rankingSeats = new int[liteMatch.RankingSeats.Count];
+                            for (int i = 0; i < _rankingSeats.Length; i++) _rankingSeats[i] = liteMatch.RankingSeats[i];
+                            _rankingScores = new[] { liteMatch.Scores[0], liteMatch.Scores[1], liteMatch.Scores[2], liteMatch.Scores[3] };
+                            _rankingMotion = false;
+                        }
+                        _rankingReason = liteMatch.FinishReason;
+                    }
                     var sb = new StringBuilder("【整场最终名次】\n");
+                    if (!string.IsNullOrEmpty(liteMatch.FinishReason))
+                        sb.AppendLine("终局原因: " + liteMatch.FinishReason);
                     for (int i = 0; i < liteMatch.RankingSeats.Count; i++)
                     {
                         int seat = liteMatch.RankingSeats[i];
-                        sb.AppendLine($"{i + 1}. 席位{seat}: {liteMatch.Scores[seat]}点");
+                        if (seat < 0 || seat >= liteMatch.Scores.Count) continue;
+                        sb.AppendLine($"{(i == 0 ? "★ " : "")}{i + 1}. 席位{seat}: {liteMatch.Scores[seat]}点");
                     }
                     _matchRankingsText.text = sb.ToString().TrimEnd();
                 }
@@ -544,6 +944,8 @@ namespace Mahjong.Unity.Spectator
                 }
             }
 
+            RenderRankingRows();
+
             // Private ledger
             if (_privateLedger != null)
             {
@@ -553,8 +955,26 @@ namespace Mahjong.Unity.Spectator
 
         public void ClearDisplay()
         {
+            _continuationEpoch++;
+            _settlementBinding = null;
+            _scoreRoundId = null; _scoreFrom = null; _scoreTo = null; _scoreMotion = false;
+            FinishSettlementEntrance();
+            _mergedRoundId = null; _mergedEvents.Clear(); _mergedConflict = false;
+            _lastSettlementEventSequence = 0;
+            _scoreDealer = -1; _scoreWinner = -1; Array.Clear(_scorePayers, 0, _scorePayers.Length);
+            _settlementHonba = null; _settlementSticks = null;
+            _rankingSeats = null; _rankingScores = null; _rankingReason = string.Empty; _rankingMotion = false;
+            _matchFinished = false;
+            _settlementReady = false;
+            _authorityCanContinue = false;
+            _lastControlEpoch = null;
+            _pendingContinuationRoundId = null;
+            if (_openingDialog != null) Destroy(_openingDialog.gameObject);
+            _openingDialog = null;
             _continueAt = double.PositiveInfinity;
             _countdownRoundId = null;
+            _countdownStartedAt = 0; _countdownFast = false;
+            _countdownTitlePrefix = null;
             _lastLiteSettlementRound = null;
             _restarting = false;
             _returningToMenu = false;
@@ -576,6 +996,98 @@ namespace Mahjong.Unity.Spectator
                 _privateLedger.Clear();
             }
         }
+
+        private void RenderAnimatedScores()
+        {
+            if (_newScoresText == null || _scoreTo == null) return;
+            double t = _scoreMotion && _scoreFrom != null
+                ? Math.Max(0, Math.Min(1, (Time.realtimeSinceStartupAsDouble - _scoreStartedAt - 0.280) / 0.360)) : 1;
+            var text = new StringBuilder("【结算后点棒】: ");
+            for (int seat = 0; seat < 4; seat++)
+            {
+                if (seat != 0) text.Append(" | ");
+                long target = _scoreTo[seat];
+                long start = _scoreFrom == null ? target : _scoreFrom[seat];
+                long value = start == target ? target : start + (long)Math.Round((target - start) * t);
+                text.Append($"席位{seat}: {value}点");
+                if (_scoreFrom != null && target != start)
+                    text.Append($" ({(target - start > 0 ? "+" : "")}{target - start})");
+                if (seat == _scoreWinner) text.Append(" 和牌者");
+                if (_scorePayers[seat]) text.Append(" 支付");
+                if (_settlementBinding?.SeatId == seat) text.Append(" 本人");
+                if (seat == _scoreDealer) text.Append(" 庄");
+            }
+            _newScoresText.text = text.ToString();
+        }
+
+        private void RenderRankingRows()
+        {
+            if (_matchRankingsText == null || _rankingSeats == null || _rankingScores == null || !_matchFinished) return;
+            double elapsed = Time.realtimeSinceStartupAsDouble - _rankingStartedAt;
+            float movement = _rankingMotion ? Mathf.Clamp01((float)((elapsed - .2) / .35)) : 1f;
+            bool highlight = !_rankingMotion || elapsed >= .55;
+            var text = new StringBuilder("【整场最终名次】\n");
+            if (!string.IsNullOrEmpty(_rankingReason)) text.AppendLine("终局原因: " + _rankingReason);
+            for (int place = 0; place < _rankingSeats.Length; place++)
+            {
+                int seat = _rankingSeats[place];
+                if (seat < 0 || seat >= _rankingScores.Length) continue;
+                float offset = (place - seat) * (1f - movement) * 1.2f;
+                text.Append($"<voffset={offset.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}em>");
+                if (place == 0 && highlight) text.Append("<color=#E9C46A>★ ");
+                text.Append($"{place + 1}. 席位{seat}: {_rankingScores[seat]}点");
+                if (place == 0 && highlight) text.Append("</color>");
+                text.AppendLine("</voffset>");
+            }
+            _matchRankingsText.text = text.ToString().TrimEnd();
+        }
+
+        private void BeginSettlementEntrance()
+        {
+            Transform? parent = _roundInfoText != null ? _roundInfoText.transform.parent : null;
+            if (parent == null || parent.name != "RoundSettlementPanel" || parent is not RectTransform rect) return;
+            _settlementPanel = rect;
+            _settlementPanelPosition = rect.anchoredPosition;
+            _settlementPanelGroup = rect.GetComponent<CanvasGroup>();
+            if (_settlementPanelGroup == null) _settlementPanelGroup = rect.gameObject.AddComponent<CanvasGroup>();
+            if (_paymentsText != null) _paymentsBaseAlpha = _paymentsText.alpha;
+            if (rect.TryGetComponent<Image>(out var background)) background.color = new Color(.025f, .075f, .14f, .96f);
+            _settlementEntranceAt = Time.realtimeSinceStartupAsDouble;
+            RenderSettlementEntrance();
+        }
+
+        private void RenderSettlementEntrance()
+        {
+            if (_settlementPanel == null || _settlementPanelGroup == null) return;
+            double elapsed = Time.realtimeSinceStartupAsDouble - _settlementEntranceAt;
+            float panel = Mathf.Clamp01((float)((elapsed - .1) / .1));
+            float payments = Mathf.Clamp01((float)((elapsed - .2) / .125));
+            _settlementPanelGroup.alpha = panel;
+            _settlementPanel.anchoredPosition = _settlementPanelPosition + new Vector2(0, -10f * (1f - panel));
+            if (_paymentsText != null) _paymentsText.alpha = _paymentsBaseAlpha * payments;
+            if (elapsed >= .325) FinishSettlementEntrance();
+        }
+
+        private void FinishSettlementEntrance()
+        {
+            if (_settlementPanel == null && _settlementPanelGroup == null) return;
+            if (_settlementPanel != null) _settlementPanel.anchoredPosition = _settlementPanelPosition;
+            if (_settlementPanelGroup != null) _settlementPanelGroup.alpha = 1f;
+            if (_paymentsText != null) _paymentsText.alpha = _paymentsBaseAlpha;
+            _settlementPanel = null; _settlementPanelGroup = null;
+        }
+
+        private static bool SameSettlementBinding(SessionBindingView a, SessionBindingView b) =>
+            SameSettlementSession(a, b) && a.OwnerEpoch == b.OwnerEpoch && a.BindingEpoch == b.BindingEpoch &&
+            a.ConnectionEpoch == b.ConnectionEpoch;
+
+        private static bool SameSettlementSession(SessionBindingView a, SessionBindingView b) =>
+            string.Equals(a.SessionId, b.SessionId, StringComparison.Ordinal) &&
+            string.Equals(a.RoomId, b.RoomId, StringComparison.Ordinal) &&
+            string.Equals(a.TableId, b.TableId, StringComparison.Ordinal) &&
+            a.Role == b.Role && a.SeatId == b.SeatId &&
+            string.Equals(a.ScopeId, b.ScopeId, StringComparison.Ordinal) &&
+            string.Equals(a.AccountId, b.AccountId, StringComparison.Ordinal);
 
         public void OnBackClicked()
         {
@@ -712,20 +1224,32 @@ namespace Mahjong.Unity.Spectator
 
         private void BeginNextRound()
         {
-            if (_restarting || _activePreparation != null || _returningToMenu ||
+            if ((_navigation is ILocalLiteMatchNavigation && !_settlementReady) || _matchFinished || _restarting || _activePreparation != null || _returningToMenu ||
+                (!string.IsNullOrEmpty(_pendingContinuationRoundId) &&
+                 string.Equals(_pendingContinuationRoundId, _countdownRoundId, StringComparison.Ordinal)) ||
                 _restartButton == null || !_restartButton.isActiveAndEnabled) return;
             if ((_navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress is { } match &&
                 (match.Finished || _countdownRoundId == null)) return;
+            _scoreMotion = false;
+            FinishSettlementEntrance();
+            RenderAnimatedScores();
             _continueAt = double.PositiveInfinity;
             if (_navigation is ILocalLitePreparationNavigation prepared && _restartButton != null)
             {
                 try
                 {
                     _activePreparation = prepared.BeginOpeningPreparation();
-                    LocalLiteOpeningPreparationDialog.Show(_restartButton, _activePreparation, () =>
+                    ILocalLiteOpeningPreparation choice = _activePreparation;
+                    long epoch = _continuationEpoch;
+                    string? roundId = _countdownRoundId;
+                    _openingDialog = LocalLiteOpeningPreparationDialog.Show(_restartButton, choice, () =>
                     {
-                        ILocalLiteOpeningPreparation choice = _activePreparation;
+                        if (!isActiveAndEnabled || epoch != _continuationEpoch || _matchFinished ||
+                            !ReferenceEquals(_activePreparation, choice) ||
+                            !string.Equals(roundId, _countdownRoundId, StringComparison.Ordinal) ||
+                            (_navigation as ILocalLiteMatchNavigation)?.CurrentMatchProgress is { Finished: true }) return;
                         _activePreparation = null;
+                        _openingDialog = null;
                         _ = RestartLiteAsync(choice);
                     });
                 }
@@ -743,6 +1267,8 @@ namespace Mahjong.Unity.Spectator
         private async System.Threading.Tasks.Task RestartLiteAsync(ILocalLiteOpeningPreparation? preparation)
         {
             if (_navigation is not ILocalLiteNavigation lite) return;
+            long epoch = _continuationEpoch;
+            _pendingContinuationRoundId = _countdownRoundId;
             _restarting = true;
             if (_restartButton != null) _restartButton.interactable = false;
             if (_titleText != null) _titleText.text = "Closing old round and starting new...";
@@ -755,7 +1281,10 @@ namespace Mahjong.Unity.Spectator
                     : preparation != null && lite is ILocalLitePreparationNavigation prepared
                         ? await prepared.RestartPreparedLocalGameAsync(preparation)
                         : await lite.RestartLocalGameAsync();
+                if (!isActiveAndEnabled || epoch != _continuationEpoch) return;
                 if (result.Status == LocalGameStartStatus.Started) return;
+                if (result.DefinitelyNotStarted || lite is not ILocalLiteMatchNavigation)
+                    _pendingContinuationRoundId = null;
                 if (result.Status != LocalGameStartStatus.Started) LocalLiteRunContext.SetPublicError(result.StableErrorCode ?? result.Status.ToString());
                 if (_titleText != null) _titleText.text = result.IsTerminal
                     ? "Close failed; new round was not started"
@@ -763,13 +1292,18 @@ namespace Mahjong.Unity.Spectator
             }
             catch (Exception ex)
             {
+                if (!isActiveAndEnabled || epoch != _continuationEpoch) return;
                 if (_titleText != null) _titleText.text = "Restart failed: LOCAL_GAME_START_FAILED";
                 Debug.LogWarning("LOCAL_LITE_RESTART_FAILED: LOCAL_GAME_START_FAILED " + ex.GetType().Name);
             }
             finally
             {
-                _restarting = false;
-                if (_restartButton != null) _restartButton.interactable = true;
+                if (epoch == _continuationEpoch)
+                {
+                    _restarting = false;
+                    if (_restartButton != null)
+                        _restartButton.interactable = string.IsNullOrEmpty(_pendingContinuationRoundId);
+                }
             }
         }
     }

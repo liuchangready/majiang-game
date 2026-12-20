@@ -37,15 +37,17 @@ namespace Mahjong.Unity.UI
         private static readonly LocalGameStartResult BusyResult = new LocalGameStartResult(LocalGameStartStatus.Busy, null);
         private static readonly LocalGameStartResult CancelledResult = new LocalGameStartResult(LocalGameStartStatus.Cancelled, null);
 
-        private LocalGameStartResult(LocalGameStartStatus status, string? stableErrorCode)
+        private LocalGameStartResult(LocalGameStartStatus status, string? stableErrorCode, bool definitelyNotStarted = false)
         {
             Status = status;
             StableErrorCode = stableErrorCode;
+            DefinitelyNotStarted = definitelyNotStarted;
         }
 
         public LocalGameStartStatus Status { get; }
 
         public string? StableErrorCode { get; }
+        public bool DefinitelyNotStarted { get; }
 
         /// <summary>True only for the stable terminal status.</summary>
         public bool IsTerminal => Status == LocalGameStartStatus.Terminal;
@@ -58,6 +60,12 @@ namespace Mahjong.Unity.UI
 
         public static LocalGameStartResult Failed(string stableErrorCode) =>
             new LocalGameStartResult(LocalGameStartStatus.Failed, stableErrorCode);
+
+        public static LocalGameStartResult Rejected(string stableErrorCode) =>
+            new LocalGameStartResult(LocalGameStartStatus.Failed, stableErrorCode, definitelyNotStarted: true);
+
+        public static LocalGameStartResult RejectedBusy() =>
+            new LocalGameStartResult(LocalGameStartStatus.Busy, null, definitelyNotStarted: true);
 
         public static LocalGameStartResult Terminal(string stableErrorCode) =>
             new LocalGameStartResult(LocalGameStartStatus.Terminal, stableErrorCode);
@@ -127,16 +135,25 @@ namespace Mahjong.Unity.UI
         public LocalLiteRoundSettlementSummary(
             string roundId,
             IReadOnlyList<long> finalScores,
-            IReadOnlyList<long> totalDeltas)
+            IReadOnlyList<long> totalDeltas, int winnerSeat = -1, int loserSeat = -1,
+            IReadOnlyList<long>? settlementDeltas = null, long? stickAward = null)
         {
             RoundId = roundId ?? string.Empty;
             FinalScores = finalScores ?? Array.Empty<long>();
             TotalDeltas = totalDeltas ?? Array.Empty<long>();
+            WinnerSeat = winnerSeat;
+            LoserSeat = loserSeat;
+            SettlementDeltas = settlementDeltas ?? Array.Empty<long>();
+            StickAward = stickAward;
         }
 
         public string RoundId { get; }
         public IReadOnlyList<long> FinalScores { get; }
         public IReadOnlyList<long> TotalDeltas { get; }
+        public int WinnerSeat { get; }
+        public int LoserSeat { get; }
+        public IReadOnlyList<long> SettlementDeltas { get; }
+        public long? StickAward { get; }
     }
 
     public interface ILocalLiteRoundSettlementSource
@@ -144,11 +161,22 @@ namespace Mahjong.Unity.UI
         LocalLiteRoundSettlementSummary? LastRoundSettlement { get; }
     }
 
+    /// <summary>One-time public scores actually displayed by the previous V3 table.</summary>
+    public interface ILocalLiteDisplayedScoreBridge
+    {
+        void CaptureDisplayedScores(string sessionId, string roomId, string roundId, string scopeId, long generation,
+            ulong ownerEpoch, ulong bindingEpoch, ulong connectionEpoch,
+            IReadOnlyList<long> scores, bool animate);
+        bool TryTakeDisplayedScores(string sessionId, string roomId, string roundId, string scopeId, long generation,
+            ulong ownerEpoch, ulong bindingEpoch, ulong connectionEpoch,
+            out IReadOnlyList<long> scores, out bool animate);
+    }
+
     public sealed class LocalLiteMatchProgress
     {
         public LocalLiteMatchProgress(int roundWind, int roundNumber, int honba,
             IReadOnlyList<long> scores, bool finished, IReadOnlyList<int> rankingSeats,
-            LocalLiteRoundSettlementSummary? lastRoundSettlement = null)
+            LocalLiteRoundSettlementSummary? lastRoundSettlement = null, string finishReason = "")
         {
             RoundWind = roundWind;
             RoundNumber = roundNumber;
@@ -157,6 +185,7 @@ namespace Mahjong.Unity.UI
             Finished = finished;
             RankingSeats = rankingSeats;
             LastRoundSettlement = lastRoundSettlement;
+            FinishReason = finishReason ?? string.Empty;
         }
 
         public int RoundWind { get; }
@@ -166,6 +195,7 @@ namespace Mahjong.Unity.UI
         public bool Finished { get; }
         public IReadOnlyList<int> RankingSeats { get; }
         public LocalLiteRoundSettlementSummary? LastRoundSettlement { get; }
+        public string FinishReason { get; }
     }
 
     public interface ILocalLiteMatchNavigation
@@ -175,6 +205,19 @@ namespace Mahjong.Unity.UI
         Task<LocalGameStartResult> StartPreparedLocalMatchAsync(
             Mahjong.Domain.MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation);
         Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(ILocalLiteOpeningPreparation preparation);
+    }
+
+    public interface ILocalLiteSettlementReconciliation
+    {
+        void ReconcilePendingSettlement(string roundId, ulong stateVersion);
+    }
+
+    public enum LocalLiteContinuationEvidence { Unknown, NotStarted, Started, Terminal }
+
+    public interface ILocalLiteContinuationReconciliation
+    {
+        LocalLiteContinuationEvidence CheckContinuation(string settledRoundId, string sessionId, string roomId, string scopeId, string accountId,
+            ulong ownerEpoch, ulong bindingEpoch, ulong connectionEpoch);
     }
 
     public static class LocalLiteOpeningShuffleChoice

@@ -29,6 +29,17 @@ namespace Mahjong.Unity.Tests.EditMode
     public sealed class V3TablePhase1EditModeTests
     {
         [Test]
+        public void LocalLiteRoundWind_UsesOneBasedAuthorityWithoutChangingSharedMapping()
+        {
+            Assert.AreEqual("东一局", PlayerTableV3Mapper.FormatLocalLiteRoundName(1, 0));
+            Assert.AreEqual("南二局", PlayerTableV3Mapper.FormatLocalLiteRoundName(2, 1));
+            Assert.AreEqual("西三局", PlayerTableV3Mapper.FormatLocalLiteRoundName(3, 2));
+            Assert.AreEqual("北四局", PlayerTableV3Mapper.FormatLocalLiteRoundName(4, 3));
+            Assert.AreEqual(string.Empty, PlayerTableV3Mapper.FormatLocalLiteRoundName(0, 0));
+            Assert.AreEqual(string.Empty, PlayerTableV3Mapper.FormatLocalLiteRoundName(5, 0));
+            Assert.AreEqual("南一局", PlayerTableV3Mapper.FormatRoundName(1, 0));
+        }
+        [Test]
         public void TileFaceMapper_MapsAll136EntitiesAndRedFivesMatchingDomain()
         {
             var hitFaces = new HashSet<int>();

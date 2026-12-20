@@ -32,6 +32,7 @@ namespace Mahjong.LocalHost
 
         private LocalChannelState _state = LocalChannelState.New;
         private LocalTableRuntime? _runtime;
+        private Mahjong.Domain.Rules.RoundSettlementCalculation? _closedSettlement;
         private Task? _openTask;
         private Task? _reopenTask;
         private Task? _transientCloseTask;
@@ -75,6 +76,7 @@ namespace Mahjong.LocalHost
 
         /// <summary>Test seam: lets a test hold a transient reopen open while it cancels waiters.</summary>
         internal LocalTableRuntime? RuntimeForMatch => _runtime;
+        internal Mahjong.Domain.Rules.RoundSettlementCalculation? ClosedSettlementForMatch => _closedSettlement;
 
         internal LocalChannelState StateForTest
         {
@@ -617,6 +619,12 @@ namespace Mahjong.LocalHost
             lock (_gate)
             {
                 runtime = _runtime;
+                var result = runtime?.CurrentRoundResult;
+                var calculation = runtime?.CurrentSettlementCalculation;
+                if (result != null && calculation != null &&
+                    string.Equals(result.RoundId, calculation.SourceRoundId, StringComparison.Ordinal) &&
+                    string.Equals(result.ResultId, calculation.ResultId, StringComparison.Ordinal))
+                    _closedSettlement = calculation;
                 _runtime = null;
             }
 

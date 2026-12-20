@@ -13,6 +13,18 @@ using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
 {
+    /// <summary>Marker for a rejection before any match result was recorded.</summary>
+    public static class LocalRoundRecordFailure
+    {
+        public const string NotTerminalMarker = "LOCAL_ROUND_NOT_TERMINAL_BEFORE_RECORD";
+        internal static InvalidOperationException NotTerminal()
+        {
+            var error = new InvalidOperationException("The round has not reached its authoritative terminal result.");
+            error.Data[NotTerminalMarker] = true;
+            return error;
+        }
+    }
+
     /// <summary>Opt-in deterministic multi-round match fixtures for automated verification.</summary>
     public enum LocalMatchFixtureKind
     {
@@ -241,6 +253,23 @@ namespace Mahjong.LocalHost
 
         private LocalMatchState _state;
         private LocalTableChannel? _channel;
+        private Mahjong.Domain.Rules.RoundSettlementCalculation? _recoveredSettlement;
+        private bool _recoveredSettlementConflict;
+        private string? _paymentRoundId;
+        private int _paymentWinner = -1, _paymentLoser = -1;
+        private IReadOnlyList<long> _paymentDeltas = Array.Empty<long>();
+
+        public bool TryGetRecordedWinPayments(string roundId, out int winner, out int loser, out IReadOnlyList<long> deltas)
+        {
+            lock (_gate)
+            {
+                winner = -1; loser = -1; deltas = Array.Empty<long>();
+                if (_disposed || string.IsNullOrEmpty(roundId) || !string.Equals(_paymentRoundId, roundId, StringComparison.Ordinal))
+                    return false;
+                winner = _paymentWinner; loser = _paymentLoser; deltas = _paymentDeltas;
+                return true;
+            }
+        }
         private string? _ticket;
         private string _nextCharacterId = "player";
         private bool _nextConfirmSeatZeroDraw;
@@ -477,6 +506,26 @@ namespace Mahjong.LocalHost
                         // A platform session owner closed the previous channel after a
                         // transient stream stall. Re-open the same durable round below;
                         // this is recovery, not a new round or a new match.
+                        var closedSettlement = _channel.ClosedSettlementForMatch;
+                        if (_recoveredSettlement != null &&
+                            !string.Equals(_recoveredSettlement.SourceRoundId, state.CurrentRoundId, StringComparison.Ordinal))
+                        {
+                            _recoveredSettlement = null;
+                            _recoveredSettlementConflict = false;
+                        }
+                        if (closedSettlement != null &&
+                            string.Equals(closedSettlement.SourceRoundId, state.CurrentRoundId, StringComparison.Ordinal))
+                        {
+                            if (_recoveredSettlement != null &&
+                                (!string.Equals(_recoveredSettlement.ResultId, closedSettlement.ResultId, StringComparison.Ordinal) ||
+                                 _recoveredSettlement.SourceVersion != closedSettlement.SourceVersion ||
+                                 _recoveredSettlement.SourceFingerprint != closedSettlement.SourceFingerprint))
+                            {
+                                _recoveredSettlement = null;
+                                _recoveredSettlementConflict = true;
+                            }
+                            else if (!_recoveredSettlementConflict) _recoveredSettlement = closedSettlement;
+                        }
                         _channel = null;
                         _ticket = null;
                     }
@@ -547,6 +596,8 @@ namespace Mahjong.LocalHost
                 }
 
                 _channel = channel;
+                _paymentRoundId = null; _paymentWinner = -1; _paymentLoser = -1;
+                _paymentDeltas = Array.Empty<long>();
                 _ticket = ticket;
                 _nextOpeningSelections = null;
             }
@@ -595,7 +646,14 @@ namespace Mahjong.LocalHost
             LocalTableRuntime runtime = channel.RuntimeForMatch
                 ?? throw new InvalidOperationException("The round channel is not open.");
             RoundResult result = runtime.CurrentRoundResult
-                ?? throw new InvalidOperationException("The round has not reached its authoritative terminal result.");
+                ?? throw LocalRoundRecordFailure.NotTerminal();
+            var currentCalculation = runtime.CurrentSettlementCalculation;
+            bool conflictingCalculations = currentCalculation != null && _recoveredSettlement != null &&
+                (!string.Equals(currentCalculation.ResultId, _recoveredSettlement.ResultId, StringComparison.Ordinal) ||
+                 currentCalculation.SourceVersion != _recoveredSettlement.SourceVersion ||
+                 currentCalculation.SourceFingerprint != _recoveredSettlement.SourceFingerprint);
+            var calculation = _recoveredSettlementConflict || conflictingCalculations
+                ? null : currentCalculation ?? _recoveredSettlement;
             TileMarkState? settledTileMarks = runtime.GetSettledTileMarkState();
 
             TileMarkState? carried = settledTileMarks != null && settledTileMarks.Groups.Count > 0
@@ -618,6 +676,20 @@ namespace Mahjong.LocalHost
                     carried);
                 LocalMatchStateCodec.Save(_statePath, next, _state.Version);
                 _state = next;
+                _recoveredSettlement = null;
+                _recoveredSettlementConflict = false;
+                _paymentRoundId = null; _paymentWinner = -1; _paymentLoser = -1;
+                _paymentDeltas = Array.Empty<long>();
+                if (calculation != null && calculation.Breakdown != null &&
+                    string.Equals(calculation.SourceRoundId, result.RoundId, StringComparison.Ordinal) &&
+                    string.Equals(calculation.ResultId, result.ResultId, StringComparison.Ordinal) &&
+                    calculation.WinnerSeat >= 0 && calculation.WinnerSeat < 4 && calculation.Payments.Deltas.Count == 4)
+                {
+                    var values = new long[4];
+                    for (int seat = 0; seat < 4; seat++) values[seat] = calculation.Payments.Deltas[seat];
+                    _paymentRoundId = result.RoundId; _paymentWinner = calculation.WinnerSeat;
+                    _paymentLoser = calculation.LoserSeat; _paymentDeltas = Array.AsReadOnly(values);
+                }
                 _carriedTileMarks = next.CarriedTileMarks;
                 _ticket = null;
                 _channel = null;

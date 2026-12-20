@@ -593,8 +593,12 @@ namespace Mahjong.Unity.Table
                 return;
 
             string roundId = view.Board.SettlementRoundId;
-            if (string.IsNullOrEmpty(roundId) || string.Equals(roundId, _automaticSettlementRoundId, StringComparison.Ordinal))
+            if (string.IsNullOrEmpty(roundId)) return;
+            (_navigation as ILocalLiteSettlementReconciliation)?.ReconcilePendingSettlement(roundId, view.Identity.StateVersion);
+            if (string.Equals(roundId, _automaticSettlementRoundId, StringComparison.Ordinal))
+            {
                 return;
+            }
 
             if (match.TryOpenLocalMatchSettlement(roundId))
             {
@@ -2456,6 +2460,9 @@ namespace Mahjong.Unity.Table
                 _v3BeamActive && CanUseV3Beam(view, _currentBeamOfferId),
                 _clientClock.MonotonicMilliseconds);
 
+            if (LocalLiteRunContext.Enabled)
+                state.RoundName = PlayerTableV3Mapper.FormatLocalLiteRoundName(view.Board.RoundWind, view.Board.RoundNumber);
+
             if (state.LatestDiscardSeat < 0 && _v3LatestDiscardTile.HasValue && _v3LatestDiscardSeat >= 0)
             {
                 PlayerSeatState? river = view.Seat(_v3LatestDiscardSeat);
@@ -2585,6 +2592,23 @@ namespace Mahjong.Unity.Table
             }
 
             _v3TableView.ApplyState(state);
+            if (LocalLiteRunContext.Enabled && view.Identity.IsPrivateAuthorized &&
+                view.Board.Phase is not (PlayerGamePhase.RoundEnd or PlayerGamePhase.MatchEnd) &&
+                view.Board.Scores.Count == 4 && _navigation is ILocalLiteDisplayedScoreBridge scoreBridge)
+            {
+                var scores = new long[4];
+                var present = new bool[4];
+                foreach (var score in view.Board.Scores)
+                {
+                    if (score.Seat < 0 || score.Seat >= 4 || present[score.Seat]) return;
+                    present[score.Seat] = true;
+                    scores[score.Seat] = score.Score;
+                }
+                scoreBridge.CaptureDisplayedScores(view.Identity.SessionId, view.Identity.RoomId,
+                    view.Identity.RoundId, view.Identity.ScopeId, view.Identity.Generation,
+                    view.Identity.OwnerEpoch, view.Identity.BindingEpoch, view.Identity.ConnectionEpoch, scores,
+                    _v3TableView.MotionMode == V3MotionMode.Normal);
+            }
         }
 
         private void RenderOwnHand(PlayerTableViewState view)

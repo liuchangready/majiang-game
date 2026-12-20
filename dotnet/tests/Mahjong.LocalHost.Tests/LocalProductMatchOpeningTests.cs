@@ -17,6 +17,119 @@ namespace Mahjong.LocalHost.Tests
     [Collection("LocalHostSerial")]
     public sealed class LocalProductMatchOpeningTests
     {
+        [Fact]
+        public async Task ExhaustiveDrawFromRealHostPublishesAuthorizedTenpaiAndScores()
+        {
+            await using var harness = new P41Harness();
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(120));
+            CancellationToken ct = timeout.Token;
+            const string roundId = "real-exhaustive-projection";
+            int[] tenpai = { 0, 1, 2, 8, 9, 10, 72, 73, 74, 52, 53, 54, 36 };
+            var spec = new RoundSpec(roundId, 0, 1, 0, 0, new long[] { 25000, 25000, 25000, 25000 }, 0);
+            TileId[] order = Enumerable.Range(0, TileId.Count).Select(id => new TileId(id)).ToArray();
+            var initialLayout = TilePositionMap.CreateDealt(RecordedRandomDraw.Create("real-draw-layout", order), 0);
+            int[] handSlots = initialLayout.TilesInZone(TileZone.Hand, 0).Take(13)
+                .Select(tile => Array.IndexOf(order, tile)).ToArray();
+            for (int i = 0; i < tenpai.Length; i++)
+            {
+                int from = Array.IndexOf(order, new TileId(tenpai[i]));
+                (order[from], order[handSlots[i]]) = (order[handSlots[i]], order[from]);
+            }
+            var dealt = TilePositionMap.CreateDealt(RecordedRandomDraw.Create("real-draw", order), 0);
+            harness.Options.InitialRound = RoundStateMachine.CreateDealt(spec, dealt);
+            harness.Options.SeatPlan = LocalTableSeatPlan.AllFourHumanSeats;
+            await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(harness.Options, ct);
+            var sessions = new TableSession[4];
+            var pumps = new Task[4];
+            using var pumpCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            try
+            {
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    LocalTableConnectionTicket ticket = room.CreatePlayerTicket(seat);
+                    ITableChannel channel = await room.ConnectAsync(ticket, ct);
+                    var session = new TableSession(channel, new InMemoryOutboxStore());
+                    sessions[seat] = session;
+                    await session.OpenAsync(new TableSessionOpenRequest(ticket.Value, "real-draw-seat-" + seat), ct);
+                    pumps[seat] = Task.Run(async () =>
+                    {
+                        try { while (!pumpCancellation.IsCancellationRequested) await session.PumpOnceAsync(pumpCancellation.Token); }
+                        catch (OperationCanceledException) { }
+                    }, ct);
+                }
+                var applied = new System.Collections.Generic.HashSet<string>();
+                var tried = new System.Collections.Generic.HashSet<string>();
+                int requests = 0;
+                while (sessions[0].PlayerSnapshot?.PublicView?.Board?.Phase != GamePhase.RoundEnd)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    bool submitted = false;
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        var session = sessions[seat];
+                        Assert.True(session.State != TableConnectionState.Faulted, session.LastError);
+                        PlayerSnapshot? current = session.PlayerSnapshot;
+                        var decision = current?.PrivateView?.Decision;
+                        if (decision == null || applied.Contains(seat + ":" + decision.DecisionId)) continue;
+                        string attemptKey = seat + ":" + decision.DecisionId + ":" + current!.StateVersion;
+                        if (!tried.Add(attemptKey)) continue;
+                        var action = decision.Actions.FirstOrDefault(item => item.ActionType == (uint)ProtocolActionType.Pass)
+                            ?? decision.Actions.FirstOrDefault(item => item.ActionType == (uint)ProtocolActionType.DiscardTile &&
+                                (!current.PrivateView.HasDrawnTileId || item.TileIds.Contains(current.PrivateView.DrawnTileId)))
+                            ?? decision.Actions.FirstOrDefault(item => item.ActionType == (uint)ProtocolActionType.DiscardTile);
+                        if (action == null) continue;
+                        var actionType = (ProtocolActionType)action.ActionType;
+                        uint[] tiles = actionType == ProtocolActionType.DiscardTile && current.PrivateView.HasDrawnTileId && action.TileIds.Contains(current.PrivateView.DrawnTileId)
+                            ? new[] { current.PrivateView.DrawnTileId } : action.TileIds.ToArray();
+                        string request = "real-draw-action-" + ++requests;
+                        var resolved = new TaskCompletionSource<TableReceiptResolvedEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        EventHandler<TableReceiptResolvedEventArgs> handler = (_, args) =>
+                        {
+                            if (args.Command.Key.RequestId.Value == request) resolved.TrySetResult(args);
+                        };
+                        session.ReceiptResolved += handler;
+                        try
+                        {
+                            var payload = CommandPayloadFactory.SubmitAction(current.RoundId, decision.DecisionId,
+                                decision.ControlEpoch, actionType, optionId: action.OptionId, tileIds: tiles);
+                            var command = new ProtocolCommand(CommandKind.SubmitAction, payload, new RequestId(request),
+                                session.Binding!.Scope.ScopeId, new StateVersion(current.StateVersion), new RoundId(current.RoundId),
+                                new DecisionId(decision.DecisionId), new ControlEpoch(decision.ControlEpoch));
+                            Assert.True((await session.SubmitAsync(command, ct)).Sent);
+                            TableReceiptResolvedEventArgs receipt = await resolved.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                            if (receipt.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied)
+                                applied.Add(seat + ":" + decision.DecisionId);
+                            else
+                                Assert.Equal("STALE_STATE_VERSION", receipt.Resolution.ReasonCode);
+                        }
+                        finally { session.ReceiptResolved -= handler; }
+                        submitted = true;
+                        break;
+                    }
+                    if (!submitted) await Task.Delay(5, ct);
+                }
+                PlayerSnapshot snapshot = sessions[0].PlayerSnapshot!;
+                Assert.Equal(TableConnectionState.Ready, sessions[0].State);
+                Assert.Equal(0, snapshot.PrivateView.Seat);
+                var draw = Assert.Single(snapshot.PublicView.SettlementEvents, item => item.DrawGame != null).DrawGame;
+                Assert.Equal("EXHAUSTIVE_DRAW", draw.Reason);
+                Assert.Contains(0, draw.TenpaiPlayers);
+                Assert.InRange(draw.TenpaiPlayers.Count, 1, 3);
+                var scores = snapshot.PublicView.Board.Scores.OrderBy(score => score.Seat).Select(score => score.Score).ToArray();
+                Assert.Equal(4, scores.Length);
+                Assert.Equal(100000, scores.Sum());
+                Assert.True(scores[0] > 25000, "The authorized tenpai seat must receive real noten payments.");
+                Assert.Contains(scores, score => score < 25000);
+            }
+            finally
+            {
+                pumpCancellation.Cancel();
+                foreach (Task? pump in pumps) if (pump != null) try { await pump; } catch (OperationCanceledException) { }
+                foreach (TableSession? session in sessions) if (session != null) await session.CloseAsync("REAL_DRAW_PROJECTION_DONE", CancellationToken.None);
+            }
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

@@ -50,6 +50,25 @@ namespace Mahjong.LocalHost
         public LocalTableSeatPlan SeatPlan => _options.SeatPlan;
         internal LocalTableRuntime? AuthorityForTest => _authority;
 
+        /// <summary>Separates the public stick award from authoritative win-stage seat deltas.</summary>
+        public static long? GetWinStickAward(int winnerSeat, IReadOnlyList<long> settlementDeltas)
+        {
+            if (winnerSeat < 0 || winnerSeat > 3 || settlementDeltas == null || settlementDeltas.Count != 4)
+                return null;
+            long sum = 0;
+            try
+            {
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    long delta = settlementDeltas[seat];
+                    if ((seat == winnerSeat && delta < 0) || (seat != winnerSeat && delta > 0)) return null;
+                    sum = checked(sum + delta);
+                }
+            }
+            catch (OverflowException) { return null; }
+            return sum >= 0 && sum % 1000 == 0 ? sum : (long?)null;
+        }
+
         public bool TryGetTerminalResult(
             out string roundId,
             out IReadOnlyList<long> finalScores,
@@ -68,6 +87,31 @@ namespace Mahjong.LocalHost
             finalScores = Array.Empty<long>();
             totalDeltas = Array.Empty<long>();
             return false;
+        }
+
+        /// <summary>Returns only the committed settlement-stage public seat deltas for a win.</summary>
+        public bool TryGetTerminalWinPayments(string roundId, out int winnerSeat, out int loserSeat,
+            out IReadOnlyList<long> settlementDeltas)
+        {
+            winnerSeat = -1;
+            loserSeat = -1;
+            settlementDeltas = Array.Empty<long>();
+            Mahjong.Domain.RoundResult? result = _authority?.CurrentRoundResult;
+            Mahjong.Domain.Rules.RoundSettlementCalculation? calculation = _authority?.CurrentSettlementCalculation;
+            if (result == null || calculation == null || string.IsNullOrEmpty(roundId) ||
+                !string.Equals(result.RoundId, roundId, StringComparison.Ordinal) ||
+                !string.Equals(calculation.SourceRoundId, roundId, StringComparison.Ordinal) ||
+                !string.Equals(calculation.ResultId, result.ResultId, StringComparison.Ordinal) ||
+                calculation.Breakdown == null || calculation.WinnerSeat < 0 || calculation.WinnerSeat > 3 ||
+                calculation.Payments.Deltas.Count != 4)
+                return false;
+
+            winnerSeat = calculation.WinnerSeat;
+            loserSeat = calculation.LoserSeat;
+            var copy = new long[4];
+            for (int seat = 0; seat < copy.Length; seat++) copy[seat] = calculation.Payments.Deltas[seat];
+            settlementDeltas = Array.AsReadOnly(copy);
+            return true;
         }
 
         public static async ValueTask<LocalTableRoom> OpenAsync(

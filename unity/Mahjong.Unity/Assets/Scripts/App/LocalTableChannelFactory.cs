@@ -356,6 +356,21 @@ namespace Mahjong.Unity.App
             return false;
         }
 
+        public bool TryGetTerminalWinPayments(string roundId, out int winnerSeat, out int loserSeat,
+            out IReadOnlyList<long> settlementDeltas)
+        {
+            LocalTableRoom? room = Volatile.Read(ref _room);
+            if (room != null && room.TryGetTerminalWinPayments(roundId, out winnerSeat, out loserSeat, out settlementDeltas))
+                return true;
+            LocalMatchCoordinator? match = Volatile.Read(ref _match);
+            if (match != null && match.TryGetRecordedWinPayments(roundId, out winnerSeat, out loserSeat, out settlementDeltas))
+                return true;
+            winnerSeat = -1;
+            loserSeat = -1;
+            settlementDeltas = Array.Empty<long>();
+            return false;
+        }
+
         public Task<ITableChannel> CreateAsync(
             TableTransportKind kind,
             CancellationToken cancellationToken)

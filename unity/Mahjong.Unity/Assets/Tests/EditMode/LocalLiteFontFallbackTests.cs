@@ -179,6 +179,42 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.IsFalse(font.TryAddCharacters("\u0378", out _), "The missing-glyph negative control must fail.");
         }
         [Test]
+        public void Settlement_BundledTmpFontRendersSettlementStatusAndPaymentGlyphs()
+        {
+            UiThemeProvider.EnsureLineBreakingRules();
+            var font = AssetDatabase.LoadAssetAtPath<TMP_FontAsset>("Assets/Art/UI/Fonts/NotoSansSC-Regular SDF.asset");
+            Assert.IsNotNull(font);
+            var root = new GameObject("SettlementGlyphs", typeof(RectTransform), typeof(Canvas));
+            try
+            {
+                var labelObject = new GameObject("SettlementLabel", typeof(RectTransform), typeof(TextMeshProUGUI));
+                labelObject.transform.SetParent(root.transform, false);
+                var label = labelObject.GetComponent<TextMeshProUGUI>();
+                label.font = font;
+                label.rectTransform.sizeDelta = new Vector2(1800, 800);
+                string[] cases = {
+                    "下局未开始，可以重试", "（5.0 秒后开始下局）", "（1.5 秒后开始下局）",
+                    "整局点数变动: +12000", "【整局点数变动（支付明细暂无）】",
+                    "【点棒收付变动】\n权威点棒明细暂无", "【结算后点棒】: 数据暂无",
+                    "和牌者", "终局", "供托", "支付"
+                };
+                foreach (string value in cases)
+                {
+                    foreach (char character in value)
+                        if (character != '\n' && character != '\r')
+                            Assert.IsTrue(font.HasCharacter(character, false, true), value + " missing glyph U+" + ((int)character).ToString("X4"));
+                    label.text = value;
+                    label.ForceMeshUpdate(true, true);
+                    Assert.AreEqual(value.Length, label.textInfo.characterCount, value);
+                    for (int i = 0; i < value.Length; i++)
+                        Assert.AreEqual(value[i], label.textInfo.characterInfo[i].character, value + " index " + i);
+                }
+                Assert.IsFalse(font.HasCharacter('\u0378', false, true), "Missing-glyph negative control must fail.");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(root); }
+        }
+
+        [Test]
         public void WindowsFallback_ProvidesEveryLiteMenuGlyph()
         {
             const string label = "\u6D4B\u8BD5\u5C40\u9762";

@@ -485,6 +485,7 @@ namespace Mahjong.LocalHost
         }
 
         internal Mahjong.Domain.RoundResult? CurrentRoundResult => _actor.GetRoundResult();
+        internal Mahjong.Domain.Rules.RoundSettlementCalculation? CurrentSettlementCalculation => _actor.LastSettlementCalculation;
         internal Mahjong.Domain.Cheat.TileMarkState? GetSettledTileMarkState() => _actor.GetSettledTileMarkState();
         internal TableActor ActorForTest => _actor;
 

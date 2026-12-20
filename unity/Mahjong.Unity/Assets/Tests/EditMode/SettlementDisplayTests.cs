@@ -140,6 +140,28 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
+        public void SettlementModelExtractor_ConflictingEventSequenceFailsClosed()
+        {
+            var snapshot = new PublicSnapshot
+            {
+                SessionId = "sess_conflict",
+                RoundId = "round_conflict",
+                View = new PublicMatchView { SettlementRoundId = "round_conflict" }
+            };
+            var settled = new PublicEventEnvelope { EventSeq = 106, CommandVersion = 59, EventOrdinal = 2,
+                ScoreSettled = new ScoreSettled() };
+            settled.ScoreSettled.Payments.Add(new PaymentView { FromSeat = 1, ToSeat = 0, Amount = 1300 });
+            settled.ScoreSettled.NewScores.Add(new ScoreView { Seat = 0, Score = 26300 });
+            var conflict = settled.Clone();
+            conflict.ScoreSettled.Payments[0].Amount = 1400;
+            snapshot.View.SettlementEvents.Add(settled);
+            snapshot.View.SettlementEvents.Add(conflict);
+            var state = new SessionViewState(1, TableConnectionState.Ready,
+                CreateBinding("sess_conflict"), null, snapshot, null, null, null);
+            Assert.IsNull(SettlementModelExtractor.ExtractRound(state));
+        }
+
+        [Test]
         public void SettlementModelExtractor_ExtractRound_TsumoWin()
         {
             var publicSnap = new PublicSnapshot
@@ -180,6 +202,11 @@ namespace Mahjong.Unity.Tests.EditMode
             scoreEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 2, Score = 23700 });
             scoreEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 3, Score = 23700 });
             publicSnap.View.SettlementEvents.Add(scoreEnv);
+
+            // Retransmission of whole events must not duplicate their contents;
+            // the three distinct payer transfers inside ScoreSettled remain intact.
+            publicSnap.View.SettlementEvents.Add(tsumoEnv.Clone());
+            publicSnap.View.SettlementEvents.Add(scoreEnv.Clone());
 
             var state = new SessionViewState(
                 generation: 1,

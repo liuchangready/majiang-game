@@ -230,9 +230,11 @@ namespace Mahjong.Unity.App
             {
                 if (!Config.localLiteMode || ChannelFactory is not LocalTableChannelFactory local)
                     return null;
-                return local.TryGetTerminalRoundResult(out string roundId, out var finalScores, out var totalDeltas)
-                    ? new LocalLiteRoundSettlementSummary(roundId, finalScores, totalDeltas)
-                    : null;
+                if (!local.TryGetTerminalRoundResult(out string roundId, out var finalScores, out var totalDeltas))
+                    return null;
+                local.TryGetTerminalWinPayments(roundId, out int winnerSeat, out int loserSeat, out var settlementDeltas);
+                long? stickAward = LocalTableRoom.GetWinStickAward(winnerSeat, settlementDeltas);
+                return new LocalLiteRoundSettlementSummary(roundId, finalScores, totalDeltas, winnerSeat, loserSeat, settlementDeltas, stickAward);
             }
         }
 
