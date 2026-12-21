@@ -1515,6 +1515,23 @@ namespace Mahjong.TableRuntime
                     "Resolve the pending cheat offer before submitting another turn action.");
             }
 
+            // Derive responses inside the actor, after the version/identity fence and before
+            // any discard or cheat transition. The host provider uses the current round and
+            // authority-owned furiten state; a command cannot nominate its own responders.
+            RoundCommand submitted = command.Command;
+            if (_options.DiscardEligibilityProvider != null && submitted.Tile.HasValue &&
+                (submitted.Action == RoundActionKind.DiscardTile || submitted.Action == RoundActionKind.DeclareRiichi))
+            {
+                IReadOnlyList<int> eligible = _options.DiscardEligibilityProvider(
+                    _round, submitted.Seat, submitted.Tile.Value) ?? Array.Empty<int>();
+                RoundCommand resolved = submitted.Action == RoundActionKind.DiscardTile
+                    ? RoundCommand.Discard(submitted.RoundId, submitted.Seat, submitted.Tile.Value, eligible)
+                    : RoundCommand.Riichi(submitted.RoundId, submitted.Seat, submitted.Tile.Value, eligible);
+                command = new TableCommandEnvelope(resolved, command.RequestId, command.ExpectedStateVersion,
+                    command.OwnerEpoch, command.ControlEpoch, command.DecisionId, command.RecoveryGeneration,
+                    command.ScopeId, command.Api, command.PayloadSha256);
+            }
+
             if (command.Command.Action != RoundActionKind.DiscardTile &&
                 command.Command.Action != RoundActionKind.DrawTile)
             {

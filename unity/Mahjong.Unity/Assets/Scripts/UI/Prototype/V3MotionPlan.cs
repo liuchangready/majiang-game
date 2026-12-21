@@ -6,6 +6,80 @@ namespace Mahjong.Unity.UI.Prototype
     public enum V3MotionMode { Normal, Reduced, Off }
     public enum V3MotionKind { Discard, Draw, RinshanDraw, Chi, Pon, Kan, Riichi, Ron, Tsumo, HandReorder, BeamIn, BeamOut, SleeveDraw, SleeveRinshan }
 
+    public static class V3ConfirmedQueueAdmission
+    {
+        public static bool MustWait(bool active, bool doraActive, int pendingCount) => active || doraActive || pendingCount > 0;
+        public static int Compare(ulong leftSeq, uint leftOrdinal, ulong rightSeq, uint rightOrdinal)
+        {
+            int sequence = leftSeq.CompareTo(rightSeq);
+            return sequence != 0 ? sequence : leftOrdinal.CompareTo(rightOrdinal);
+        }
+    }
+    public static class V3ConfirmedDoraVisibility
+    {
+        public static bool IsVisible(int index, int flipIndex, long flipElapsed, int firstPending)
+            => (firstPending < 0 || index < firstPending) &&
+               (flipIndex < 0 || index < flipIndex || (index == flipIndex && flipElapsed >= 80));
+    }
+    public readonly struct V3ConfirmedClaim
+    {
+        public V3ConfirmedClaim(uint tileId, ulong sequence, uint ordinal)
+        { TileId = tileId; Sequence = sequence; Ordinal = ordinal; }
+        public uint TileId { get; }
+        public ulong Sequence { get; }
+        public uint Ordinal { get; }
+    }
+    public static class V3ConfirmedClaims
+    {
+        public static HashSet<(ulong sequence, uint ordinal)> Rejected(IReadOnlyList<V3ConfirmedClaim> claims)
+        {
+            if (claims == null) throw new ArgumentNullException(nameof(claims));
+            var seen = new HashSet<uint>(); var duplicates = new HashSet<uint>();
+            foreach (var claim in claims) if (!seen.Add(claim.TileId)) duplicates.Add(claim.TileId);
+            var result = new HashSet<(ulong, uint)>();
+            foreach (var claim in claims) if (duplicates.Contains(claim.TileId)) result.Add((claim.Sequence, claim.Ordinal));
+            return result;
+        }
+        public static bool IsConsequence(ulong causeSequence, uint causeOrdinal, ulong causeCommand,
+            ulong sequence, uint ordinal, ulong command) => causeCommand != 0 && causeCommand == command &&
+            V3ConfirmedQueueAdmission.Compare(causeSequence, causeOrdinal, sequence, ordinal) < 0;
+    }
+
+    public enum V3ConfirmedActionKind { PublicCall, ClosedKan, OpponentAddedKan, OwnCall, OwnAddedKan, Dora, OwnDraw, OpponentDiscard, OwnDiscard }
+    public readonly struct V3ConfirmedAction
+    {
+        public V3ConfirmedAction(V3ConfirmedActionKind kind, ulong sequence, uint ordinal, int seat, int target, int index)
+        { Kind = kind; Sequence = sequence; Ordinal = ordinal; Seat = seat; Target = target; Index = index; }
+        public V3ConfirmedActionKind Kind { get; }
+        public ulong Sequence { get; }
+        public uint Ordinal { get; }
+        public int Seat { get; }
+        public int Target { get; }
+        public int Index { get; }
+    }
+    public static class V3ConfirmedTimeline
+    {
+        public static IReadOnlyList<V3ConfirmedAction> Order(IReadOnlyList<V3ConfirmedAction> input)
+        {
+            if (input == null) throw new ArgumentNullException(nameof(input));
+            var conflicts = new HashSet<(V3ConfirmedActionKind kind, int seat, int target)>();
+            var targets = new HashSet<(V3ConfirmedActionKind kind, int seat, int target)>();
+            var coordinates = new HashSet<(ulong sequence, uint ordinal)>();
+            var repeatedCoordinates = new HashSet<(ulong sequence, uint ordinal)>();
+            foreach (var item in input)
+            {
+                if (!coordinates.Add((item.Sequence, item.Ordinal))) repeatedCoordinates.Add((item.Sequence, item.Ordinal));
+                if (item.Kind == V3ConfirmedActionKind.OpponentAddedKan || item.Kind == V3ConfirmedActionKind.OwnAddedKan)
+                    if (!targets.Add((item.Kind, item.Seat, item.Target))) conflicts.Add((item.Kind, item.Seat, item.Target));
+            }
+            var result = new List<V3ConfirmedAction>();
+            foreach (var item in input)
+                if (item.Sequence != 0 && !repeatedCoordinates.Contains((item.Sequence, item.Ordinal)) && !conflicts.Contains((item.Kind, item.Seat, item.Target))) result.Add(item);
+            result.Sort((a, b) => V3ConfirmedQueueAdmission.Compare(a.Sequence, a.Ordinal, b.Sequence, b.Ordinal));
+            return result;
+        }
+    }
+
     /// <summary>
     /// Stateless timing for an already authorized opening. It contains no tiles,
     /// game commands or authorization; the caller must supply a verified dealer and
@@ -41,6 +115,38 @@ namespace Mahjong.Unity.UI.Prototype
     }
 
     /// <summary>A public anonymous tile back; deliberately contains no hidden entity or face.</summary>
+    /// <summary>Four anonymous backs for a confirmed public concealed-kan placeholder.</summary>
+    public sealed class V3AnonymousKanMotion
+    {
+        public V3AnonymousKanMotion(int screenSeat, int group, ulong sequence, uint ordinal,
+            V3MotionPose[] starts, V3MotionPose[] ends, long startedMilliseconds, long durationMilliseconds)
+        {
+            if (starts == null) throw new ArgumentNullException(nameof(starts));
+            if (ends == null) throw new ArgumentNullException(nameof(ends));
+            if (screenSeat < 1 || screenSeat > 3 || group < 0 || sequence == 0 || starts.Length != 4 || ends.Length != 4 ||
+                startedMilliseconds < 0 || durationMilliseconds <= 0)
+                throw new ArgumentOutOfRangeException();
+            ScreenSeat = screenSeat; Group = group; Sequence = sequence; Ordinal = ordinal;
+            Starts = (V3MotionPose[])starts.Clone(); Ends = (V3MotionPose[])ends.Clone();
+            StartedMilliseconds = startedMilliseconds; DurationMilliseconds = durationMilliseconds;
+        }
+        public int ScreenSeat { get; }
+        public int Group { get; }
+        public ulong Sequence { get; }
+        public uint Ordinal { get; }
+        private V3MotionPose[] Starts { get; }
+        private V3MotionPose[] Ends { get; }
+        public long StartedMilliseconds { get; }
+        public long DurationMilliseconds { get; }
+        public bool Active(long now) => now < StartedMilliseconds || now - StartedMilliseconds < DurationMilliseconds;
+        public V3MotionPose Sample(int index, long now)
+        {
+            float t = now <= StartedMilliseconds ? 0f : now - StartedMilliseconds >= DurationMilliseconds ? 1f :
+                (float)(now - StartedMilliseconds) / DurationMilliseconds;
+            return V3MotionPose.Lerp(Starts[index], Ends[index], t * t * (3f - 2f * t));
+        }
+    }
+
     public sealed class V3PublicDrawMotion
     {
         public V3PublicDrawMotion(int screenSeat, V3MotionPose start, V3MotionPose end, long startedMilliseconds, long durationMilliseconds)
@@ -61,6 +167,38 @@ namespace Mahjong.Unity.UI.Prototype
             float t = now <= StartedMilliseconds ? 0f : now - StartedMilliseconds >= DurationMilliseconds ? 1f :
                 (float)(now - StartedMilliseconds) / DurationMilliseconds;
             return V3MotionPose.Lerp(Start, End, t * t * (3f - 2f * t));
+        }
+    }
+
+    public static class V3PublicCallFormation
+    {
+        public static V3MotionPose[] Starts(IReadOnlyList<V3MotionPose> ends, int excluded, int screenSeat, V3MotionPoint anchor, float width, float height)
+        {
+            if (ends == null) throw new ArgumentNullException(nameof(ends));
+            if (screenSeat < 1 || screenSeat > 3 || width <= 0 || height <= 0 || excluded < -1 || excluded >= ends.Count)
+                throw new ArgumentOutOfRangeException();
+            float minX = float.PositiveInfinity, minY = float.PositiveInfinity, maxX = float.NegativeInfinity, maxY = float.NegativeInfinity;
+            for (int i = 0; i < ends.Count; i++)
+            {
+                if (i == excluded) continue;
+                var p = ends[i];
+                foreach (var point in new[] { p.A, p.B, p.C, p.D, p.TopA, p.TopB, p.BottomC, p.BottomD, p.DepthA, p.DepthB })
+                { minX = Math.Min(minX, point.X); maxX = Math.Max(maxX, point.X); minY = Math.Min(minY, point.Y); maxY = Math.Max(maxY, point.Y); }
+            }
+            var result = new V3MotionPose[ends.Count];
+            if (float.IsPositiveInfinity(minX)) return result;
+            // A single translation preserves the actual target arrangement and its
+            // perspective. Clamp the union, never individual tiles, at the table edge.
+            float dx = Math.Max(-minX, Math.Min(width - maxX, anchor.X - (minX + maxX) * .5f));
+            float dy = Math.Max(-minY, Math.Min(height - maxY, anchor.Y - (minY + maxY) * .5f));
+            for (int i = 0; i < ends.Count; i++)
+            {
+                var p = ends[i];
+                if (i == excluded) { result[i] = p; continue; }
+                V3MotionPoint Move(V3MotionPoint v) => new V3MotionPoint(v.X + dx, v.Y + dy);
+                result[i] = new V3MotionPose(Move(p.A), Move(p.B), Move(p.C), Move(p.D), Move(p.TopA), Move(p.TopB), Move(p.BottomC), Move(p.BottomD), Move(p.DepthA), Move(p.DepthB));
+            }
+            return result;
         }
     }
 
@@ -308,6 +446,31 @@ namespace Mahjong.Unity.UI.Prototype
                 V3MotionPoint.Lerp(a.TopA, b.TopA, t), V3MotionPoint.Lerp(a.TopB, b.TopB, t),
                 V3MotionPoint.Lerp(a.BottomC, b.BottomC, t), V3MotionPoint.Lerp(a.BottomD, b.BottomD, t),
                 V3MotionPoint.Lerp(a.DepthA, b.DepthA, t), V3MotionPoint.Lerp(a.DepthB, b.DepthB, t));
+
+        // Interpolate in a common rotating frame. Direct corner interpolation can
+        // collapse a face when the source and target have opposite orientations.
+        internal static V3MotionPose LerpRotating(V3MotionPose a, V3MotionPose b, float t)
+        {
+            float ax = (a.A.X + a.B.X + a.C.X + a.D.X) * .25f, ay = (a.A.Y + a.B.Y + a.C.Y + a.D.Y) * .25f;
+            float bx = (b.A.X + b.B.X + b.C.X + b.D.X) * .25f, by = (b.A.Y + b.B.Y + b.C.Y + b.D.Y) * .25f;
+            double startAngle = Math.Atan2(a.B.Y - a.A.Y, a.B.X - a.A.X);
+            double endAngle = Math.Atan2(b.B.Y - b.A.Y, b.B.X - b.A.X);
+            double angle = endAngle - startAngle;
+            while (angle > Math.PI) angle -= 2 * Math.PI;
+            while (angle < -Math.PI) angle += 2 * Math.PI;
+            float c1 = (float)Math.Cos(angle * t), s1 = (float)Math.Sin(angle * t);
+            float c2 = (float)Math.Cos(angle * (t - 1)), s2 = (float)Math.Sin(angle * (t - 1));
+            float cx = ax + (bx - ax) * t, cy = ay + (by - ay) * t;
+            V3MotionPoint Point(V3MotionPoint x, V3MotionPoint y)
+            {
+                float x1 = x.X - ax, y1 = x.Y - ay, x2 = y.X - bx, y2 = y.Y - by;
+                return new V3MotionPoint(cx + (x1 * c1 - y1 * s1) * (1 - t) + (x2 * c2 - y2 * s2) * t,
+                    cy + (x1 * s1 + y1 * c1) * (1 - t) + (x2 * s2 + y2 * c2) * t);
+            }
+            return new V3MotionPose(Point(a.A, b.A), Point(a.B, b.B), Point(a.C, b.C), Point(a.D, b.D),
+                Point(a.TopA, b.TopA), Point(a.TopB, b.TopB), Point(a.BottomC, b.BottomC), Point(a.BottomD, b.BottomD),
+                Point(a.DepthA, b.DepthA), Point(a.DepthB, b.DepthB));
+        }
     }
 
     /// <summary>
@@ -375,8 +538,29 @@ namespace Mahjong.Unity.UI.Prototype
             long delay = Kind == V3MotionKind.HandReorder && DurationMilliseconds > 80 ? 80 : 0;
             float t = elapsedMilliseconds <= delay ? 0f : (float)((double)(elapsedMilliseconds - delay) / (DurationMilliseconds - delay));
             float eased = t * t * (3f - 2f * t);
-            V3MotionPose pose = V3MotionPose.Lerp(Start, End, eased);
-            if (Kind == V3MotionKind.BeamIn || Kind == V3MotionKind.BeamOut)
+            bool publicCall = ScreenSeat > 0 && MeldGroup >= 0 && (Kind == V3MotionKind.Chi || Kind == V3MotionKind.Pon || Kind == V3MotionKind.Kan);
+            V3MotionPose pose = publicCall ? V3MotionPose.LerpRotating(Start, End, eased) : V3MotionPose.Lerp(Start, End, eased);
+            if (publicCall)
+            {
+                // A small inward arc keeps edge-adjacent calls legible without
+                // assuming a concealed hand slot or moving outside the table.
+                var points = new[] { pose.A, pose.B, pose.C, pose.D, pose.TopA, pose.TopB, pose.BottomC, pose.BottomD, pose.DepthA, pose.DepthB };
+                float minX = float.PositiveInfinity, maxX = float.NegativeInfinity, minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+                foreach (var p in points) { minX = Math.Min(minX, p.X); maxX = Math.Max(maxX, p.X); minY = Math.Min(minY, p.Y); maxY = Math.Max(maxY, p.Y); }
+                float vx = 540f - (minX + maxX) * .5f, vy = 300f - (minY + maxY) * .5f;
+                float length = (float)Math.Sqrt(vx * vx + vy * vy);
+                float amplitude = (float)Math.Sin(Math.PI * t) * 12f;
+                float dx = length > 1f ? vx / length * amplitude : 0f, dy = length > 1f ? vy / length * amplitude : 0f;
+                if (minX >= 0f && maxX <= 1080f && minY >= 0f && maxY <= 600f)
+                {
+                    dx = Math.Max(-minX, Math.Min(1080f - maxX, dx));
+                    dy = Math.Max(-minY, Math.Min(600f - maxY, dy));
+                    V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X + dx, p.Y + dy);
+                    pose = new V3MotionPose(Shift(pose.A), Shift(pose.B), Shift(pose.C), Shift(pose.D),
+                        Shift(pose.TopA), Shift(pose.TopB), Shift(pose.BottomC), Shift(pose.BottomD), Shift(pose.DepthA), Shift(pose.DepthB));
+                }
+            }
+            else if (Kind == V3MotionKind.BeamIn || Kind == V3MotionKind.BeamOut)
             {
                 float arc = (float)Math.Sin(Math.PI * t) * (Kind == V3MotionKind.BeamIn ? -18f : 18f);
                 V3MotionPoint Shift(V3MotionPoint p) => new V3MotionPoint(p.X, p.Y + arc);
@@ -408,21 +592,23 @@ namespace Mahjong.Unity.UI.Prototype
             _capacity = capacity;
         }
         public IReadOnlyList<V3MotionTrack> Tracks => _tracks;
-        public bool TryAdd(V3MotionPlan plan, long startedMilliseconds)
+        public bool TrySchedule(V3MotionPlan plan, long nowMilliseconds, long startsMilliseconds)
         {
             if (plan == null) throw new ArgumentNullException(nameof(plan));
-            if (startedMilliseconds < 0) throw new ArgumentOutOfRangeException(nameof(startedMilliseconds));
-            Advance(startedMilliseconds);
+            if (nowMilliseconds < 0) throw new ArgumentOutOfRangeException(nameof(nowMilliseconds));
+            if (startsMilliseconds < nowMilliseconds) throw new ArgumentOutOfRangeException(nameof(startsMilliseconds));
+            Advance(nowMilliseconds);
             if (_tracks.Count >= _capacity || (_hasCoordinate &&
                 (plan.EventSeq < _lastSequence || (plan.EventSeq == _lastSequence && plan.EventOrdinal <= _lastOrdinal)))) return false;
             foreach (V3MotionTrack track in _tracks)
                 if (track.Plan.TileId == plan.TileId ||
                     (IsHandDestination(track.Plan.Kind) == IsHandDestination(plan.Kind) &&
                      track.Plan.ScreenSeat == plan.ScreenSeat && track.Plan.RiverIndex == plan.RiverIndex)) return false;
-            _tracks.Add(new V3MotionTrack(plan, startedMilliseconds));
+            _tracks.Add(new V3MotionTrack(plan, startsMilliseconds));
             _lastSequence = plan.EventSeq; _lastOrdinal = plan.EventOrdinal; _hasCoordinate = true;
             return true;
         }
+        public bool TryAdd(V3MotionPlan plan, long startedMilliseconds) => TrySchedule(plan, startedMilliseconds, startedMilliseconds);
         /// <summary>Adds another entity belonging to the most recently accepted discard.</summary>
         public bool TryAddCompanion(V3MotionPlan plan, long startedMilliseconds)
         {
@@ -437,6 +623,8 @@ namespace Mahjong.Unity.UI.Prototype
                 if ((track.Plan.Kind == V3MotionKind.Discard || track.Plan.Kind == V3MotionKind.Chi ||
                      track.Plan.Kind == V3MotionKind.Pon || track.Plan.Kind == V3MotionKind.Kan || track.Plan.Kind == V3MotionKind.BeamIn) && track.Plan.EventSeq == plan.EventSeq &&
                     track.Plan.EventOrdinal == plan.EventOrdinal && track.StartedMilliseconds == startedMilliseconds) hasParent = true;
+                if (plan.Kind == V3MotionKind.HandReorder && track.Plan.Kind == V3MotionKind.HandReorder &&
+                    track.Plan.EventSeq == plan.EventSeq && track.Plan.EventOrdinal == plan.EventOrdinal && track.StartedMilliseconds == startedMilliseconds) hasParent = true;
                 if (track.Plan.TileId == plan.TileId ||
                     (plan.Kind == V3MotionKind.HandReorder && track.Plan.Kind == V3MotionKind.HandReorder && track.Plan.RiverIndex == plan.RiverIndex) ||
                     (plan.MeldGroup >= 0 && track.Plan.MeldGroup == plan.MeldGroup && track.Plan.MeldSlot == plan.MeldSlot && track.Plan.ScreenSeat == plan.ScreenSeat)) return false;
@@ -454,6 +642,21 @@ namespace Mahjong.Unity.UI.Prototype
                 { _tracks.RemoveAt(i); removed = true; }
             return removed;
         }
+        public bool TryTakeDiscard(uint tileId, int seat, ulong sequence, uint ordinal)
+        {
+            int match = -1;
+            for (int i = 0; i < _tracks.Count; i++)
+            {
+                var plan = _tracks[i].Plan;
+                if (plan.Kind != V3MotionKind.Discard || plan.TileId != tileId || plan.ScreenSeat != seat ||
+                    V3ConfirmedQueueAdmission.Compare(plan.EventSeq, plan.EventOrdinal, sequence, ordinal) >= 0) continue;
+                if (match >= 0) return false;
+                match = i;
+            }
+            if (match < 0) return false;
+            _tracks.RemoveAt(match);
+            return true;
+        }
         public void Cancel() { _tracks.Clear(); }
         public void Clear() { Cancel(); _hasCoordinate = false; _lastSequence = 0; _lastOrdinal = 0; }
         private static bool IsHandDestination(V3MotionKind kind) =>
@@ -467,6 +670,7 @@ namespace Mahjong.Unity.UI.Prototype
         { Plan = plan; StartedMilliseconds = startedMilliseconds; }
         public V3MotionPlan Plan { get; }
         public long StartedMilliseconds { get; }
+        public bool HasStarted(long nowMilliseconds) => nowMilliseconds >= StartedMilliseconds;
         public V3MotionSample Sample(long nowMilliseconds) =>
             Plan.Sample(nowMilliseconds <= StartedMilliseconds ? 0 : nowMilliseconds - StartedMilliseconds);
     }

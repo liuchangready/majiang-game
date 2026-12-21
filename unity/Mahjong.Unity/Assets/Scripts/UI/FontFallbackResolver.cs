@@ -76,6 +76,10 @@ namespace Mahjong.Unity.UI
                 {
                     resolver._catalog.PrimaryFont = tmp.font;
                 }
+                else if (tmp.font != null && tmp.font != resolver._catalog.PrimaryFont)
+                {
+                    resolver._catalog.AddFallback(tmp.font);
+                }
 
                 if (tmp.font != null && tmp.font.fallbackFontAssetTable != null)
                 {

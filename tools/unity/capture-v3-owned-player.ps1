@@ -5,10 +5,13 @@ param(
     [Parameter(Mandatory=$true)][string]$EvidenceRoot,
     [ValidateRange(1,600)][int]$TotalTimeoutSeconds = 180,
     [ValidateRange(1,60)][int]$CaptureSeconds = 30,
+    [ValidateRange(640,3840)][int]$ScreenWidth = 1280,
+    [ValidateRange(480,2160)][int]$ScreenHeight = 720,
     [string]$CancelFile,
     [string]$StartCaptureFile,
     [switch]$CaptureWorker,
-    [int]$OwnedPid = 0
+    [int]$OwnedPid = 0,
+    [string]$PlayerLog = ''
 )
 $ErrorActionPreference = 'Stop'
 $exe = [IO.Path]::GetFullPath($PlayerExe)
@@ -35,6 +38,8 @@ public static class V3OwnedCapture {
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
 }
@@ -45,25 +50,71 @@ public static class V3OwnedCapture {
     $owner = 0; [void][V3OwnedCapture]::GetWindowThreadProcessId($handle, [ref]$owner)
     if ($owner -ne $OwnedPid) { throw 'WINDOW_PID_MISMATCH' }
     $frames = Join-Path $root 'frames'; New-Item -ItemType Directory -Path $frames | Out-Null
-    $csv = Join-Path $root 'frames.csv'; 'frame,utc,elapsed_ms,window_left,window_top,window_width,window_height,client_left,client_top,client_width,client_height,window_dpi' | Set-Content -Encoding UTF8 $csv
+    $csv = Join-Path $root 'frames.csv'; 'frame,utc,elapsed_ms,window_left,window_top,window_width,window_height,client_left,client_top,client_width,client_height,window_dpi,geometry_retries,window_restored,window_changed' | Set-Content -Encoding UTF8 $csv
+    $publicEvents = Join-Path $root 'public-events.csv'
+    'utc,elapsed_ms,near_frame,seat,state_version,accepted' | Set-Content -Encoding UTF8 $publicEvents
+    $eventReader = $null
+    if ($PlayerLog) {
+        $logPath = [IO.Path]::GetFullPath($PlayerLog)
+        $parentRoot = [IO.Directory]::GetParent($root).FullName
+        $ownLog = Join-Path $root 'player.log'; $parentLog = Join-Path $parentRoot 'player.log'
+        if (-not [string]::Equals($logPath,$ownLog,[StringComparison]::OrdinalIgnoreCase) -and
+            -not [string]::Equals($logPath,$parentLog,[StringComparison]::OrdinalIgnoreCase)) { throw 'PLAYER_LOG_OUTSIDE_EVIDENCE_ROOT' }
+        if (-not (Test-Path -LiteralPath $logPath -PathType Leaf)) { throw 'PLAYER_LOG_MISSING' }
+        $eventStream = [IO.File]::Open($logPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+        [void]$eventStream.Seek(0,[IO.SeekOrigin]::End)
+        $eventReader = New-Object IO.StreamReader($eventStream)
+    }
     $watch = [Diagnostics.Stopwatch]::StartNew(); $n = 0
     while ($watch.Elapsed.TotalSeconds -lt $CaptureSeconds) {
-        $p.Refresh(); if ($p.HasExited) { break }; if ($p.MainWindowHandle -ne $handle) { throw 'WINDOW_CHANGED' }
-        $rect = New-Object V3OwnedCapture+RECT; if (-not [V3OwnedCapture]::GetWindowRect($handle,[ref]$rect)) { throw 'WINDOW_RECT_FAILED' }
-        $client = New-Object V3OwnedCapture+RECT; $origin = New-Object V3OwnedCapture+POINT
-        if (-not [V3OwnedCapture]::GetClientRect($handle,[ref]$client) -or -not [V3OwnedCapture]::ClientToScreen($handle,[ref]$origin)) { throw 'CLIENT_RECT_FAILED' }
-        $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top; if ($w -le 0 -or $h -le 0) { throw 'WINDOW_SIZE_INVALID' }
-        $cw = $client.Right - $client.Left; $ch = $client.Bottom - $client.Top
-        if ($cw -le 0 -or $ch -le 0 -or $origin.X -lt $rect.Left -or $origin.Y -lt $rect.Top -or $origin.X + $cw -gt $rect.Right -or $origin.Y + $ch -gt $rect.Bottom) { throw 'CLIENT_OUTSIDE_WINDOW' }
+        $p.Refresh(); if ($p.HasExited) { throw 'PLAYER_EXITED_DURING_CAPTURE' }
+        $windowChanged = $false
+        if ($p.MainWindowHandle -ne $handle) {
+            $replacement = $p.MainWindowHandle
+            for ($windowRetry = 0; $replacement -eq [IntPtr]::Zero -and $windowRetry -lt 8; $windowRetry++) {
+                Start-Sleep -Milliseconds 25; $p.Refresh()
+                if ($p.HasExited) { throw 'PLAYER_EXITED_DURING_CAPTURE' }
+                $replacement = $p.MainWindowHandle
+            }
+            if ($replacement -eq [IntPtr]::Zero) { throw 'WINDOW_UNAVAILABLE_AFTER_RETRY' }
+            $replacementOwner = 0; [void][V3OwnedCapture]::GetWindowThreadProcessId($replacement,[ref]$replacementOwner)
+            if ($replacementOwner -ne $OwnedPid) { throw 'WINDOW_PID_MISMATCH' }
+            $handle = $replacement; $windowChanged = $true
+        }
+        if ($null -ne $eventReader) {
+            while (-not $eventReader.EndOfStream) {
+                $line = $eventReader.ReadLine()
+                $seatMatch = [regex]::Match($line, '\bseat=([0-3])\b')
+                $versionMatch = [regex]::Match($line, '\bversion=(\d+)\b')
+                $actionMatch = [regex]::Match($line, '\bAccepted:(Chi|Pon|Kan|Discard|Pass)\b')
+                if ($seatMatch.Success -and $versionMatch.Success -and $actionMatch.Success) {
+                    Add-Content -Encoding UTF8 $publicEvents ('{0},{1},{2},{3},{4},{5}' -f [DateTimeOffset]::UtcNow.ToString('o'),$watch.ElapsedMilliseconds,$n,$seatMatch.Groups[1].Value,$versionMatch.Groups[1].Value,$actionMatch.Value)
+                }
+            }
+        }
+        $valid = $false; $restored = $false
+        for ($retry = 0; $retry -lt 8; $retry++) {
+            if ([V3OwnedCapture]::IsIconic($handle)) { [void][V3OwnedCapture]::ShowWindow($handle,9); $restored = $true; Start-Sleep -Milliseconds 25 }
+            $rect = New-Object V3OwnedCapture+RECT; $client = New-Object V3OwnedCapture+RECT; $origin = New-Object V3OwnedCapture+POINT
+            $okRect = [V3OwnedCapture]::GetWindowRect($handle,[ref]$rect)
+            $okClient = [V3OwnedCapture]::GetClientRect($handle,[ref]$client)
+            $okOrigin = [V3OwnedCapture]::ClientToScreen($handle,[ref]$origin)
+            $w = $rect.Right - $rect.Left; $h = $rect.Bottom - $rect.Top
+            $cw = $client.Right - $client.Left; $ch = $client.Bottom - $client.Top
+            if ($okRect -and $okClient -and $okOrigin -and $w -gt 0 -and $h -gt 0 -and $cw -gt 0 -and $ch -gt 0 -and
+                $origin.X -ge $rect.Left -and $origin.Y -ge $rect.Top -and $origin.X + $cw -le $rect.Right -and $origin.Y + $ch -le $rect.Bottom) { $valid = $true; break }
+            Start-Sleep -Milliseconds 25
+        }
+        if (-not $valid) { throw 'CLIENT_OUTSIDE_WINDOW_AFTER_RETRY' }
         $bmp = New-Object Drawing.Bitmap($w,$h); $g = [Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
         try { $ok = [V3OwnedCapture]::PrintWindow($handle,$dc,2) } finally { $g.ReleaseHdc($dc); $g.Dispose() }
         if (-not $ok) { $bmp.Dispose(); throw 'PRINT_WINDOW_FAILED' }
         $name = 'frame-{0:D5}.png' -f $n; $bmp.Save((Join-Path $frames $name),[Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
-        Add-Content -Encoding UTF8 $csv ('{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11}' -f $name,[DateTimeOffset]::UtcNow.ToString('o'),$watch.ElapsedMilliseconds,$rect.Left,$rect.Top,$w,$h,$origin.X,$origin.Y,$cw,$ch,[V3OwnedCapture]::GetDpiForWindow($handle))
+        Add-Content -Encoding UTF8 $csv ('{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14}' -f $name,[DateTimeOffset]::UtcNow.ToString('o'),$watch.ElapsedMilliseconds,$rect.Left,$rect.Top,$w,$h,$origin.X,$origin.Y,$cw,$ch,[V3OwnedCapture]::GetDpiForWindow($handle),$retry,$restored,$windowChanged)
         $n++; Start-Sleep -Milliseconds 20
     }
     if ($n -eq 0) { throw 'NO_FRAMES' }
-    } finally { [void][V3OwnedCapture]::SetThreadDpiAwarenessContext($previousDpi) }
+    } finally { if ($null -ne $eventReader) { $eventReader.Dispose() }; [void][V3OwnedCapture]::SetThreadDpiAwarenessContext($previousDpi) }
     exit 0
 }
 if (Test-Path -LiteralPath $root) { throw 'EVIDENCE_ROOT_EXISTS' }
@@ -108,7 +159,7 @@ try {
     while (-not $held) { Check-Boundary; try { $held = $mutex.WaitOne(250) } catch [Threading.AbandonedMutexException] { $held = $true } }
     Write-Stage 'MUTEX_ACQUIRED'
     Write-Stage ('DATA_PATH ' + $dataArgument)
-    $args = @('-smoke-data', ('"' + $dataArgument + '"'), '-screen-fullscreen', '0', '-screen-width', '1280', '-screen-height', '720', '-logFile', ('"' + $playerLog + '"'))
+    $args = @('-smoke-data', ('"' + $dataArgument + '"'), '-screen-fullscreen', '0', '-screen-width', [string]$ScreenWidth, '-screen-height', [string]$ScreenHeight, '-logFile', ('"' + $playerLog + '"'))
     $player = Start-Process -FilePath $exe -ArgumentList $args -PassThru -WindowStyle Normal
     Write-Stage ('PLAYER_STARTED pid=' + $player.Id)
     while ($player.MainWindowHandle -eq [IntPtr]::Zero) { Check-Boundary; $player.Refresh(); if ($player.HasExited) { throw 'PLAYER_EXITED_BEFORE_WINDOW' }; Start-Sleep -Milliseconds 200 }
@@ -116,7 +167,7 @@ try {
         Write-Stage 'WAIT_CAPTURE_TRIGGER'
         while (-not (Test-Path -LiteralPath $StartCaptureFile)) { Check-Boundary; $player.Refresh(); if ($player.HasExited) { throw 'PLAYER_EXITED_BEFORE_CAPTURE' }; Start-Sleep -Milliseconds 200 }
     }
-    $workerArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',('"' + $PSCommandPath + '"'),'-CaptureWorker','-OwnedPid',$player.Id,'-PlayerExe',('"' + $exe + '"'),'-EvidenceRoot',('"' + $root + '"'),'-CaptureSeconds',$CaptureSeconds)
+    $workerArgs = @('-NoProfile','-NonInteractive','-File',('"' + $PSCommandPath + '"'),'-CaptureWorker','-OwnedPid',$player.Id,'-PlayerExe',('"' + $exe + '"'),'-EvidenceRoot',('"' + $root + '"'),'-CaptureSeconds',$CaptureSeconds,'-PlayerLog',('"' + $playerLog + '"'))
     $worker = Start-Process -FilePath 'powershell.exe' -ArgumentList $workerArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $root 'capture.stdout') -RedirectStandardError (Join-Path $root 'capture.stderr')
     $workerHandle = $worker.Handle # retain the native process handle until its exit status is read
     while (-not $worker.HasExited) { Check-Boundary; $worker.Refresh(); $player.Refresh(); if ($player.HasExited) { throw 'PLAYER_EXITED_DURING_CAPTURE' }; Start-Sleep -Milliseconds 200 }

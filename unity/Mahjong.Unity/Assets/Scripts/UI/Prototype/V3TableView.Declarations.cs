@@ -20,7 +20,7 @@ namespace Mahjong.Unity.UI.Prototype
         private bool _declarationActive, _hasDeclarationCoordinate;
         private ulong _declarationSequence;
         private uint _declarationOrdinal;
-        private readonly Queue<(V3DeclarationEffect kind, int seat)> _pendingDeclarations = new Queue<(V3DeclarationEffect, int)>();
+        private readonly Queue<(V3DeclarationEffect kind, int seat, ulong sequence, uint ordinal)> _pendingDeclarations = new Queue<(V3DeclarationEffect, int, ulong, uint)>();
 
         private void InitializeDeclarations(TMP_FontAsset? font)
         {
@@ -54,15 +54,16 @@ namespace Mahjong.Unity.UI.Prototype
             if (_declarationActive)
             {
                 if (_pendingDeclarations.Count >= 8) return false;
-                _pendingDeclarations.Enqueue((kind, screenSeat));
+                _pendingDeclarations.Enqueue((kind, screenSeat, sequence, ordinal));
                 return true;
             }
-            StartDeclaration(kind, screenSeat);
+            StartDeclaration(kind, screenSeat, sequence, ordinal);
             return true;
         }
 
-        private void StartDeclaration(V3DeclarationEffect kind, int screenSeat)
+        private void StartDeclaration(V3DeclarationEffect kind, int screenSeat, ulong sequence, uint ordinal)
         {
+            ReportPublicCall(sequence, ordinal, screenSeat, "declaration-started", kind.ToString());
             _declarationKind = kind; _declarationSeat = screenSeat;
             _declarationStart = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             _declarationActive = true;
@@ -81,7 +82,7 @@ namespace Mahjong.Unity.UI.Prototype
                 _declarationActive = false; _callHint.gameObject.SetActive(false); _declarationArt.enabled = false;
                 if (_pendingDeclarations.Count > 0)
                 {
-                    var next = _pendingDeclarations.Dequeue(); StartDeclaration(next.kind, next.seat);
+                    var next = _pendingDeclarations.Dequeue(); StartDeclaration(next.kind, next.seat, next.sequence, next.ordinal);
                 }
                 return;
             }

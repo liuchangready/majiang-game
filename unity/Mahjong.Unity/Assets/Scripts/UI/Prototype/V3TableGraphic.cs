@@ -6,6 +6,25 @@ using UnityEngine.UI;
 
 namespace Mahjong.Unity.UI.Prototype
 {
+    /// <summary>Opt-in public mesh evidence; anonymous backs never carry an entity or face.</summary>
+    public readonly struct V3PublicTileDraw
+    {
+        public V3PublicTileDraw(int revision, bool moving, ulong sequence, uint ordinal, int seat, int group, int slot,
+            uint? entity, bool back, bool sideways, V3MotionPose pose)
+        { Revision = revision; Moving = moving; Sequence = sequence; Ordinal = ordinal; Seat = seat; Group = group; Slot = slot; Entity = entity; Back = back; Sideways = sideways; Pose = pose; }
+        public int Revision { get; }
+        public bool Moving { get; }
+        public ulong Sequence { get; }
+        public uint Ordinal { get; }
+        public int Seat { get; }
+        public int Group { get; }
+        public int Slot { get; }
+        public uint? Entity { get; }
+        public bool Back { get; }
+        public bool Sideways { get; }
+        public V3MotionPose Pose { get; }
+    }
+
     // Single uGUI mesh. All geometry uses the 1080 x 600 top-left table coordinates.
     [RequireComponent(typeof(CanvasRenderer))]
     public sealed partial class V3TableGraphic : MaskableGraphic
@@ -14,6 +33,9 @@ namespace Mahjong.Unity.UI.Prototype
         public bool Perspective = true;
         public bool RenderOwnHand = true;
         internal V3MotionScheduler? Motions;
+        internal HashSet<(int seat, int group)>? PendingMelds;
+        internal IEnumerable<V3TableView.PendingPublicCall>? PendingCalls;
+        internal Action<ulong, uint, int>? PublicCallRendered;
         internal long MotionNow;
         internal long OpeningElapsed = -1;
         internal int OpeningDealer = -1;
@@ -33,6 +55,7 @@ namespace Mahjong.Unity.UI.Prototype
         internal V3SelectionMotion? SelectionMotion;
         internal long SelectionNow;
         internal V3PublicDrawMotion? PublicDraw;
+        internal V3AnonymousKanMotion? AnonymousKan;
         internal V3MotionPose? LandingFlash;
         internal float LandingFlashOpacity;
         internal HashSet<uint>? MarkPulseIds;
@@ -55,6 +78,19 @@ namespace Mahjong.Unity.UI.Prototype
         public int LastMarkPulseCount { get; private set; }
         public int LastHiddenMeldGroupCount { get; private set; }
         public int LastHiddenRiverSlotCount { get; private set; }
+        public Action<V3PublicTileDraw>? PublicTileDrawn { get; set; }
+        public int PublicDrawRevision { get; private set; }
+        private readonly Dictionary<uint, (int seat, ulong seq, uint ordinal, V3MotionPose pose)> _renderedDiscards = new Dictionary<uint, (int, ulong, uint, V3MotionPose)>();
+        private readonly Dictionary<(uint tile, ulong seq, uint ordinal), int> _handoffFirstFrames = new Dictionary<(uint, ulong, uint), int>();
+        internal bool TryGetRenderedDiscard(V3MotionTrack track, out V3MotionPose pose)
+        {
+            if (_renderedDiscards.TryGetValue(track.Plan.TileId, out var rendered) && rendered.seat == track.Plan.ScreenSeat &&
+                rendered.seq == track.Plan.EventSeq && rendered.ordinal == track.Plan.EventOrdinal)
+            { pose = rendered.pose; return true; }
+            pose = default; return false;
+        }
+        internal void HoldFirstHandoffFrame(uint tile, ulong seq, uint ordinal) => _handoffFirstFrames[(tile, seq, ordinal)] = -1;
+        internal void ClearHandoffFrames() { _handoffFirstFrames.Clear(); _renderedDiscards.Clear(); }
         private readonly int[] _lastOpeningSeatTiles = new int[4];
         public IReadOnlyList<int> LastOpeningSeatTiles => _lastOpeningSeatTiles;
         public int LastOpeningWallBacks { get; private set; }
@@ -781,15 +817,21 @@ namespace Mahjong.Unity.UI.Prototype
 
         private bool IsShinyTile(int tile)
         {
-            if (DoraFlipIndex < 0)
-                return V3DoraRules.IsDoraOrRedFive(tile, Model.DoraIndicators);
             if (V3DoraRules.IsRedFiveFace(tile)) return true;
             int target = V3DoraRules.ToBaseFaceIndex(tile);
             if (target < 0) return false;
             for (int i = 0; i < Model.DoraIndicators.Count; i++)
-                if ((i < DoraFlipIndex || (i == DoraFlipIndex && DoraFlipNow - DoraFlipStart >= 80)) &&
+                if (DoraFaceVisible(i) &&
                     V3DoraRules.DeriveDoraBaseFace(Model.DoraIndicators[i]) == target) return true;
             return false;
+        }
+
+        private bool DoraFaceVisible(int index)
+        {
+            int firstPending = -1;
+            if (PendingCalls != null) foreach (var pending in PendingCalls)
+                if (pending.Dora && (firstPending < 0 || pending.Slot < firstPending)) firstPending = pending.Slot;
+            return V3ConfirmedDoraVisibility.IsVisible(index, DoraFlipIndex, DoraFlipNow - DoraFlipStart, firstPending);
         }
 
         private void SweepQuad(Vector2 a, Vector2 b, Vector2 c, Vector2 d, bool rotated = false, float intensity = 1f)
@@ -1353,7 +1395,8 @@ namespace Mahjong.Unity.UI.Prototype
             bool addedMarked = false,
             bool hideAdded = false,
             IList<uint?>? tileIds = null,
-            uint? addedTileId = null)
+            uint? addedTileId = null,
+            int evidenceGroup = -1)
         {
             if (count <= 0) return;
             bool river = row >= 0;
@@ -1422,8 +1465,9 @@ namespace Mahjong.Unity.UI.Prototype
                 var next = P(contour[(i + 2) % contour.Count].point);
                 if ((next.x - b.x) * (c.y - b.y) - (next.y - b.y) * (c.x - b.x) >= 0) Line(b, c, Seam, .48f);
             }
-            foreach (var t in panels)
+            for (int panelIndex = 0; panelIndex < panels.Count; panelIndex++)
             {
+                var t = panels[panelIndex];
                 var a = P(new Vector2(t.x, t.y));
                 var b = P(new Vector2(t.x + t.w, t.y));
                 var c = P(new Vector2(t.x + t.w, t.y + t.h));
@@ -1438,9 +1482,20 @@ namespace Mahjong.Unity.UI.Prototype
                 if (t.marked && t.id.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(t.id.Value) && MarkPulseOpacity > 0f)
                 { Outline(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, MarkPulseOpacity), 2f); LastMarkPulseCount++; }
                 Outline(a, b, c, d, Seam, .65f);
+                if ((river || evidenceGroup >= 0) && PublicTileDrawn != null)
+                {
+                    Vector2 Map(Vector2 point) => MapPoint(seat + (river ? 4 : 8), point, Skin);
+                    V3MotionPoint Point(Vector2 point) { var mapped = Map(point); return new V3MotionPoint(mapped.x, mapped.y); }
+                    var pose = new V3MotionPose(Point(a), Point(b), Point(c), Point(d));
+                    PublicTileDrawn(new V3PublicTileDraw(PublicDrawRevision, false, 0, 0, seat, river ? -1 : evidenceGroup, river ? first + panelIndex : panelIndex,
+                        t.tile < 0 ? null : t.id, t.tile < 0, t.rotated, pose));
+                }
                 if (hasStackedAdded && t.rotated)
                 {
                     DrawStackedAddedKanTile(seat, stackedX, stackedY, stackedW, stackedH, thickness, stackedTile, addedMarked, addedTileId);
+                    if (seat > 0 && evidenceGroup >= 0 && PublicTileDrawn != null && TryAddedKanFace(seat, evidenceGroup, out V3MotionPose addedPose))
+                        PublicTileDrawn(new V3PublicTileDraw(PublicDrawRevision, false, 0, 0, seat, evidenceGroup, count,
+                            addedTileId, false, true, addedPose));
                     hasStackedAdded = false;
                 }
             }
@@ -1574,6 +1629,8 @@ namespace Mahjong.Unity.UI.Prototype
 
         private bool IsRiverSlotHidden(int seat, int index)
         {
+            if (PendingCalls != null) foreach (var pending in PendingCalls)
+                if (pending.Discard && pending.Seat == seat && pending.Slot == index) return true;
             if (Motions == null) return false;
             foreach (V3MotionTrack track in Motions.Tracks)
                 if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.ScreenSeat == seat && track.Plan.RiverIndex == index) return true;
@@ -1582,6 +1639,8 @@ namespace Mahjong.Unity.UI.Prototype
 
         private bool IsHandSlotHidden(int index)
         {
+            if (PendingCalls != null) foreach (var pending in PendingCalls)
+                if (pending.OwnDraw && pending.Slot == index) return true;
             if (Motions == null) return false;
             foreach (V3MotionTrack track in Motions.Tracks)
                 if ((track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.BeamIn || track.Plan.Kind == V3MotionKind.SleeveDraw || track.Plan.Kind == V3MotionKind.SleeveRinshan) && track.Plan.RiverIndex == index) return true;
@@ -1609,7 +1668,7 @@ namespace Mahjong.Unity.UI.Prototype
                     var m = seat.Groups[i];
                     if (m.Values.Length == 0) continue;
                     if (IsMeldGroupHidden(s, i)) { LastHiddenMeldGroupCount++; continue; }
-                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i), m.TileIds, m.AddedTileId);
+                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, rights[i], -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i), m.TileIds, m.AddedTileId, i);
                 }
                 return;
             }
@@ -1620,7 +1679,9 @@ namespace Mahjong.Unity.UI.Prototype
                 var m = seat.Groups[i];
                 if (m.Values.Length == 0) continue;
                 if (!IsMeldGroupHidden(s, i))
-                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i), m.TileIds, m.AddedTileId);
+                {
+                    Pile(s, m.Values, 0, m.Values.Length, m.Called, m.Added, curRight, -1, m.Added ? m.AddedValue : -1, 0f, m.Marked, m.AddedMarked, IsAddedTileHidden(s, i), m.TileIds, m.AddedTileId, i);
+                }
                 else LastHiddenMeldGroupCount++;
                 curRight -= m.Width + (s % 2 == 1 ? 27 : 10);
             }
@@ -1628,6 +1689,7 @@ namespace Mahjong.Unity.UI.Prototype
 
         private bool IsMeldGroupHidden(int seat, int groupIndex)
         {
+            if (PendingMelds != null && PendingMelds.Contains((seat, groupIndex))) return true;
             if (Motions == null) return false;
             foreach (V3MotionTrack track in Motions.Tracks)
                 if (track.Plan.ScreenSeat == seat && track.Plan.MeldGroup == groupIndex &&
@@ -1637,6 +1699,8 @@ namespace Mahjong.Unity.UI.Prototype
 
         private bool IsAddedTileHidden(int seat, int groupIndex)
         {
+            if (PendingCalls != null) foreach (var pending in PendingCalls)
+                if (pending.AddedKan && pending.Seat == seat && pending.Group == groupIndex) return true;
             if (Motions == null) return false;
             foreach (V3MotionTrack track in Motions.Tracks)
                 if (track.Plan.ScreenSeat == seat && track.Plan.MeldGroup == groupIndex &&
@@ -1688,6 +1752,7 @@ namespace Mahjong.Unity.UI.Prototype
                     tx += (tileW - currentWidth) * .5f;
                     if (progress < .5f) tile = -1;
                 }
+                if (!DoraFaceVisible(i)) tile = -1;
                 if (OpeningElapsed >= 0 && i == 0) LastOpeningIndicatorFaceVisible = tile >= 0;
                 var a = new Vector2(tx, ty);
                 var b = new Vector2(tx + currentWidth, ty);
@@ -1719,6 +1784,8 @@ namespace Mahjong.Unity.UI.Prototype
 
         protected override void OnPopulateMesh(VertexHelper vh)
         {
+            if (MotionLayer) _renderedDiscards.Clear();
+            if (PublicTileDrawn != null) PublicDrawRevision++;
             Array.Clear(_lastOpeningSeatTiles, 0, _lastOpeningSeatTiles.Length);
             LastOpeningWallBacks = 0;
             LastOpeningIndicatorFaceVisible = false;
@@ -1738,17 +1805,51 @@ namespace Mahjong.Unity.UI.Prototype
             if (sheet == null) return;
             if (MotionLayer)
             {
+                if (PendingCalls != null) foreach (var pending in PendingCalls)
+                {
+                    if (pending.OwnDraw) continue;
+                    for (int i = 0; i < pending.Starts.Length; i++)
+                    {
+                        V3MotionPose p = pending.Starts[i];
+                        Vector2 a = new Vector2(p.A.X, p.A.Y), b = new Vector2(p.B.X, p.B.Y);
+                        Vector2 c = new Vector2(p.C.X, p.C.Y), d = new Vector2(p.D.X, p.D.Y);
+                        int face = pending.Anonymous ? -1 : pending.Faces[i];
+                        Color fill = face < 0 ? Back : Paper;
+                        Quad(a, b, c, d, fill, Color.Lerp(fill, Color.black, .08f));
+                        if (face >= 0) Glyph(a, b, c, d, face);
+                        bool marked = pending.OwnCall ? i < pending.Marks.Length && pending.Marks[i] : (pending.Discard || pending.AddedKan || i == pending.Slot) && pending.Marked;
+                        if (face >= 0 && marked) DrawTileMarkOverlay(a, b, c, d, 1f, Skin.scales[pending.Seat + 8]);
+                        Outline(a, b, c, d, Seam, .8f);
+                        LastMotionTileCount++;
+                        if ((pending.Group >= 0 || pending.Discard) && PublicTileDrawn != null)
+                            PublicTileDrawn(new V3PublicTileDraw(PublicDrawRevision, true, pending.Sequence, pending.Ordinal, pending.Seat,
+                                pending.Group, pending.AddedKan ? pending.Slot : i,
+                                pending.Anonymous ? null : i < pending.Tiles.Length ? pending.Tiles[i] : null,
+                                pending.Anonymous, pending.AddedKan || i == pending.Slot, p));
+                    }
+                }
                 // Hand rearrangement can cross the tiles leaving that hand for
                 // a meld. Draw the departing call tiles last so the three or
                 // four confirmed entities remain visible over the closing hand.
                 if (Motions != null) for (int pass = 0; pass < 2; pass++) foreach (V3MotionTrack track in Motions.Tracks)
                 {
+                    if (!track.HasStarted(MotionNow)) continue;
                     bool handReorder = track.Plan.Kind == V3MotionKind.HandReorder || track.Plan.Kind == V3MotionKind.Draw || track.Plan.Kind == V3MotionKind.RinshanDraw || track.Plan.Kind == V3MotionKind.BeamIn || track.Plan.Kind == V3MotionKind.BeamOut || track.Plan.Kind == V3MotionKind.SleeveDraw || track.Plan.Kind == V3MotionKind.SleeveRinshan;
                     if ((pass == 0) != handReorder) continue;
-                    V3MotionSample sample = track.Sample(MotionNow);
+                    var handoffKey = (track.Plan.TileId, track.Plan.EventSeq, track.Plan.EventOrdinal);
+                    bool firstHandoff = false;
+                    if (_handoffFirstFrames.TryGetValue(handoffKey, out int firstFrame))
+                    {
+                        if (firstFrame < 0) { firstFrame = Time.frameCount; _handoffFirstFrames[handoffKey] = firstFrame; }
+                        firstHandoff = firstFrame == Time.frameCount;
+                        if (!firstHandoff) _handoffFirstFrames.Remove(handoffKey);
+                    }
+                    V3MotionSample sample = track.Sample(firstHandoff ? track.StartedMilliseconds : MotionNow);
                     if (!sample.DynamicOwnsTile) continue;
                     LastMotionTileCount++;
                     var pose = sample.Pose;
+                    if (track.Plan.Kind == V3MotionKind.Discard)
+                        _renderedDiscards[track.Plan.TileId] = (track.Plan.ScreenSeat, track.Plan.EventSeq, track.Plan.EventOrdinal, pose);
                     Vector2 a = new Vector2(pose.A.X, pose.A.Y), b = new Vector2(pose.B.X, pose.B.Y);
                     Vector2 c = new Vector2(pose.C.X, pose.C.Y), d = new Vector2(pose.D.X, pose.D.Y);
                     Vector2 ta = new Vector2(pose.TopA.X, pose.TopA.Y), tb = new Vector2(pose.TopB.X, pose.TopB.Y);
@@ -1812,6 +1913,28 @@ namespace Mahjong.Unity.UI.Prototype
                     Line(a, d, startSeam, 1.12f * detailScale);
                     Line(tb, b, startSeam, .64f * detailScale);
                     Line(b, c, startSeam, 1.12f * detailScale);
+                    if (track.Plan.ScreenSeat > 0 && (track.Plan.MeldGroup >= 0 || track.Plan.Kind == V3MotionKind.Discard))
+                        PublicCallRendered?.Invoke(track.Plan.EventSeq, track.Plan.EventOrdinal, track.Plan.ScreenSeat);
+                    if ((track.Plan.MeldGroup >= 0 || track.Plan.Kind == V3MotionKind.Discard) && PublicTileDrawn != null)
+                        PublicTileDrawn(new V3PublicTileDraw(PublicDrawRevision, true, track.Plan.EventSeq, track.Plan.EventOrdinal,
+                            track.Plan.ScreenSeat, track.Plan.MeldGroup, track.Plan.MeldSlot, track.Plan.TileId, false, track.Plan.EndSideways, pose));
+                }
+                if (AnonymousKan != null && AnonymousKan.Active(MotionNow))
+                {
+                    for (int i = 0; i < 4; i++)
+                    {
+                        V3MotionPose p = AnonymousKan.Sample(i, MotionNow);
+                        Vector2 a = new Vector2(p.A.X, p.A.Y), b = new Vector2(p.B.X, p.B.Y);
+                        Vector2 c = new Vector2(p.C.X, p.C.Y), d = new Vector2(p.D.X, p.D.Y);
+                        Vector2 bc = new Vector2(p.BottomC.X, p.BottomC.Y), bd = new Vector2(p.BottomD.X, p.BottomD.Y);
+                        Quad(d, c, bc, bd, Edge, Color.Lerp(Edge, Back, .5f));
+                        Quad(a, b, c, d, Back, Color.Lerp(Back, Color.black, .08f));
+                        Outline(a, b, c, d, Seam, .8f);
+                        LastMotionTileCount++;
+                        PublicTileDrawn?.Invoke(new V3PublicTileDraw(PublicDrawRevision, true, AnonymousKan.Sequence, AnonymousKan.Ordinal,
+                            AnonymousKan.ScreenSeat, AnonymousKan.Group, i, null, true, false, p));
+                    }
+                    PublicCallRendered?.Invoke(AnonymousKan.Sequence, AnonymousKan.Ordinal, AnonymousKan.ScreenSeat);
                 }
                 if (PublicDraw != null && PublicDraw.Active(MotionNow))
                 {

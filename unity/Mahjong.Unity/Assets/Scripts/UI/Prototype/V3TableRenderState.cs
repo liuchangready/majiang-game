@@ -151,9 +151,11 @@ namespace Mahjong.Unity.UI.Prototype
         public readonly List<uint> DoraIndicatorIds = new List<uint>(5);
         public readonly List<bool> DoraIndicatorsMarked = new List<bool>(5);
         public bool HasLocalWallPositions;
+        public int WallStartSlot;
         public int WallSpan;
         public int RinshanPointer;
         public int ReplacementCount;
+        public int WallNextDrawSeat = -1;
         public readonly List<V3WallSlot> WallSlots = new List<V3WallSlot>();
         public string WallOfferId = string.Empty;
         public string WallAuthorityKey = string.Empty;
@@ -161,6 +163,10 @@ namespace Mahjong.Unity.UI.Prototype
         public string WallSnapshotKey = string.Empty;
         public bool HasWallOffer;
         public string WallDrawHint = string.Empty;
+        public int WallSelectedHandFace = -1;
+        public bool WallSelectedHandMarked;
+        public bool WallCanModeAction;
+        public string WallModeActionLabel = "暂不可换";
 
         public V3Appearance Skin = new V3Appearance();
 

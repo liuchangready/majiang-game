@@ -27,7 +27,38 @@ namespace Mahjong.Unity.UI.Prototype
         private V3TableGraphic? _handGraphic;
         private V3TableGraphic? _motionGraphic;
         private readonly V3MotionScheduler _motions = new V3MotionScheduler(16);
+        internal sealed class PendingPublicCall
+        {
+            public ulong Sequence; public uint Ordinal; public V3MotionKind Kind;
+            public int Seat, Group, Slot, Source; public uint[] Tiles = Array.Empty<uint>();
+            public int[] Faces = Array.Empty<int>(); public V3MotionPose? Start; public bool Marked, EndMarked, Anonymous, Discard, OwnDiscard, ConsumedOwnDiscard, OwnDraw, AddedKan, Dora, OwnCall, Concealed, Replacement, StartDisabled;
+            public V3MotionPose[] Starts = Array.Empty<V3MotionPose>();
+            public bool[] Marks = Array.Empty<bool>(), RemainingMarks = Array.Empty<bool>(), RemainingDisabled = Array.Empty<bool>();
+            public uint[] Remaining = Array.Empty<uint>(); public int[] RemainingFaces = Array.Empty<int>(); public V3MotionPose[] RemainingStarts = Array.Empty<V3MotionPose>();
+        }
+        private readonly Queue<PendingPublicCall> _pendingPublicCalls = new Queue<PendingPublicCall>();
+        private bool _startingPendingPublicAction;
+        private readonly HashSet<(int seat, int group)> _pendingPublicMelds = new HashSet<(int, int)>();
+        private readonly HashSet<(ulong sequence, uint ordinal, int seat)> _reportedPublicMesh = new HashSet<(ulong, uint, int)>();
+        // Optional controlled diagnostics: public coordinates and lifecycle only; no tile identities or per-frame logging.
+        public Action<ulong, uint, int, string, string, int>? PublicCallDiagnostic { get; set; }
+        private void ReportPublicCall(ulong sequence, uint ordinal, int seat, string phase, string reason = "")
+            => PublicCallDiagnostic?.Invoke(sequence, ordinal, seat, phase, reason, Time.frameCount);
+        public void ReportPlannedPublicCall(ulong sequence, uint ordinal, int seat, string kind)
+            => ReportPublicCall(sequence, ordinal, seat, "planned", kind);
+        public void ReportRejectedPublicCall(ulong sequence, uint ordinal, int seat, string reason)
+            => ReportPublicCall(sequence, ordinal, seat, "rejected", reason);
+        public void ReportPublicCallInspection(ulong sequence, uint ordinal, int seat, string facts)
+            => ReportPublicCall(sequence, ordinal, seat, "inspected", facts);
+        private void ReportPublicMesh(ulong sequence, uint ordinal, int seat)
+        {
+            if (PublicCallDiagnostic == null) return;
+            if (_reportedPublicMesh.Contains((sequence, ordinal, seat))) return;
+            if (_reportedPublicMesh.Count >= 256) _reportedPublicMesh.Clear();
+            if (_reportedPublicMesh.Add((sequence, ordinal, seat))) ReportPublicCall(sequence, ordinal, seat, "first-mesh");
+        }
         private V3PublicDrawMotion? _publicDrawMotion;
+        private V3AnonymousKanMotion? _anonymousKan;
         private long _openingStarted = -1;
         private uint[]? _openingEntities, _openingIndicators;
         private uint? _openingDrawn;
@@ -45,6 +76,7 @@ namespace Mahjong.Unity.UI.Prototype
         private Rect _markPulseRect;
         private long _riichiStickEnd;
         private long _doraFlipEnd;
+        private ulong _orderedDoraSequence; private uint _orderedDoraOrdinal;
         private readonly Queue<int> _pendingDoraFlips = new Queue<int>();
         private long _winHighlightEnd;
         private bool _suppressBoardFlash = true;
@@ -102,7 +134,12 @@ namespace Mahjong.Unity.UI.Prototype
         public V3MotionMode MotionMode => _motionMode;
         public bool OpeningActive => _openingStarted >= 0;
         public int OpeningStartedCount { get; private set; }
-        public bool HasActiveMotion => _motions.Tracks.Count != 0 || _publicDrawMotion != null || _openingStarted >= 0;
+        public bool HasActiveMotion => _motions.Tracks.Count != 0 || _publicDrawMotion != null || _anonymousKan != null || _openingStarted >= 0;
+        public bool HasMotionToSettle => HasActiveMotion || _pendingPublicCalls.Count > 0 || _doraFlipEnd != 0;
+        public bool HasPendingOwnCall
+        {
+            get { foreach (var pending in _pendingPublicCalls) if (pending.OwnCall || (pending.AddedKan && pending.Seat == 0)) return true; return false; }
+        }
 
         /// <summary>Starts only after the presenter has consumed a verified fresh-round grant.</summary>
         public bool BeginOpeningPresentation(IReadOnlyList<uint>? initialHand = null)
@@ -167,6 +204,7 @@ namespace Mahjong.Unity.UI.Prototype
         public uint? ActiveMotionTileId => _motions.Tracks.Count != 0 ? _motions.Tracks[0].Plan.TileId : (uint?)null;
         public int ActiveMotionRiverIndex => _motions.Tracks.Count != 0 ? _motions.Tracks[0].Plan.RiverIndex : -1;
         public int ActiveMotionCount => _motions.Tracks.Count;
+        public bool HasAnonymousKanMotion => _anonymousKan != null;
         public V3MotionPlan GetActiveMotion(int index) => _motions.Tracks[index].Plan;
         public int OpenOpponentBubbleSeat => _openBubbleSeat;
         public bool IsOpponentBubbleOpen => _opponentBubbleRoot != null && _opponentBubbleRoot.gameObject.activeSelf && _openBubbleSeat >= 1 && _openBubbleSeat <= 3;
@@ -271,8 +309,13 @@ namespace Mahjong.Unity.UI.Prototype
             _motionGraphic.raycastTarget = false;
             _motionGraphic.ShareFaceSheet(_graphic);
             _graphic.Motions = _motions;
+            _graphic.PendingMelds = _pendingPublicMelds;
+            _graphic.PendingCalls = _pendingPublicCalls;
             _handGraphic.Motions = _motions;
+            _handGraphic.PendingCalls = _pendingPublicCalls;
             _motionGraphic.Motions = _motions;
+            _motionGraphic.PendingCalls = _pendingPublicCalls;
+            _motionGraphic.PublicCallRendered = ReportPublicMesh;
 
             for (int s = 0; s < 4; s++)
             {
@@ -351,7 +394,7 @@ namespace Mahjong.Unity.UI.Prototype
             _graphic.SelectionNow = selectionNow;
             if (_handGraphic != null) _handGraphic.SelectionNow = selectionNow;
             SetSelectionLayer(_selectionMotion.Active(selectionNow));
-            if (HasActiveMotion)
+            if (HasActiveMotion || _pendingPublicCalls.Count > 0)
             {
                 V3Appearance? oldSkin = _currentState?.Skin;
                 bool sameGeometry = oldSkin != null && oldSkin.scales.Length > 4 && state.Skin.scales.Length > 4 &&
@@ -360,6 +403,78 @@ namespace Mahjong.Unity.UI.Prototype
                     oldSkin.scales[0] == state.Skin.scales[0] && oldSkin.scales[4] == state.Skin.scales[4] &&
                     oldSkin.offsets[0] == state.Skin.offsets[0] && oldSkin.offsets[4] == state.Skin.offsets[4];
                 bool valid = state.IsPrivateAuthorized && sameGeometry && _motionGraphic != null;
+                bool GroupStillMatches(int seat, int groupIndex, bool anonymous, uint[]? tiles, int[]? faces)
+                {
+                    if (seat < 1 || seat > 3 || groupIndex < 0 || groupIndex >= state.Public[seat].Groups.Count) return false;
+                    V3Group group = state.Public[seat].Groups[groupIndex];
+                    if (anonymous)
+                    {
+                        if (group.Called != -1 || group.Added || group.Values.Length != 4) return false;
+                        for (int i = 0; i < 4; i++) if (group.Values[i] != -1 || group.TileIds[i].HasValue) return false;
+                        return true;
+                    }
+                    if (tiles == null || faces == null || group.Values.Length != tiles.Length) return false;
+                    for (int i = 0; i < tiles.Length; i++)
+                        if (group.Values[i] != faces[i] || (group.TileIds[i].HasValue && group.TileIds[i] != tiles[i])) return false;
+                    return true;
+                }
+                if (_anonymousKan != null && !GroupStillMatches(_anonymousKan.ScreenSeat, _anonymousKan.Group, true, null, null)) valid = false;
+                foreach (var pending in _pendingPublicCalls)
+                {
+                    if (pending.ConsumedOwnDiscard)
+                    {
+                        if (!OwnRemainingMatches(state, pending.Remaining, false)) valid = false;
+                    }
+                    else if (pending.OwnCall)
+                    {
+                        if (!OwnRemainingMatches(state, pending.Remaining, pending.Replacement)) valid = false;
+                        if (pending.Group < 0 || pending.Group >= state.Public[0].Groups.Count || pending.Tiles.Length != pending.Faces.Length) valid = false;
+                        else
+                        {
+                            var target = state.Public[0].Groups[pending.Group];
+                            if (target.Values.Length != pending.Tiles.Length) valid = false;
+                            else for (int i = 0; i < pending.Tiles.Length; i++)
+                                if (target.Values[i] != (pending.Concealed && (i == 0 || i == 3) ? -1 : pending.Faces[i]) ||
+                                    (target.TileIds[i].HasValue && target.TileIds[i] != pending.Tiles[i])) valid = false;
+                        }
+                    }
+                    else if (pending.Dora)
+                    {
+                        if (pending.Slot < 0 || pending.Slot >= state.DoraIndicators.Count || pending.Faces.Length != 1 || state.DoraIndicators[pending.Slot] != pending.Faces[0]) valid = false;
+                    }
+                    else if (pending.AddedKan)
+                    {
+                        if (pending.Seat == 0 && !OwnRemainingMatches(state, pending.Remaining, pending.Replacement)) valid = false;
+                        if (pending.Seat < 0 || pending.Seat > 3 || pending.Group < 0 || pending.Group >= state.Public[pending.Seat].Groups.Count ||
+                            pending.Tiles.Length != 1 || pending.Faces.Length != 1) valid = false;
+                        else
+                        {
+                            var target = state.Public[pending.Seat].Groups[pending.Group];
+                            if (!target.Added || target.AddedValue != pending.Faces[0] || target.AddedTileId != pending.Tiles[0]) valid = false;
+                        }
+                    }
+                    else if (pending.OwnDraw)
+                    {
+                        if (pending.Seat != 0 || pending.Tiles.Length != 1 || pending.Faces.Length != 1 ||
+                            pending.Slot != state.Hand.Count || state.DrawnTileId != pending.Tiles[0] || state.Drawn != pending.Faces[0]) valid = false;
+                    }
+                    else if (pending.Discard)
+                    {
+                        if (pending.Seat < 0 || pending.Seat > 3 || pending.Slot < 0 || pending.Tiles.Length != 1 || pending.Faces.Length != 1 ||
+                            pending.Slot >= state.Public[pending.Seat].River.Count ||
+                            pending.Slot >= state.Public[pending.Seat].RiverTileIds.Count ||
+                            state.Public[pending.Seat].River[pending.Slot] != pending.Faces[0] ||
+                            state.Public[pending.Seat].RiverTileIds[pending.Slot] != pending.Tiles[0] ||
+                            (pending.Slot < state.Public[pending.Seat].RiverMarked.Count && state.Public[pending.Seat].RiverMarked[pending.Slot]) != (pending.OwnDiscard ? pending.EndMarked : pending.Marked)) valid = false;
+                        if (pending.OwnDiscard)
+                        {
+                            if (state.HandTileIds.Count != state.Hand.Count || pending.Remaining.Length != state.Hand.Count + (state.DrawnTileId.HasValue ? 1 : 0)) valid = false;
+                            else for (int i = 0; i < pending.Remaining.Length; i++)
+                                if ((i < state.Hand.Count ? state.HandTileIds[i] : state.DrawnTileId) != pending.Remaining[i]) valid = false;
+                        }
+                    }
+                    else if (!GroupStillMatches(pending.Seat, pending.Group, pending.Anonymous, pending.Tiles, pending.Faces)) valid = false;
+                }
                 if (_openingStarted >= 0)
                 {
                     if (_openingEntities == null || _openingIndicators == null || state.ViewerSeat != _openingViewer || state.DealerSeat != _openingDealer ||
@@ -425,7 +540,7 @@ namespace Mahjong.Unity.UI.Prototype
                         (index < state.Public[seat].RiverMarked.Count && state.Public[seat].RiverMarked[index]) != track.Plan.EndMarked)
                         valid = false;
                 }
-                if (!valid) FastForwardMotion();
+                if (!valid) FastForwardMotion("projection-or-geometry-changed");
                 else _motionGraphic!.Model = state;
             }
 
@@ -553,10 +668,27 @@ namespace Mahjong.Unity.UI.Prototype
         public bool TryCaptureCalledRiver(uint tileId, int screenSeat, int index, out V3MotionPose pose, out bool marked)
         {
             marked = false;
-            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            PendingPublicCall? waiting = null;
+            foreach (var pending in _pendingPublicCalls)
+                if (pending.Discard && pending.Seat == screenSeat && pending.Tiles.Length == 1 && pending.Tiles[0] == tileId && pending.Starts.Length == 1)
+                {
+                    if (waiting != null) { pose = default; return false; }
+                    waiting = pending;
+                }
+            if (waiting != null)
+            {
+                foreach (V3MotionTrack track in _motions.Tracks)
+                    if (track.Plan.TileId == tileId) { pose = default; return false; }
+                pose = waiting.Starts[0]; marked = waiting.Marked; return true;
+            }
             foreach (V3MotionTrack track in _motions.Tracks)
                 if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.TileId == tileId && track.Plan.ScreenSeat == screenSeat)
-                { pose = track.Sample(now).Pose; marked = track.Plan.EndMarked; return true; }
+                {
+                    // Continue from the pose actually emitted by the previous mesh,
+                    // not a newer clock sample that has never been displayed.
+                    if (_motionGraphic == null || !_motionGraphic.TryGetRenderedDiscard(track, out pose)) pose = track.Plan.Start;
+                    marked = track.Plan.EndMarked; return true;
+                }
             if (_graphic != null && _currentState != null && screenSeat >= 0 && screenSeat < 4)
             {
                 var flags = _currentState.Public[screenSeat].RiverMarked;
@@ -566,36 +698,117 @@ namespace Mahjong.Unity.UI.Prototype
             pose = default; return false;
         }
 
+        // Called only after Presenter has uniquely reconciled the public event and
+        // target meld. A discard already owned by an animation is removed alone;
+        // unrelated tracks and queued events retain their original coordinates.
+        public bool HasMovingDiscard(uint tileId, int screenSeat)
+        {
+            foreach (var pending in _pendingPublicCalls)
+                if (pending.Discard && pending.Seat == screenSeat && pending.Tiles.Length == 1 && pending.Tiles[0] == tileId) return true;
+            foreach (var track in _motions.Tracks)
+                if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.TileId == tileId && track.Plan.ScreenSeat == screenSeat) return true;
+            return false;
+        }
+
+        public bool TryTransferCalledDiscard(uint tileId, int screenSeat, ulong sequence, uint ordinal)
+        {
+            if (screenSeat < 0 || screenSeat > 3) return false;
+            PendingPublicCall? match = null;
+            foreach (var pending in _pendingPublicCalls)
+                if (pending.Discard && pending.Seat == screenSeat && pending.Tiles.Length == 1 &&
+                    pending.Tiles[0] == tileId && V3ConfirmedQueueAdmission.Compare(pending.Sequence, pending.Ordinal, sequence, ordinal) < 0)
+                { if (match != null) return false; match = pending; }
+            int tracks = 0;
+            foreach (var track in _motions.Tracks)
+                if (track.Plan.Kind == V3MotionKind.Discard && track.Plan.TileId == tileId && track.Plan.ScreenSeat == screenSeat &&
+                    V3ConfirmedQueueAdmission.Compare(track.Plan.EventSeq, track.Plan.EventOrdinal, sequence, ordinal) < 0) tracks++;
+            if (tracks + (match != null ? 1 : 0) != 1) return false;
+            if (match != null)
+            {
+                if (match.OwnDiscard)
+                {
+                    match.ConsumedOwnDiscard = true; match.OwnDiscard = false; match.Discard = false;
+                    match.Tiles = Array.Empty<uint>(); match.Faces = Array.Empty<int>(); match.Starts = Array.Empty<V3MotionPose>();
+                }
+                else
+                {
+                    int count = _pendingPublicCalls.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        var item = _pendingPublicCalls.Dequeue();
+                        if (!ReferenceEquals(item, match)) _pendingPublicCalls.Enqueue(item);
+                    }
+                }
+                ReportPublicCall(match.Sequence, match.Ordinal, screenSeat, "interrupted", "claimed-by-public-call");
+            }
+            else if (!_motions.TryTakeDiscard(tileId, screenSeat, sequence, ordinal)) return false;
+            _graphic?.SetVerticesDirty(); _motionGraphic?.SetVerticesDirty();
+            return true;
+        }
+
+        private static bool OwnRemainingMatches(V3TableRenderState state, IReadOnlyList<uint> remaining, bool replacementPending)
+        {
+            if (state.HandTileIds.Count != state.Hand.Count ||
+                remaining.Count != state.Hand.Count + (!replacementPending && state.DrawnTileId.HasValue ? 1 : 0)) return false;
+            for (int i = 0; i < remaining.Count; i++)
+                if ((i < state.Hand.Count ? state.HandTileIds[i] : state.DrawnTileId) != remaining[i]) return false;
+            return true;
+        }
+
         public bool BeginConfirmedOwnCall(ulong sequence, uint ordinal, V3MotionKind kind, int groupIndex,
             IReadOnlyList<uint> tiles, IReadOnlyList<int> faces, IReadOnlyList<V3MotionPose> starts, IReadOnlyList<bool> marked,
             IReadOnlyList<uint> remaining, IReadOnlyList<int> remainingFaces, IReadOnlyList<V3MotionPose> remainingStarts,
             IReadOnlyList<bool> remainingMarked, IReadOnlyList<bool> remainingDisabled, bool concealed = false, bool replacementPending = false)
         {
+            bool RejectOwnCall(string reason) { ReportPublicCall(sequence, ordinal, 0, "rejected", "own-call-" + reason); return false; }
             if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null ||
                 _currentState == null || !_currentState.IsPrivateAuthorized || !isActiveAndEnabled ||
                 (kind != V3MotionKind.Chi && kind != V3MotionKind.Pon && kind != V3MotionKind.Kan) ||
                 tiles.Count != (kind == V3MotionKind.Kan ? 4 : 3) ||
                 starts.Count != tiles.Count || marked.Count != tiles.Count || faces.Count != tiles.Count || groupIndex < 0 ||
                 groupIndex >= _currentState.Public[0].Groups.Count || remaining.Count != remainingStarts.Count ||
-                remaining.Count != remainingMarked.Count || remaining.Count != remainingDisabled.Count || remaining.Count != remainingFaces.Count) return false;
+                remaining.Count != remainingMarked.Count || remaining.Count != remainingDisabled.Count || remaining.Count != remainingFaces.Count) return RejectOwnCall("view-or-input");
             V3Group group = _currentState.Public[0].Groups[groupIndex];
             if (group.Values.Length != tiles.Count || new HashSet<uint>(tiles).Count != tiles.Count ||
-                (concealed && (kind != V3MotionKind.Kan || group.Called != -1)) || (!concealed && group.Called < 0)) return false;
-            if (replacementPending && (kind != V3MotionKind.Kan || _currentState.Drawn < 0)) return false;
-            if (remaining.Count != _currentState.Hand.Count + (!replacementPending && _currentState.Drawn >= 0 ? 1 : 0)) return false;
+                (concealed && (kind != V3MotionKind.Kan || group.Called != -1)) || (!concealed && group.Called < 0)) return RejectOwnCall("group");
+            if (replacementPending && (kind != V3MotionKind.Kan || _currentState.Drawn < 0)) return RejectOwnCall("replacement");
+            if (!OwnRemainingMatches(_currentState, remaining, replacementPending)) return RejectOwnCall("remaining");
             var identities = new HashSet<uint>(tiles);
             for (int i = 0; i < remaining.Count; i++)
             {
                 int targetFace = i < _currentState.Hand.Count ? _currentState.Hand[i] : _currentState.Drawn;
                 if (remaining[i] > 135 || !identities.Add(remaining[i]) || remainingFaces[i] < 0 ||
-                    remainingFaces[i] > 36 || remainingFaces[i] != targetFace) return false;
+                    remainingFaces[i] > 36 || remainingFaces[i] != targetFace) return RejectOwnCall("remaining-face");
             }
             var ends = new V3MotionPose[tiles.Count];
             for (int i = 0; i < tiles.Count; i++)
                 if (tiles[i] > 135 || faces[i] < 0 || faces[i] > 36 ||
                     group.Values[i] != (concealed && (i == 0 || i == 3) ? -1 : faces[i]) ||
-                    !_graphic.TryMeldFace(0, groupIndex, i, out ends[i])) return false;
-            FastForwardMotion();
+                    !_graphic.TryMeldFace(0, groupIndex, i, out ends[i])) return RejectOwnCall("target-geometry");
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(HasActiveMotion, _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                ulong lastSeq = _anonymousKan?.Sequence ?? 0; uint lastOrdinal = _anonymousKan?.Ordinal ?? 0;
+                foreach (var track in _motions.Tracks)
+                {
+                    for (int i = 0; i < tiles.Count; i++) if (track.Plan.TileId == tiles[i]) return false;
+                    if (V3ConfirmedQueueAdmission.Compare(track.Plan.EventSeq, track.Plan.EventOrdinal, lastSeq, lastOrdinal) > 0)
+                    { lastSeq = track.Plan.EventSeq; lastOrdinal = track.Plan.EventOrdinal; }
+                }
+                foreach (var pending in _pendingPublicCalls)
+                {
+                    foreach (uint id in pending.Tiles) for (int i = 0; i < tiles.Count; i++) if (id == tiles[i]) return false;
+                    lastSeq = pending.Sequence; lastOrdinal = pending.Ordinal;
+                }
+                if (_pendingPublicCalls.Count >= 8 || V3ConfirmedQueueAdmission.Compare(sequence, ordinal, lastSeq, lastOrdinal) <= 0 || !_pendingPublicMelds.Add((0, groupIndex))) return false;
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { OwnCall = true, Sequence = sequence, Ordinal = ordinal, Seat = 0, Group = groupIndex,
+                    Kind = kind, Concealed = concealed, Replacement = replacementPending, Tiles = new List<uint>(tiles).ToArray(), Faces = new List<int>(faces).ToArray(),
+                    Starts = new List<V3MotionPose>(starts).ToArray(), Marks = new List<bool>(marked).ToArray(), Remaining = new List<uint>(remaining).ToArray(),
+                    RemainingFaces = new List<int>(remainingFaces).ToArray(), RemainingStarts = new List<V3MotionPose>(remainingStarts).ToArray(),
+                    RemainingMarks = new List<bool>(remainingMarked).ToArray(), RemainingDisabled = new List<bool>(remainingDisabled).ToArray() });
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic.SetVerticesDirty(); return true;
+            }
+            if (!_startingPendingPublicAction) FastForwardMotion();
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             long duration = _motionMode == V3MotionMode.Reduced ? 80 : kind == V3MotionKind.Kan ? 280 : kind == V3MotionKind.Pon ? 260 : 240;
             for (int i = 0; i < tiles.Count; i++)
@@ -604,7 +817,7 @@ namespace Mahjong.Unity.UI.Prototype
                     face: faces[i], marked: marked[i], kind: kind, endMarked: group.Marked[i], meldGroup: groupIndex, meldSlot: i,
                     endFace: group.Values[i]);
                 if (!(i == 0 ? _motions.TryAdd(plan, now) : _motions.TryAddCompanion(plan, now)))
-                { FastForwardMotion(); return false; }
+                { if (_startingPendingPublicAction) _motions.Cancel(); else FastForwardMotion(); return false; }
             }
             _motionRect = _graphic.rectTransform.rect;
             _motionGraphic.Model = _currentState; _motionGraphic.MotionNow = now;
@@ -617,53 +830,142 @@ namespace Mahjong.Unity.UI.Prototype
         }
 
         public bool BeginConfirmedPublicCall(ulong sequence, uint ordinal, V3MotionKind kind, int screenSeat,
-            int groupIndex, int calledSlot, IReadOnlyList<uint> tiles, IReadOnlyList<int> faces, V3MotionPose calledStart, bool calledMarked)
+            int groupIndex, int calledSlot, IReadOnlyList<uint> tiles, IReadOnlyList<int> faces, V3MotionPose? calledStart, bool calledMarked,
+            int sourceSeat = -1)
         {
+            bool Reject(string reason) { ReportPublicCall(sequence, ordinal, screenSeat, "rejected", reason); return false; }
             if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null || _currentState == null ||
                 !_currentState.IsPrivateAuthorized || !isActiveAndEnabled || screenSeat < 1 || screenSeat > 3 ||
                 (kind != V3MotionKind.Chi && kind != V3MotionKind.Pon && kind != V3MotionKind.Kan) ||
                 tiles.Count != (kind == V3MotionKind.Kan ? 4 : 3) || faces.Count != tiles.Count ||
-                groupIndex < 0 || groupIndex >= _currentState.Public[screenSeat].Groups.Count || calledSlot < 0 || calledSlot >= tiles.Count) return false;
+                groupIndex < 0 || groupIndex >= _currentState.Public[screenSeat].Groups.Count || calledSlot < 0 || calledSlot >= tiles.Count ||
+                (!calledStart.HasValue && (sourceSeat < 0 || sourceSeat > 3 || sourceSeat == screenSeat))) return Reject("view-or-input");
             V3Group group = _currentState.Public[screenSeat].Groups[groupIndex];
-            if (group.Values.Length != tiles.Count || group.Called != calledSlot || new HashSet<uint>(tiles).Count != tiles.Count) return false;
+            if (group.Values.Length != tiles.Count || group.Called != calledSlot || new HashSet<uint>(tiles).Count != tiles.Count) return Reject("meld-mismatch");
             var ends = new V3MotionPose[tiles.Count];
+            var starts = new V3MotionPose[tiles.Count];
             for (int i = 0; i < tiles.Count; i++)
-                if (tiles[i] > 135 || faces[i] < 0 || faces[i] > 36 || faces[i] != group.Values[i] || !_graphic.TryMeldFace(screenSeat, groupIndex, i, out ends[i])) return false;
-            FastForwardMotion();
+            {
+                if (tiles[i] > 135 || faces[i] < 0 || faces[i] > 36 || faces[i] != group.Values[i] || !_graphic.TryMeldFace(screenSeat, groupIndex, i, out ends[i])) return Reject("target-geometry");
+            }
+            if (_graphic.TryGetOpponentHandTableRect(screenSeat, out Rect hand))
+                starts = V3PublicCallFormation.Starts(ends, calledSlot, screenSeat, new V3MotionPoint(hand.center.x, hand.center.y),
+                    V3TableGraphic.TableDesignWidth, V3TableGraphic.TableDesignHeight);
+            else
+                for (int i = 0; i < tiles.Count; i++) starts[i] = PublicCallStart(ends[i], screenSeat, sourceSeat, i, calledSlot, calledStart);
+            starts[calledSlot] = PublicCallStart(ends[calledSlot], screenSeat, sourceSeat, calledSlot, calledSlot, calledStart);
+            bool independentDiscard = _motions.Tracks.Count > 0 && _motions.Tracks[0].Plan.Kind == V3MotionKind.Discard;
+            if (independentDiscard) foreach (var track in _motions.Tracks)
+                for (int i = 0; i < tiles.Count; i++) if (track.Plan.TileId == tiles[i]) independentDiscard = false;
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(_anonymousKan != null || independentDiscard || _motions.Tracks.Count > 0, _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                ulong lastSeq = _anonymousKan != null ? _anonymousKan.Sequence : _motions.Tracks.Count > 0 ? _motions.Tracks[0].Plan.EventSeq : 0;
+                uint lastOrdinal = _anonymousKan != null ? _anonymousKan.Ordinal : _motions.Tracks.Count > 0 ? _motions.Tracks[0].Plan.EventOrdinal : 0;
+                foreach (var pending in _pendingPublicCalls) { lastSeq = pending.Sequence; lastOrdinal = pending.Ordinal; }
+                if (_pendingPublicCalls.Count >= 8 || sequence < lastSeq || (sequence == lastSeq && ordinal <= lastOrdinal) ||
+                    _pendingPublicMelds.Contains((screenSeat, groupIndex))) return Reject("queue-coordinate-or-capacity");
+                foreach (var track in _motions.Tracks)
+                    for (int i = 0; i < tiles.Count; i++) if (track.Plan.TileId == tiles[i]) return Reject("active-entity-conflict");
+                foreach (var pending in _pendingPublicCalls)
+                    for (int i = 0; i < tiles.Count; i++)
+                        for (int j = 0; j < pending.Tiles.Length; j++) if (pending.Tiles[j] == tiles[i]) return Reject("queued-entity-conflict");
+                var queued = new PendingPublicCall { Sequence = sequence, Ordinal = ordinal, Kind = kind, Seat = screenSeat,
+                    Group = groupIndex, Slot = calledSlot, Source = sourceSeat, Start = calledStart, Marked = calledMarked,
+                    Tiles = new uint[tiles.Count], Faces = new int[faces.Count], Starts = starts };
+                for (int i = 0; i < tiles.Count; i++) { queued.Tiles[i] = tiles[i]; queued.Faces[i] = faces[i]; }
+                _pendingPublicCalls.Enqueue(queued); _pendingPublicMelds.Add((screenSeat, groupIndex));
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                ReportPublicCall(sequence, ordinal, screenSeat, "queued");
+                _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+                return true;
+            }
+            if (HasActiveMotion) FastForwardMotion();
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             long duration = _motionMode == V3MotionMode.Reduced ? 80 : kind == V3MotionKind.Kan ? 280 : kind == V3MotionKind.Pon ? 260 : 240;
-            float dx = screenSeat == 1 ? -70f : screenSeat == 3 ? 70f : 0f;
-            float dy = screenSeat == 2 ? -55f : 0f;
             for (int i = 0; i < tiles.Count; i++)
             {
                 V3MotionPose end = ends[i];
-                // A meld can already be close to the edge of the table. Keep
-                // anonymous contribution faces on screen throughout their flight.
-                var corners = new[] { end.A, end.B, end.C, end.D, end.TopA, end.TopB,
-                    end.BottomC, end.BottomD, end.DepthA, end.DepthB };
-                float minX = float.PositiveInfinity, maxX = float.NegativeInfinity;
-                float minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
-                foreach (var corner in corners)
-                {
-                    minX = Mathf.Min(minX, corner.X); maxX = Mathf.Max(maxX, corner.X);
-                    minY = Mathf.Min(minY, corner.Y); maxY = Mathf.Max(maxY, corner.Y);
-                }
-                float safeDx = Mathf.Clamp(dx, -minX, V3TableGraphic.TableDesignWidth - maxX);
-                float safeDy = Mathf.Clamp(dy, -minY, V3TableGraphic.TableDesignHeight - maxY);
-                V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + safeDx, p.Y + safeDy);
-                // Opponent concealed slots are unknown. The public contributions
-                // originate at a generic seat anchor, never an inferred hand slot.
-                V3MotionPose start = i == calledSlot ? calledStart : new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
-                    Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
-                var plan = new V3MotionPlan(tiles[i], screenSeat, sequence, ordinal, start, end, duration,
+                var plan = new V3MotionPlan(tiles[i], screenSeat, sequence, ordinal, starts[i], end, duration,
                     face: faces[i], marked: i == calledSlot && calledMarked, kind: kind, endMarked: group.Marked[i], meldGroup: groupIndex, meldSlot: i);
                 if (!(i == 0 ? _motions.TryAdd(plan, now) : _motions.TryAddCompanion(plan, now)))
-                { FastForwardMotion(); return false; }
+                {
+                    if (i > 0) _motions.Cancel();
+                    _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+                    return Reject("scheduler-rejected");
+                }
             }
+            if (calledStart.HasValue) _motionGraphic.HoldFirstHandoffFrame(tiles[calledSlot], sequence, ordinal);
             MotionStartedCount++; _motionRect = _graphic.rectTransform.rect;
+            ReportPublicCall(sequence, ordinal, screenSeat, "started");
             _motionGraphic.Model = _currentState; _motionGraphic.MotionNow = now;
             _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
             return true;
+        }
+
+        private V3MotionPose PublicCallStart(V3MotionPose end, int screenSeat, int sourceSeat, int index, int calledSlot, V3MotionPose? calledStart)
+        {
+            if (index == calledSlot && calledStart.HasValue) return calledStart.Value;
+            var corners = new[] { end.A, end.B, end.C, end.D, end.TopA, end.TopB, end.BottomC, end.BottomD, end.DepthA, end.DepthB };
+            float minX = float.PositiveInfinity, maxX = float.NegativeInfinity, minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+            foreach (var p in corners) { minX = Mathf.Min(minX, p.X); maxX = Mathf.Max(maxX, p.X); minY = Mathf.Min(minY, p.Y); maxY = Mathf.Max(maxY, p.Y); }
+            Rect hand = default;
+            bool hasHand = _graphic != null && _graphic.TryGetOpponentHandTableRect(screenSeat, out hand);
+            Vector2 anchor = index == calledSlot
+                ? sourceSeat == 0 ? new Vector2(540f, 580f) : sourceSeat == 1 ? new Vector2(20f, 300f) :
+                  sourceSeat == 2 ? new Vector2(540f, 20f) : new Vector2(1060f, 300f)
+                : hasHand ? hand.center : new Vector2(540f, 300f);
+            Vector2 toward = anchor - new Vector2((minX + maxX) * .5f, (minY + maxY) * .5f);
+            Vector2 delta = index != calledSlot && hasHand ? toward :
+                toward.sqrMagnitude > 1f ? toward.normalized * Mathf.Min(100f, toward.magnitude) : Vector2.zero;
+            float dx = Mathf.Clamp(delta.x, -minX, V3TableGraphic.TableDesignWidth - maxX);
+            float dy = Mathf.Clamp(delta.y, -minY, V3TableGraphic.TableDesignHeight - maxY);
+            V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + dx, p.Y + dy);
+            return new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D), Move(end.TopA), Move(end.TopB),
+                Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
+        }
+
+        public bool BeginConfirmedPublicClosedKan(ulong sequence, uint ordinal, int screenSeat, int groupIndex)
+        {
+            bool Reject(string reason) { ReportPublicCall(sequence, ordinal, screenSeat, "rejected", reason); return false; }
+            if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null || _currentState == null ||
+                !_currentState.IsPrivateAuthorized || !isActiveAndEnabled || screenSeat < 1 || screenSeat > 3 || sequence == 0 ||
+                groupIndex < 0 || groupIndex >= _currentState.Public[screenSeat].Groups.Count) return Reject("view-or-input");
+            V3Group group = _currentState.Public[screenSeat].Groups[groupIndex];
+            if (group.Called != -1 || group.Values.Length != 4 || group.Added) return Reject("placeholder-mismatch");
+            for (int i = 0; i < 4; i++) if (group.Values[i] != -1 || group.TileIds[i].HasValue) return Reject("placeholder-not-redacted");
+            var starts = new V3MotionPose[4]; var ends = new V3MotionPose[4];
+            for (int i = 0; i < 4; i++)
+            {
+                if (!_graphic.TryMeldFace(screenSeat, groupIndex, i, out ends[i])) return Reject("target-geometry");
+            }
+            if (_graphic.TryGetOpponentHandTableRect(screenSeat, out Rect hand))
+                starts = V3PublicCallFormation.Starts(ends, -1, screenSeat, new V3MotionPoint(hand.center.x, hand.center.y),
+                    V3TableGraphic.TableDesignWidth, V3TableGraphic.TableDesignHeight);
+            else
+                for (int i = 0; i < 4; i++) starts[i] = PublicCallStart(ends[i], screenSeat, -1, i, -1, null);
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(_anonymousKan != null || (_motions.Tracks.Count > 0 &&
+                (_motions.Tracks[0].Plan.MeldGroup >= 0 || _motions.Tracks[0].Plan.Kind == V3MotionKind.Discard)), _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                ulong lastSeq = _anonymousKan != null ? _anonymousKan.Sequence : _motions.Tracks.Count > 0 ? _motions.Tracks[0].Plan.EventSeq : 0;
+                uint lastOrdinal = _anonymousKan != null ? _anonymousKan.Ordinal : _motions.Tracks.Count > 0 ? _motions.Tracks[0].Plan.EventOrdinal : 0;
+                foreach (var pending in _pendingPublicCalls) { lastSeq = pending.Sequence; lastOrdinal = pending.Ordinal; }
+                if (_pendingPublicCalls.Count >= 8 || sequence < lastSeq || (sequence == lastSeq && ordinal <= lastOrdinal) ||
+                    !_pendingPublicMelds.Add((screenSeat, groupIndex))) return Reject("queue-coordinate-or-capacity");
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { Sequence = sequence, Ordinal = ordinal, Seat = screenSeat, Group = groupIndex,
+                    Anonymous = true, Starts = starts, Faces = new[] { -1, -1, -1, -1 } });
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                ReportPublicCall(sequence, ordinal, screenSeat, "queued", "redacted");
+                _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty(); return true;
+            }
+            if (HasActiveMotion) FastForwardMotion();
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            _anonymousKan = new V3AnonymousKanMotion(screenSeat, groupIndex, sequence, ordinal, starts, ends, now,
+                _motionMode == V3MotionMode.Reduced ? 80 : 280);
+            _pendingPublicMelds.Add((screenSeat, groupIndex));
+            _motionGraphic.AnonymousKan = _anonymousKan; _motionGraphic.Model = _currentState; _motionGraphic.MotionNow = now;
+            _motionRect = _graphic.rectTransform.rect; MotionStartedCount++;
+            ReportPublicCall(sequence, ordinal, screenSeat, "started", "redacted");
+            _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty(); return true;
         }
 
         public bool BeginConfirmedAddedKan(ulong sequence, uint ordinal, int screenSeat, int groupIndex, uint tileId, int face,
@@ -681,7 +983,7 @@ namespace Mahjong.Unity.UI.Prototype
             if (screenSeat == 0)
             {
                 if (!source.HasValue || (replacementPending && _currentState.Drawn < 0) ||
-                    remaining.Count != _currentState.Hand.Count + (!replacementPending && _currentState.Drawn >= 0 ? 1 : 0)) return false;
+                    !OwnRemainingMatches(_currentState, remaining, replacementPending)) return false;
                 var ids = new HashSet<uint> { tileId };
                 for (int i = 0; i < remaining.Count; i++)
                 {
@@ -690,11 +992,49 @@ namespace Mahjong.Unity.UI.Prototype
                 }
             }
             else if (remaining.Count != 0) return false;
-            float dx = screenSeat == 1 ? -70f : screenSeat == 3 ? 70f : 0f, dy = screenSeat == 2 ? -55f : 0f;
+            float dx = 0f, dy = 0f;
+            if (!source.HasValue && screenSeat > 0)
+            {
+                var corners = new[] { end.A, end.B, end.C, end.D, end.TopA, end.TopB, end.BottomC, end.BottomD, end.DepthA, end.DepthB };
+                float minX = float.PositiveInfinity, maxX = float.NegativeInfinity, minY = float.PositiveInfinity, maxY = float.NegativeInfinity;
+                foreach (var p in corners) { minX = Mathf.Min(minX, p.X); maxX = Mathf.Max(maxX, p.X); minY = Mathf.Min(minY, p.Y); maxY = Mathf.Max(maxY, p.Y); }
+                Vector2 anchor = _graphic.TryGetOpponentHandTableRect(screenSeat, out Rect hand) ? hand.center : new Vector2(540f, 300f);
+                Vector2 delta = anchor - new Vector2((minX + maxX) * .5f, (minY + maxY) * .5f);
+                dx = Mathf.Clamp(delta.x, -minX, V3TableGraphic.TableDesignWidth - maxX);
+                dy = Mathf.Clamp(delta.y, -minY, V3TableGraphic.TableDesignHeight - maxY);
+            }
             V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + dx, p.Y + dy);
             V3MotionPose start = source ?? new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
                 Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
-            FastForwardMotion();
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(_anonymousKan != null || _motions.Tracks.Count > 0, _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                if (group.AddedTileId != tileId || _pendingPublicCalls.Count >= 8) return false;
+                ulong lastSeq = _anonymousKan?.Sequence ?? 0; uint lastOrdinal = _anonymousKan?.Ordinal ?? 0;
+                foreach (var track in _motions.Tracks)
+                {
+                    if (track.Plan.TileId == tileId) return false;
+                    if (track.Plan.EventSeq > lastSeq || (track.Plan.EventSeq == lastSeq && track.Plan.EventOrdinal > lastOrdinal))
+                    { lastSeq = track.Plan.EventSeq; lastOrdinal = track.Plan.EventOrdinal; }
+                }
+                foreach (var pending in _pendingPublicCalls)
+                {
+                    foreach (uint id in pending.Tiles) if (id == tileId) return false;
+                    lastSeq = pending.Sequence; lastOrdinal = pending.Ordinal;
+                }
+                if (sequence < lastSeq || (sequence == lastSeq && ordinal <= lastOrdinal)) return false;
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { Sequence = sequence, Ordinal = ordinal, Seat = screenSeat,
+                    Group = groupIndex, Slot = group.Values.Length, AddedKan = true, Kind = V3MotionKind.Kan,
+                    Tiles = new[] { tileId }, Faces = new[] { face }, Start = start, Starts = new[] { start }, Marked = marked,
+                    Remaining = new List<uint>(remaining).ToArray(), RemainingFaces = new List<int>(remainingFaces).ToArray(),
+                    RemainingStarts = new List<V3MotionPose>(remainingStarts).ToArray(), RemainingMarks = new List<bool>(remainingMarked).ToArray(),
+                    RemainingDisabled = new List<bool>(remainingDisabled).ToArray(), Replacement = replacementPending });
+                _motionRect = _graphic.rectTransform.rect;
+                _motionGraphic.Model = _currentState;
+                _motionGraphic.MotionNow = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+                ReportPublicCall(sequence, ordinal, screenSeat, "queued", "added-kan");
+                _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty(); return true;
+            }
+            if (!_startingPendingPublicAction) FastForwardMotion();
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             var plan = new V3MotionPlan(tileId, screenSeat, sequence, ordinal, start, end,
                 _motionMode == V3MotionMode.Reduced ? 80 : 180, face: face, marked: marked, kind: V3MotionKind.Kan,
@@ -705,6 +1045,7 @@ namespace Mahjong.Unity.UI.Prototype
                 for (int i = 0; i < remaining.Count; i++)
                     BeginConfirmedHandReorder(remaining[i], sequence, ordinal, i, remainingFaces[i], remainingStarts[i], remainingMarked[i], remainingDisabled[i]);
             MotionStartedCount++; _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+            ReportPublicCall(sequence, ordinal, screenSeat, "started", "added-kan");
             return true;
         }
 
@@ -732,6 +1073,31 @@ namespace Mahjong.Unity.UI.Prototype
             }
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             _doraFlipEnd = now + 160; SetDoraFlip(index, now, now); return true;
+        }
+
+        public bool BeginOrderedDoraReveal(ulong sequence, uint ordinal, int index)
+        {
+            if (_motionMode != V3MotionMode.Normal || _graphic == null || _motionGraphic == null || _currentState == null ||
+                !_currentState.IsPrivateAuthorized || !isActiveAndEnabled || sequence == 0 || index < 0 || index >= _currentState.DoraIndicators.Count) return false;
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(HasActiveMotion, _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                ulong lastSeq = _anonymousKan?.Sequence ?? 0; uint lastOrdinal = _anonymousKan?.Ordinal ?? 0;
+                foreach (var track in _motions.Tracks)
+                    if (V3ConfirmedQueueAdmission.Compare(track.Plan.EventSeq, track.Plan.EventOrdinal, lastSeq, lastOrdinal) > 0)
+                    { lastSeq = track.Plan.EventSeq; lastOrdinal = track.Plan.EventOrdinal; }
+                foreach (var pending in _pendingPublicCalls) { lastSeq = pending.Sequence; lastOrdinal = pending.Ordinal; }
+                if (_pendingPublicCalls.Count >= 8 || V3ConfirmedQueueAdmission.Compare(sequence, ordinal, lastSeq, lastOrdinal) <= 0) return false;
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { Dora = true, Sequence = sequence, Ordinal = ordinal, Seat = -1,
+                    Group = -1, Slot = index, Faces = new[] { _currentState.DoraIndicators[index] } });
+                ReportPublicCall(sequence, ordinal, -1, "queued", "dora");
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+                return true;
+            }
+            if (!BeginConfirmedDoraReveal(index)) return false;
+            _orderedDoraSequence = sequence; _orderedDoraOrdinal = ordinal;
+            ReportPublicCall(sequence, ordinal, -1, "started", "dora");
+            return true;
         }
 
         public bool BeginConfirmedWinHighlight(int winnerSeat, int sourceSeat, int riverIndex, bool tsumo, int ownSourceSlot = -1)
@@ -774,11 +1140,51 @@ namespace Mahjong.Unity.UI.Prototype
                 _currentState.Public[0].River.Count - 1, start, marked, startDisabled: startDisabled);
         }
 
+        public bool BeginOrderedOwnDiscard(uint tileId, ulong sequence, uint ordinal, int face, V3MotionPose start, bool marked, bool disabled,
+            IReadOnlyList<uint> remaining, IReadOnlyList<V3MotionPose> remainingStarts, IReadOnlyList<bool> remainingMarks, IReadOnlyList<bool> remainingDisabled)
+        {
+            if (_currentState == null || !_currentState.IsPrivateAuthorized || _graphic == null || _motionGraphic == null || !isActiveAndEnabled ||
+                _motionMode == V3MotionMode.Off || !_graphic.RenderOwnHand || remaining.Count != remainingStarts.Count || remaining.Count != remainingMarks.Count || remaining.Count != remainingDisabled.Count ||
+                _currentState.HandTileIds.Count != _currentState.Hand.Count ||
+                remaining.Count != _currentState.Hand.Count + (_currentState.DrawnTileId.HasValue ? 1 : 0)) return false;
+            for (int i = 0; i < remaining.Count; i++)
+                if ((i < _currentState.Hand.Count ? _currentState.HandTileIds[i] : _currentState.DrawnTileId) != remaining[i]) return false;
+            int slot = _currentState.Public[0].River.Count - 1;
+            if (slot < 0 || slot >= _currentState.Public[0].RiverTileIds.Count || _currentState.Public[0].RiverTileIds[slot] != tileId || _currentState.Public[0].River[slot] != face) return false;
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(HasActiveMotion, _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                ulong lastSeq = _anonymousKan?.Sequence ?? 0; uint lastOrdinal = _anonymousKan?.Ordinal ?? 0;
+                foreach (var track in _motions.Tracks)
+                {
+                    if (track.Plan.TileId == tileId) return false;
+                    if (V3ConfirmedQueueAdmission.Compare(track.Plan.EventSeq, track.Plan.EventOrdinal, lastSeq, lastOrdinal) > 0)
+                    { lastSeq = track.Plan.EventSeq; lastOrdinal = track.Plan.EventOrdinal; }
+                }
+                foreach (var pending in _pendingPublicCalls)
+                {
+                    foreach (uint id in pending.Tiles) if (id == tileId) return false;
+                    lastSeq = pending.Sequence; lastOrdinal = pending.Ordinal;
+                }
+                if (_pendingPublicCalls.Count >= 8 || V3ConfirmedQueueAdmission.Compare(sequence, ordinal, lastSeq, lastOrdinal) <= 0) return false;
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { OwnDiscard = true, Discard = true, Sequence = sequence, Ordinal = ordinal, Seat = 0,
+                    Group = -1, Slot = slot, Tiles = new[] { tileId }, Faces = new[] { face }, Starts = new[] { start }, Start = start,
+                    Marked = marked, EndMarked = slot < _currentState.Public[0].RiverMarked.Count && _currentState.Public[0].RiverMarked[slot], StartDisabled = disabled, Remaining = new List<uint>(remaining).ToArray(),
+                    RemainingStarts = new List<V3MotionPose>(remainingStarts).ToArray(), RemainingMarks = new List<bool>(remainingMarks).ToArray(),
+                    RemainingDisabled = new List<bool>(remainingDisabled).ToArray() });
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic.SetVerticesDirty(); return true;
+            }
+            if (!BeginConfirmedDiscard(tileId, sequence, ordinal, face, start, marked, disabled)) return false;
+            for (int i = 0; i < remaining.Count; i++)
+                BeginConfirmedHandReorder(remaining[i], sequence, ordinal, i, i < _currentState.Hand.Count ? _currentState.Hand[i] : _currentState.Drawn, remainingStarts[i], remainingMarks[i], remainingDisabled[i]);
+            return true;
+        }
+
         public bool BeginConfirmedOwnRiverMotion(uint tileId, ulong eventSeq, uint eventOrdinal, int face,
             int index, V3MotionPose start, bool marked, long durationMilliseconds = 0, bool startDisabled = false)
         {
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
-            AdvanceMotions(now);
+            if (!_startingPendingPublicAction) AdvanceMotions(now);
             if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null ||
                 !isActiveAndEnabled || !_graphic.RenderOwnHand || _currentState == null || !_currentState.IsPrivateAuthorized) return false;
             if (durationMilliseconds < 0 || durationMilliseconds > 5000) return false;
@@ -824,6 +1230,35 @@ namespace Mahjong.Unity.UI.Prototype
             return true;
         }
 
+        private bool BeginConsumedOwnDiscardReorder(PendingPublicCall pending)
+        {
+            if (_currentState == null || _graphic == null || _motionGraphic == null || !_currentState.IsPrivateAuthorized ||
+                !OwnRemainingMatches(_currentState, pending.Remaining, false) || pending.Remaining.Length != pending.RemainingStarts.Length ||
+                pending.Remaining.Length != pending.RemainingMarks.Length || pending.Remaining.Length != pending.RemainingDisabled.Length) return false;
+            long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+            bool added = false;
+            for (int i = 0; i < pending.Remaining.Length; i++)
+            {
+                if (!TryCaptureOwnSlot(i, out V3MotionPose end, out bool endMarked, out _)) return false;
+                var start = pending.RemainingStarts[i];
+                if (Math.Abs(start.A.X - end.A.X) < .001f && Math.Abs(start.A.Y - end.A.Y) < .001f &&
+                    Math.Abs(start.C.X - end.C.X) < .001f && Math.Abs(start.C.Y - end.C.Y) < .001f) continue;
+                int face = i < _currentState.Hand.Count ? _currentState.Hand[i] : _currentState.Drawn;
+                var plan = new V3MotionPlan(pending.Remaining[i], 0, pending.Sequence, pending.Ordinal, start, end,
+                    _motionMode == V3MotionMode.Reduced ? 80 : 250, i, face, pending.RemainingMarks[i],
+                    V3MotionKind.HandReorder, endMarked, pending.RemainingDisabled[i]);
+                if (!(added ? _motions.TryAddCompanion(plan, now) : _motions.TryAdd(plan, now)))
+                { _motions.Cancel(); return false; }
+                added = true;
+            }
+            if (added)
+            {
+                _motionGraphic.Model = _currentState; _motionGraphic.MotionNow = now;
+                SyncOwnHandSlots(_currentState); _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+            }
+            return true;
+        }
+
         public bool TryCaptureOpponentDraw(int screenSeat, out V3MotionPose pose)
         {
             pose = default;
@@ -833,26 +1268,51 @@ namespace Mahjong.Unity.UI.Prototype
         public bool BeginConfirmedOpponentDiscard(uint tileId, ulong eventSeq, uint eventOrdinal, int screenSeat, int face,
             V3MotionPose? publicDrawStart = null)
         {
+            bool Reject(string reason) { ReportPublicCall(eventSeq, eventOrdinal, screenSeat, "rejected", "discard-" + reason); return false; }
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
-            AdvanceMotions(now);
+            if (!_startingPendingPublicAction) AdvanceMotions(now);
             if (screenSeat < 1 || screenSeat > 3 || _motionMode == V3MotionMode.Off || _graphic == null ||
-                _motionGraphic == null || _currentState == null || !_currentState.IsPrivateAuthorized || !isActiveAndEnabled) return false;
+                _motionGraphic == null || _currentState == null || !_currentState.IsPrivateAuthorized || !isActiveAndEnabled) return Reject("view-or-input");
             int index = _currentState.Public[screenSeat].River.Count - 1;
             if (index < 0 || _currentState.Public[screenSeat].River[index] != face ||
-                !_graphic.TryRiverFace(screenSeat, index, out V3MotionPose end)) return false;
+                !_graphic.TryRiverFace(screenSeat, index, out V3MotionPose end)) return Reject("target-geometry");
+            if (_startingPendingPublicAction &&
+                (index >= _currentState.Public[screenSeat].RiverTileIds.Count ||
+                 _currentState.Public[screenSeat].RiverTileIds[index] != tileId)) return Reject("entity-mismatch");
             // The public stream does not identify an opponent hand slot. Use a generic seat-side origin.
             float dx = screenSeat == 1 ? -100f : screenSeat == 3 ? 100f : 0f;
             float dy = screenSeat == 2 ? -100f : 0f;
             V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + dx, p.Y + dy);
             var start = publicDrawStart ?? new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
                 Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
+            if (!_startingPendingPublicAction && V3ConfirmedQueueAdmission.MustWait(_anonymousKan != null ||
+                (_motions.Tracks.Count > 0 && (_motions.Tracks[0].Plan.MeldGroup >= 0 ||
+                 _motions.Tracks[0].Plan.Kind == V3MotionKind.Discard)), _doraFlipEnd != 0, _pendingPublicCalls.Count))
+            {
+                ulong lastSequence = _anonymousKan != null ? _anonymousKan.Sequence : _motions.Tracks.Count > 0 ? _motions.Tracks[0].Plan.EventSeq : 0;
+                uint lastOrdinal = _anonymousKan != null ? _anonymousKan.Ordinal : _motions.Tracks.Count > 0 ? _motions.Tracks[0].Plan.EventOrdinal : 0;
+                foreach (var pending in _pendingPublicCalls) { lastSequence = pending.Sequence; lastOrdinal = pending.Ordinal; }
+                if (_pendingPublicCalls.Count >= 8 || eventSeq < lastSequence ||
+                    (eventSeq == lastSequence && eventOrdinal <= lastOrdinal)) return Reject("queue-coordinate-or-capacity");
+                foreach (var track in _motions.Tracks) if (track.Plan.TileId == tileId) return Reject("active-entity-conflict");
+                foreach (var pending in _pendingPublicCalls) foreach (uint entity in pending.Tiles) if (entity == tileId) return Reject("queued-entity-conflict");
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { Sequence = eventSeq, Ordinal = eventOrdinal,
+                    Kind = V3MotionKind.Discard, Discard = true, Seat = screenSeat, Group = -1, Slot = index,
+                    Tiles = new[] { tileId }, Faces = new[] { face }, Starts = new[] { start }, Start = start,
+                    Marked = index < _currentState.Public[screenSeat].RiverMarked.Count && _currentState.Public[screenSeat].RiverMarked[index] });
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                _graphic.SetVerticesDirty(); _motionGraphic.SetVerticesDirty();
+                ReportPublicCall(eventSeq, eventOrdinal, screenSeat, "queued", "discard");
+                return true;
+            }
             var plan = new V3MotionPlan(tileId, screenSeat, eventSeq, eventOrdinal, start, end,
                 _motionMode == V3MotionMode.Reduced ? 80 : 180, index, face, false,
                 endMarked: index < _currentState.Public[screenSeat].RiverMarked.Count && _currentState.Public[screenSeat].RiverMarked[index],
                 endSideways: index == _currentState.Public[screenSeat].Marker - 1);
-            if (!_motions.TryAdd(plan, now)) return false;
+            if (!_motions.TryAdd(plan, now)) return Reject("scheduler-rejected");
             ScheduleLandingFlash(end, now + plan.DurationMilliseconds);
             MotionStartedCount++;
+            ReportPublicCall(eventSeq, eventOrdinal, screenSeat, "started", "discard");
             _motionRect = _graphic.rectTransform.rect;
             _graphic.SetVerticesDirty();
             _handGraphic?.SetVerticesDirty();
@@ -865,7 +1325,7 @@ namespace Mahjong.Unity.UI.Prototype
         public bool BeginConfirmedOwnDraw(uint tileId, ulong eventSeq, uint eventOrdinal, int face, bool rinshan = false)
         {
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
-            AdvanceMotions(now);
+            if (!_startingPendingPublicAction) AdvanceMotions(now);
             if (_motionMode == V3MotionMode.Off || _graphic == null || _motionGraphic == null ||
                 _currentState == null || !_currentState.IsPrivateAuthorized || !_graphic.RenderOwnHand ||
                 !isActiveAndEnabled || _currentState.Drawn != face ||
@@ -873,10 +1333,42 @@ namespace Mahjong.Unity.UI.Prototype
             V3MotionPoint Move(V3MotionPoint p) => new V3MotionPoint(p.X + 20f, p.Y - 20f);
             var start = new V3MotionPose(Move(end.A), Move(end.B), Move(end.C), Move(end.D),
                 Move(end.TopA), Move(end.TopB), Move(end.BottomC), Move(end.BottomD), Move(end.DepthA), Move(end.DepthB));
+            bool priorPublic = V3ConfirmedQueueAdmission.MustWait(_anonymousKan != null, _doraFlipEnd != 0, _pendingPublicCalls.Count);
+            foreach (var track in _motions.Tracks) if (track.Plan.ScreenSeat > 0) priorPublic = true;
+            if (!_startingPendingPublicAction && priorPublic)
+            {
+                if (_currentState.DrawnTileId != tileId || _pendingPublicCalls.Count >= 8) return false;
+                ulong lastSequence = _anonymousKan?.Sequence ?? 0;
+                uint lastOrdinal = _anonymousKan?.Ordinal ?? 0;
+                foreach (var track in _motions.Tracks)
+                {
+                    if (track.Plan.TileId == tileId) return false;
+                    if (track.Plan.EventSeq > lastSequence || (track.Plan.EventSeq == lastSequence && track.Plan.EventOrdinal > lastOrdinal))
+                    { lastSequence = track.Plan.EventSeq; lastOrdinal = track.Plan.EventOrdinal; }
+                }
+                foreach (var pending in _pendingPublicCalls)
+                {
+                    foreach (uint entity in pending.Tiles) if (entity == tileId) return false;
+                    lastSequence = pending.Sequence; lastOrdinal = pending.Ordinal;
+                }
+                if (eventSeq < lastSequence || (eventSeq == lastSequence && eventOrdinal <= lastOrdinal)) return false;
+                _pendingPublicCalls.Enqueue(new PendingPublicCall { Sequence = eventSeq, Ordinal = eventOrdinal,
+                    Kind = rinshan ? V3MotionKind.RinshanDraw : V3MotionKind.Draw, OwnDraw = true, Seat = 0,
+                    Group = -1, Slot = _currentState.Hand.Count, Tiles = new[] { tileId }, Faces = new[] { face } });
+                _motionRect = _graphic.rectTransform.rect; _motionGraphic.Model = _currentState;
+                _graphic.SetVerticesDirty(); _handGraphic?.SetVerticesDirty();
+                return true;
+            }
             var plan = new V3MotionPlan(tileId, 0, eventSeq, eventOrdinal, start, end,
                 _motionMode == V3MotionMode.Reduced ? 80 : 140, _currentState.Hand.Count, face,
                 marked, rinshan ? V3MotionKind.RinshanDraw : V3MotionKind.Draw, marked, disabled);
-            if (!_motions.TryAdd(plan, now)) return false;
+            long starts = now;
+            if (rinshan && _pendingPublicCalls.Count == 0)
+                foreach (var track in _motions.Tracks)
+                    if (track.Plan.Kind == V3MotionKind.Kan && track.Plan.ScreenSeat == 0 &&
+                        (track.Plan.EventSeq < eventSeq || (track.Plan.EventSeq == eventSeq && track.Plan.EventOrdinal < eventOrdinal)))
+                        starts = Math.Max(starts, track.StartedMilliseconds + track.Plan.DurationMilliseconds);
+            if (!_motions.TrySchedule(plan, now, starts)) return false;
             MotionStartedCount++;
             _motionRect = _graphic.rectTransform.rect;
             _graphic.SetVerticesDirty();
@@ -980,19 +1472,35 @@ namespace Mahjong.Unity.UI.Prototype
             return true;
         }
 
-        public void FastForwardMotion()
+        public void FastForwardMotion(string reason = "fast-forward")
         {
+            _motionGraphic?.ClearHandoffFrames();
+            if (PublicCallDiagnostic != null)
+            {
+                var interrupted = new HashSet<(ulong, uint, int)>();
+                foreach (var track in _motions.Tracks)
+                    if (track.Plan.ScreenSeat > 0 && (track.Plan.MeldGroup >= 0 || track.Plan.Kind == V3MotionKind.Discard) && interrupted.Add((track.Plan.EventSeq, track.Plan.EventOrdinal, track.Plan.ScreenSeat)))
+                        ReportPublicCall(track.Plan.EventSeq, track.Plan.EventOrdinal, track.Plan.ScreenSeat, "interrupted", reason);
+                if (_anonymousKan != null) ReportPublicCall(_anonymousKan.Sequence, _anonymousKan.Ordinal, _anonymousKan.ScreenSeat, "interrupted", reason);
+                if (_orderedDoraSequence != 0) ReportPublicCall(_orderedDoraSequence, _orderedDoraOrdinal, -1, "interrupted", reason);
+                foreach (var pending in _pendingPublicCalls) ReportPublicCall(pending.Sequence, pending.Ordinal, pending.Seat, "interrupted", reason);
+            }
+            bool hadAnonymousOrPending = _anonymousKan != null || _pendingPublicCalls.Count > 0;
+            _pendingPublicCalls.Clear(); _pendingPublicMelds.Clear();
+            _anonymousKan = null;
+            if (_motionGraphic != null) _motionGraphic.AnonymousKan = null;
             bool hadOpening = _openingStarted >= 0;
             _openingStarted = -1;
             _openingEntities = null; _openingIndicators = null; _openingDrawn = null;
             if (_graphic != null) { _graphic.OpeningElapsed = -1; _graphic.OpeningDealer = -1; _graphic.OpeningSources = null; }
             if (_handGraphic != null) { _handGraphic.OpeningElapsed = -1; _handGraphic.OpeningDealer = -1; _handGraphic.OpeningSources = null; }
             if (_wallPassiveGroup != null && !_wallPassiveGroup.blocksRaycasts) CloseWallCore(false);
+            FinishWallRevealImmediate();
             ClearWinHighlight();
             _riichiStickEnd = 0;
-            _doraFlipEnd = 0; _pendingDoraFlips.Clear(); SetDoraFlip(-1, 0, 0);
+            _doraFlipEnd = 0; _orderedDoraSequence = 0; _orderedDoraOrdinal = 0; _pendingDoraFlips.Clear(); SetDoraFlip(-1, 0, 0);
             if (_graphic != null && _graphic.RiichiMovingSeat >= 0) { _graphic.RiichiMovingSeat = -1; _graphic.SetVerticesDirty(); }
-            bool hadMotion = hadOpening || HasActiveMotion || _landingFlashEnd != 0;
+            bool hadMotion = hadAnonymousOrPending || hadOpening || HasActiveMotion || _landingFlashEnd != 0;
             _motions.Cancel();
             _publicDrawMotion = null;
             _landingFlashStart = 0; _landingFlashEnd = 0;
@@ -1016,9 +1524,10 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
-        public void ResetMotionContext()
+        public void ResetMotionContext(string reason = "context-reset")
         {
-            FastForwardMotion();
+            FastForwardMotion(reason);
+            _reportedPublicMesh.Clear();
             ClearDeclarations(resetCoordinate: true);
             _motions.Clear();
             _suppressBoardFlash = true;
@@ -1027,7 +1536,67 @@ namespace Mahjong.Unity.UI.Prototype
 
         private void AdvanceMotions(long now)
         {
+            HashSet<(ulong seq, uint ordinal, int seat)>? completing = PublicCallDiagnostic == null ? null : new HashSet<(ulong, uint, int)>();
+            if (completing != null) foreach (var track in _motions.Tracks)
+                if (track.Plan.ScreenSeat > 0 && (track.Plan.MeldGroup >= 0 || track.Plan.Kind == V3MotionKind.Discard) && now >= track.StartedMilliseconds &&
+                    now - track.StartedMilliseconds >= track.Plan.DurationMilliseconds)
+                    completing.Add((track.Plan.EventSeq, track.Plan.EventOrdinal, track.Plan.ScreenSeat));
             bool removed = _motions.Advance(now);
+            if (completing != null) foreach (var item in completing) ReportPublicCall(item.seq, item.ordinal, item.seat, "completed");
+            if (_anonymousKan != null && !_anonymousKan.Active(now))
+            {
+                ReportPublicCall(_anonymousKan.Sequence, _anonymousKan.Ordinal, _anonymousKan.ScreenSeat, "completed", "redacted");
+                _pendingPublicMelds.Remove((_anonymousKan.ScreenSeat, _anonymousKan.Group));
+                _anonymousKan = null; if (_motionGraphic != null) _motionGraphic.AnonymousKan = null;
+                removed = true;
+            }
+            while (_motions.Tracks.Count == 0 && _anonymousKan == null && _publicDrawMotion == null && _doraFlipEnd == 0 && _pendingPublicCalls.Count > 0)
+            {
+                var next = _pendingPublicCalls.Dequeue();
+                if (!next.Discard && !next.OwnDraw && !next.AddedKan && !next.Dora) _pendingPublicMelds.Remove((next.Seat, next.Group));
+                _startingPendingPublicAction = true;
+                try
+                {
+                    if (next.ConsumedOwnDiscard)
+                    {
+                        if (!BeginConsumedOwnDiscardReorder(next))
+                            ReportPublicCall(next.Sequence, next.Ordinal, 0, "rejected", "claimed-own-discard-reorder-inapplicable");
+                    }
+                    else if (next.OwnCall)
+                    {
+                        if (!BeginConfirmedOwnCall(next.Sequence, next.Ordinal, next.Kind, next.Group, next.Tiles, next.Faces, next.Starts, next.Marks,
+                            next.Remaining, next.RemainingFaces, next.RemainingStarts, next.RemainingMarks, next.RemainingDisabled, next.Concealed, next.Replacement))
+                            ReportPublicCall(next.Sequence, next.Ordinal, 0, "rejected", "queued-own-call-inapplicable");
+                    }
+                    else if (next.Dora)
+                    {
+                        if (!BeginOrderedDoraReveal(next.Sequence, next.Ordinal, next.Slot))
+                            ReportPublicCall(next.Sequence, next.Ordinal, -1, "rejected", "queued-dora-inapplicable");
+                    }
+                    else if (next.AddedKan)
+                    {
+                        if (!BeginConfirmedAddedKan(next.Sequence, next.Ordinal, next.Seat, next.Group, next.Tiles[0], next.Faces[0], next.Start, next.Marked,
+                            next.Remaining, next.RemainingFaces, next.RemainingStarts, next.RemainingMarks, next.RemainingDisabled, next.Replacement))
+                            ReportPublicCall(next.Sequence, next.Ordinal, next.Seat, "rejected", "queued-added-kan-inapplicable");
+                    }
+                    else if (next.OwnDraw)
+                        BeginConfirmedOwnDraw(next.Tiles[0], next.Sequence, next.Ordinal, next.Faces[0], next.Kind == V3MotionKind.RinshanDraw);
+                    else if (next.OwnDiscard)
+                    {
+                        if (!BeginOrderedOwnDiscard(next.Tiles[0], next.Sequence, next.Ordinal, next.Faces[0], next.Start!.Value, next.Marked, next.StartDisabled,
+                            next.Remaining, next.RemainingStarts, next.RemainingMarks, next.RemainingDisabled))
+                            ReportPublicCall(next.Sequence, next.Ordinal, 0, "rejected", "queued-own-discard-inapplicable");
+                    }
+                    else if (next.Discard)
+                        BeginConfirmedOpponentDiscard(next.Tiles[0], next.Sequence, next.Ordinal, next.Seat, next.Faces[0], next.Start);
+                    else if (next.Anonymous) BeginConfirmedPublicClosedKan(next.Sequence, next.Ordinal, next.Seat, next.Group);
+                    else BeginConfirmedPublicCall(next.Sequence, next.Ordinal, next.Kind, next.Seat, next.Group, next.Slot,
+                        next.Tiles, next.Faces, next.Start, next.Marked, next.Source);
+                }
+                finally { _startingPendingPublicAction = false; }
+                removed = true;
+                if (_doraFlipEnd != 0) break;
+            }
             if (_graphic != null) _graphic.MotionNow = now;
             if (_handGraphic != null) _handGraphic.MotionNow = now;
             if (_publicDrawMotion != null && !_publicDrawMotion.Active(now))
@@ -1042,7 +1611,7 @@ namespace Mahjong.Unity.UI.Prototype
                 _motionGraphic.MotionNow = now;
                 if (removed)
                 {
-                    if (!HasActiveMotion) _motionGraphic.Model = new V3TableRenderState();
+                    if (!HasActiveMotion && _pendingPublicCalls.Count == 0) _motionGraphic.Model = new V3TableRenderState();
                     _motionGraphic.SetVerticesDirty();
                 }
             }
@@ -1054,6 +1623,7 @@ namespace Mahjong.Unity.UI.Prototype
             if (_graphic == null || _motionGraphic == null) return;
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             if (_openingStarted >= 0) SampleOpening(now);
+            TickWallReveal();
             TickWallDismiss();
             if (_markPulseIds.Count > 0 && (!_markExpiryFade || _markExpiryAnimating))
             {
@@ -1087,6 +1657,7 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 if (now >= _doraFlipEnd)
                 {
+                    if (_orderedDoraSequence != 0) { ReportPublicCall(_orderedDoraSequence, _orderedDoraOrdinal, -1, "completed", "dora"); _orderedDoraSequence = 0; _orderedDoraOrdinal = 0; }
                     if (_pendingDoraFlips.Count > 0) { _doraFlipEnd = now + 160; SetDoraFlip(_pendingDoraFlips.Dequeue(), now, now); }
                     else { _doraFlipEnd = 0; SetDoraFlip(-1, 0, 0); }
                 }
@@ -1128,16 +1699,16 @@ namespace Mahjong.Unity.UI.Prototype
                 SyncOwnHandSlots(_currentState);
             }
             if (wasSelecting && !_selectionMotion.Active(now)) SetSelectionLayer(false);
-            if (HasActiveMotion)
+            if (HasActiveMotion || _pendingPublicCalls.Count > 0)
             {
-                if (_graphic.rectTransform.rect != _motionRect) { FastForwardMotion(); return; }
+                if (_graphic.rectTransform.rect != _motionRect) { FastForwardMotion("geometry-changed"); return; }
                 AdvanceMotions(now);
                 _motionGraphic.SetVerticesDirty();
                 SyncOwnHandSlots(_currentState);
             }
         }
 
-        private void OnDisable() { ClearMarkPulse(); FastForwardMotion(); ClearDeclarations(resetCoordinate: true); }
+        private void OnDisable() { ClearMarkPulse(); FastForwardMotion("view-disabled"); ClearDeclarations(resetCoordinate: true); }
 
         public void BeginConfirmedMarkPulse(IReadOnlyList<uint> ids)
         {
@@ -1282,7 +1853,22 @@ namespace Mahjong.Unity.UI.Prototype
                 _currentState.IsPrivateAuthorized = false;
                 _currentState.ViewerSeat = -1;
                 _currentState.HasLocalWallPositions = false;
+                _currentState.WallStartSlot = 0;
+                _currentState.WallSpan = 0;
+                _currentState.RinshanPointer = 0;
+                _currentState.ReplacementCount = 0;
+                _currentState.WallNextDrawSeat = -1;
                 _currentState.WallSlots.Clear();
+                _currentState.WallOfferId = string.Empty;
+                _currentState.WallAuthorityKey = string.Empty;
+                _currentState.WallSelectionKey = string.Empty;
+                _currentState.WallSnapshotKey = string.Empty;
+                _currentState.HasWallOffer = false;
+                _currentState.WallDrawHint = string.Empty;
+                _currentState.WallSelectedHandFace = -1;
+                _currentState.WallSelectedHandMarked = false;
+                _currentState.WallCanModeAction = false;
+                _currentState.WallModeActionLabel = "暂不可换";
                 _currentState.Hand.Clear();
                 _currentState.HandTileIds.Clear();
                 _currentState.AuthorizedMarkedIds.Clear();

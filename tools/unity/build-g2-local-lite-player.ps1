@@ -166,12 +166,12 @@ try {
     Write-Stage "MEMORY_ADMISSION_PASS physical=$freePhysicalBytes commit=$freeCommitBytes unityWorkers=$JobWorkerCount beeThreads=$BeeBuildThreads burstThreads=$BurstCompilerThreads"
 
     $stage = 'BUILD_SHARED'
-    $sharedArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $repo 'tools/unity/build-shared.ps1'),'-Configuration','Release','-DotnetPath',$DotnetPath) | ForEach-Object { Quote-Arg ([string]$_) }
+    $sharedArgs = @('-NoProfile','-NonInteractive','-File',(Join-Path $repo 'tools/unity/build-shared.ps1'),'-Configuration','Release','-DotnetPath',$DotnetPath) | ForEach-Object { Quote-Arg ([string]$_) }
     $shared = Invoke-Bounded 'powershell.exe' ($sharedArgs -join ' ') 'build-shared' 1200
     if ($shared.exitCode -ne 0) { throw "build-shared.ps1 failed with native exit $($shared.exitCode)." }
 
     $stage = 'CHECK_SHARED'
-    $checkArgs = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',(Join-Path $repo 'tools/unity/check-shared-plugins.ps1'),'-Configuration','Release','-Quiet') | ForEach-Object { Quote-Arg ([string]$_) }
+    $checkArgs = @('-NoProfile','-NonInteractive','-File',(Join-Path $repo 'tools/unity/check-shared-plugins.ps1'),'-Configuration','Release','-Quiet') | ForEach-Object { Quote-Arg ([string]$_) }
     $check = Invoke-Bounded 'powershell.exe' ($checkArgs -join ' ') 'check-shared-plugins' 300
     if ($check.exitCode -ne 0) { throw "check-shared-plugins.ps1 failed with native exit $($check.exitCode)." }
 

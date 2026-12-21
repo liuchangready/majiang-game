@@ -153,6 +153,23 @@ namespace Mahjong.Unity.TableModel.Tests
         }
 
         [Fact]
+        public void OpponentDiscardCanFollowPublicMeldAtAnotherOrdinal()
+        {
+            var before = P43TestData.PlayerSnapshot();
+            var after = before.Clone();
+            after.StateVersion = 6; after.EventSeq = 106; after.Cursor.ProjectionSeq++;
+            after.PublicView.Board.Players[1].Melds.Add(new MeldView {
+                Type = MeldType.Chi, FromSeat = 0, CalledTileId = 4, TileIds = { 0, 4, 8 } });
+            after.PublicView.Board.Players[1].Discards.Add(new DiscardView { TileId = 72, TurnNumber = 6 });
+            var call = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.ChiDeclared,
+                ConfirmedEventVisibility.Public, -1, 1, 4);
+            var discard = new ConfirmedVisibleEvent(106, 1, ConfirmedVisibleEventKind.TileDiscarded,
+                ConfirmedEventVisibility.Public, -1, 1, 72);
+            Assert.Same(discard, V3ConfirmedDiscard.FindOpponent(Project(before), Project(after), new[] { call, discard }));
+            Assert.Null(V3ConfirmedDiscard.FindOpponent(Project(before), Project(after), new[] { call }));
+        }
+
+        [Fact]
         public void OwnDrawRequiresPrivateOwnerEventAndUnchangedClosedEntities()
         {
             var before = P43TestData.PlayerSnapshot();
@@ -176,6 +193,25 @@ namespace Mahjong.Unity.TableModel.Tests
             Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { other }));
             after.PrivateView.ClosedTiles.Remove(0);
             Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { evt }));
+        }
+
+        [Fact]
+        public void BatchCanIndependentlyConfirmOpponentDiscardAndLaterPrivateDraw()
+        {
+            var before = P43TestData.PlayerSnapshot();
+            before.PrivateView.ClearDrawnTileId();
+            var after = before.Clone();
+            after.StateVersion = 6; after.EventSeq = 106; after.Cursor.ProjectionSeq++;
+            after.PrivateView.DrawnTileId = 13;
+            after.PublicView.Board.Players[3].Discards.Add(new DiscardView { TileId = 72, TurnNumber = 6 });
+            var call = new ConfirmedVisibleEvent(106, 0, ConfirmedVisibleEventKind.ChiDeclared, ConfirmedEventVisibility.Public, -1, 3, 4);
+            var discard = new ConfirmedVisibleEvent(106, 1, ConfirmedVisibleEventKind.TileDiscarded, ConfirmedEventVisibility.Public, -1, 3, 72);
+            var draw = new ConfirmedVisibleEvent(106, 2, ConfirmedVisibleEventKind.TileDrawn, ConfirmedEventVisibility.Private, 0, 0, 13);
+            var facts = new[] { call, discard, draw };
+            Assert.Same(discard, V3ConfirmedDiscard.FindOpponent(Project(before), Project(after), facts));
+            Assert.Same(draw, V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), facts));
+            var otherSeatDraw = new ConfirmedVisibleEvent(106, 2, ConfirmedVisibleEventKind.TileDrawn, ConfirmedEventVisibility.Private, 1, 1, 13);
+            Assert.Null(V3ConfirmedDiscard.FindOwnDraw(Project(before), Project(after), new[] { call, discard, otherSeatDraw }));
         }
 
         [Fact]

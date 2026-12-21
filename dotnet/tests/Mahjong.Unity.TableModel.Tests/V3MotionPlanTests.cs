@@ -4,6 +4,53 @@ using Xunit;
 
 namespace Mahjong.Unity.TableModel.Tests
 {
+    public sealed class V3PublicCallPoseTests
+    {
+        [Theory]
+        [InlineData(1, 4, -1)] [InlineData(2, 4, -1)] [InlineData(3, 4, -1)]
+        [InlineData(1, 3, 0)] [InlineData(2, 3, 0)] [InlineData(3, 3, 0)]
+        public void AnonymousContributorsDoNotCrossAtAnyFrame(int seat, int count, int called)
+        {
+            var ends = new V3MotionPose[count];
+            for (int i = 0; i < count; i++)
+            {
+                float x = seat == 2 ? 700 - i * 30 : 200;
+                float y = seat == 2 ? 120 : 400 - i * 30;
+                ends[i] = new V3MotionPose(new V3MotionPoint(x - 10, y - 10), new V3MotionPoint(x + 10, y - 10),
+                    new V3MotionPoint(x + 10, y + 10), new V3MotionPoint(x - 10, y + 10));
+            }
+            var starts = V3PublicCallFormation.Starts(ends, called, seat, new V3MotionPoint(540, 300), 1080, 600);
+            for (int frame = 0; frame <= 20; frame++)
+            {
+                float t = frame / 20f; t = t * t * (3 - 2 * t);
+                for (int i = 0; i < count; i++) for (int j = i + 1; j < count; j++)
+                {
+                    if (i == called || j == called) continue;
+                    float ix = (starts[i].A.X + starts[i].C.X) * .5f * (1 - t) + (ends[i].A.X + ends[i].C.X) * .5f * t;
+                    float iy = (starts[i].A.Y + starts[i].C.Y) * .5f * (1 - t) + (ends[i].A.Y + ends[i].C.Y) * .5f * t;
+                    float jx = (starts[j].A.X + starts[j].C.X) * .5f * (1 - t) + (ends[j].A.X + ends[j].C.X) * .5f * t;
+                    float jy = (starts[j].A.Y + starts[j].C.Y) * .5f * (1 - t) + (ends[j].A.Y + ends[j].C.Y) * .5f * t;
+                    float separation = (float)Math.Sqrt((ix - jx) * (ix - jx) + (iy - jy) * (iy - jy));
+                    Assert.True(separation >= 10, $"seat={seat} frame={frame} slots={i}/{j} separation={separation}");
+                }
+            }
+        }
+
+        [Fact]
+        public void OppositeOrientedCallDoesNotCollapseHalfway()
+        {
+            var start = new V3MotionPose(new V3MotionPoint(490, 290), new V3MotionPoint(510, 290), new V3MotionPoint(510, 310), new V3MotionPoint(490, 310));
+            var end = new V3MotionPose(new V3MotionPoint(510, 310), new V3MotionPoint(490, 310), new V3MotionPoint(490, 290), new V3MotionPoint(510, 290));
+            var plan = new V3MotionPlan(1, 3, 1, 0, start, end, 200, kind: V3MotionKind.Kan, meldGroup: 0, meldSlot: 0);
+            var middle = plan.Sample(100).Pose;
+            float width = Math.Max(Math.Max(middle.A.X, middle.B.X), Math.Max(middle.C.X, middle.D.X)) - Math.Min(Math.Min(middle.A.X, middle.B.X), Math.Min(middle.C.X, middle.D.X));
+            float height = Math.Max(Math.Max(middle.A.Y, middle.B.Y), Math.Max(middle.C.Y, middle.D.Y)) - Math.Min(Math.Min(middle.A.Y, middle.B.Y), Math.Min(middle.C.Y, middle.D.Y));
+            Assert.True(width > 1 && height > 1, $"call face collapsed: {width}x{height}");
+            Assert.Equal(start.A.X, plan.Sample(0).Pose.A.X);
+            Assert.Equal(end.A.X, plan.Sample(200).Pose.A.X);
+        }
+    }
+
     public sealed class V3OpeningTimingTests
     {
         [Theory]
@@ -139,6 +186,66 @@ namespace Mahjong.Unity.TableModel.Tests
     public sealed class V3MotionPlanTests
     {
         [Fact]
+        public void ConfirmedTimelineOrdersActualActionKindsAndRejectsOnlyAmbiguousTarget()
+        {
+            var input = new[] {
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentDiscard, 8, 1, 3, 0, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.Dora, 8, 0, -1, 1, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentAddedKan, 7, 1, 2, 0, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.PublicCall, 7, 0, 1, 0, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentAddedKan, 9, 0, 3, 1, 1),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentAddedKan, 9, 1, 3, 1, 2),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentAddedKan, 9, 2, 3, 2, 3),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OwnCall, 10, 0, 0, 0, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OwnDiscard, 10, 1, 0, -1, 0) };
+            var ordered = V3ConfirmedTimeline.Order(input);
+            Assert.Equal(7, ordered.Count);
+            Assert.Equal(new[] { V3ConfirmedActionKind.PublicCall, V3ConfirmedActionKind.OpponentAddedKan, V3ConfirmedActionKind.Dora,
+                V3ConfirmedActionKind.OpponentDiscard, V3ConfirmedActionKind.OpponentAddedKan, V3ConfirmedActionKind.OwnCall, V3ConfirmedActionKind.OwnDiscard }, System.Linq.Enumerable.Select(ordered, x => x.Kind));
+            Assert.Equal(new ulong[] { 7, 7, 8, 8, 9, 10, 10 }, System.Linq.Enumerable.Select(ordered, x => x.Sequence));
+            Assert.Equal(new uint[] { 0, 1, 0, 1, 2, 0, 1 }, System.Linq.Enumerable.Select(ordered, x => x.Ordinal));
+            Assert.Equal(new[] { 1, 2, -1, 3, 3, 0, 0 }, System.Linq.Enumerable.Select(ordered, x => x.Seat));
+        }
+        [Fact]
+        public void ConfirmedTimelineRejectsCoordinateCollisionsWithoutDroppingOtherFacts()
+        {
+            var actions = new[] {
+                new V3ConfirmedAction(V3ConfirmedActionKind.PublicCall, 2, 0, 1, 0, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentAddedKan, 3, 0, 2, 0, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.Dora, 3, 0, -1, 1, 0),
+                new V3ConfirmedAction(V3ConfirmedActionKind.OpponentDiscard, 4, 1, 3, 0, 0) };
+            var ordered = V3ConfirmedTimeline.Order(actions);
+            Assert.Equal(2, ordered.Count);
+            Assert.Equal(V3ConfirmedActionKind.PublicCall, ordered[0].Kind);
+            Assert.Equal(V3ConfirmedActionKind.OpponentDiscard, ordered[1].Kind);
+            Assert.Empty(V3ConfirmedTimeline.Order(Array.Empty<V3ConfirmedAction>()));
+        }
+        [Fact]
+        public void DoraVisibilityWaitsForItsOwnFlipAndRestoresAfterCancellation()
+        {
+            Assert.True(V3ConfirmedDoraVisibility.IsVisible(0, -1, 0, 1));
+            Assert.False(V3ConfirmedDoraVisibility.IsVisible(1, -1, 0, 1));
+            Assert.False(V3ConfirmedDoraVisibility.IsVisible(1, 1, 79, -1));
+            Assert.True(V3ConfirmedDoraVisibility.IsVisible(1, 1, 80, -1));
+            Assert.True(V3ConfirmedDoraVisibility.IsVisible(1, -1, 0, -1));
+        }
+        [Fact]
+        public void WaitingQueueAndDoraPreventLaterActionsFromStartingAhead()
+        {
+            Assert.True(V3ConfirmedQueueAdmission.MustWait(false, true, 0));
+            Assert.True(V3ConfirmedQueueAdmission.MustWait(false, false, 1));
+            Assert.True(V3ConfirmedQueueAdmission.MustWait(true, false, 0));
+            Assert.False(V3ConfirmedQueueAdmission.MustWait(false, false, 0));
+        }
+        [Fact]
+        public void ConfirmedCoordinatesOrderSequencesAndOrdinals()
+        {
+            Assert.True(V3ConfirmedQueueAdmission.Compare(4, 0, 5, 0) < 0);
+            Assert.True(V3ConfirmedQueueAdmission.Compare(5, 1, 5, 2) < 0);
+            Assert.True(V3ConfirmedQueueAdmission.Compare(5, 2, 5, 1) > 0);
+            Assert.Equal(0, V3ConfirmedQueueAdmission.Compare(5, 2, 5, 2));
+        }
+        [Fact]
         public void BeamPairUsesDistinctEntitiesOppositeArcsAndKeepsBlindFaceHidden()
         {
             var scheduler = new V3MotionScheduler();
@@ -229,6 +336,54 @@ namespace Mahjong.Unity.TableModel.Tests
             new V3MotionPoint(x + 2, 3), new V3MotionPoint(x + 3, 4));
 
         [Fact]
+        public void ConflictingPhysicalClaimsRejectBothCoordinatesButKeepIndependentFacts()
+        {
+            var rejected = V3ConfirmedClaims.Rejected(new[] {
+                new V3ConfirmedClaim(68, 7, 0), new V3ConfirmedClaim(68, 7, 1),
+                new V3ConfirmedClaim(80, 8, 0), new V3ConfirmedClaim(90, 9, 0),
+                new V3ConfirmedClaim(90, 10, 0) });
+            Assert.Equal(4, rejected.Count);
+            Assert.Contains((7ul, 0u), rejected); Assert.Contains((7ul, 1u), rejected);
+            Assert.Contains((9ul, 0u), rejected); Assert.Contains((10ul, 0u), rejected);
+            Assert.DoesNotContain((8ul, 0u), rejected);
+            Assert.True(V3ConfirmedClaims.IsConsequence(7, 0, 10, 7, 1, 10));
+            Assert.False(V3ConfirmedClaims.IsConsequence(7, 1, 10, 7, 0, 10));
+            Assert.False(V3ConfirmedClaims.IsConsequence(7, 0, 10, 8, 0, 11));
+            Assert.False(V3ConfirmedClaims.IsConsequence(7, 0, 0, 8, 0, 0));
+        }
+
+        [Fact]
+        public void ClaimTakesOnlyMatchingDiscardAndKeepsHandCompanionsAndCoordinate()
+        {
+            var scheduler = new V3MotionScheduler(4);
+            Assert.True(scheduler.TryAdd(new V3MotionPlan(4, 0, 12, 0, Pose(0), Pose(100)), 1000));
+            Assert.True(scheduler.TryAddCompanion(new V3MotionPlan(13, 0, 12, 0, Pose(20), Pose(40), 250, 4, 3,
+                kind: V3MotionKind.HandReorder), 1000));
+            Assert.False(scheduler.TryTakeDiscard(4, 1, 13, 0));
+            Assert.False(scheduler.TryTakeDiscard(4, 0, 12, 0));
+            Assert.Equal(2, scheduler.Tracks.Count);
+            Assert.True(scheduler.TryTakeDiscard(4, 0, 13, 0));
+            Assert.Single(scheduler.Tracks);
+            Assert.Equal(V3MotionKind.HandReorder, scheduler.Tracks[0].Plan.Kind);
+            Assert.False(scheduler.TryTakeDiscard(4, 0, 14, 0));
+            Assert.False(scheduler.TryAdd(new V3MotionPlan(5, 1, 12, 0, Pose(0), Pose(10)), 1010));
+        }
+
+        [Fact]
+        public void ConsumedOwnDiscardMayFinishItsIndependentHandReorder()
+        {
+            var scheduler = new V3MotionScheduler(4);
+            var first = new V3MotionPlan(13, 0, 12, 1, Pose(20), Pose(40), 250, 0, 3, kind: V3MotionKind.HandReorder);
+            var second = new V3MotionPlan(14, 0, 12, 1, Pose(30), Pose(50), 250, 1, 3, kind: V3MotionKind.HandReorder);
+            Assert.False(scheduler.TryAddCompanion(second, 1000));
+            Assert.True(scheduler.TryAdd(first, 1000));
+            Assert.True(scheduler.TryAddCompanion(second, 1000));
+            Assert.False(scheduler.TryAddCompanion(second, 1000));
+            Assert.True(scheduler.Advance(1250));
+            Assert.Empty(scheduler.Tracks);
+        }
+
+        [Fact]
         public void ConfirmedDiscardCanOwnDistinctCompanionSlotsUntilTheirDelayedEndpoint()
         {
             var scheduler = new V3MotionScheduler(4);
@@ -280,6 +435,25 @@ namespace Mahjong.Unity.TableModel.Tests
             Assert.Equal((uint)7, plan.TileId);
             Assert.Equal((ulong)42, plan.EventSeq);
             Assert.Equal((uint)2, plan.EventOrdinal);
+        }
+
+        [Fact]
+        public void ScheduledLaterEventDoesNotCompleteAnEarlierTrackInTheCurrentFrame()
+        {
+            var scheduler = new V3MotionScheduler();
+            var call = new V3MotionPlan(12, 1, 20, 0, Pose(0), Pose(20), 200, 0, 3, kind: V3MotionKind.Pon, meldGroup: 0, meldSlot: 0);
+            var draw = new V3MotionPlan(13, 0, 20, 1, Pose(0), Pose(40), 100, 1, 3, kind: V3MotionKind.RinshanDraw);
+            Assert.True(scheduler.TryAdd(call, 1000));
+            Assert.True(scheduler.TrySchedule(draw, 1000, 1200));
+            Assert.Equal(2, scheduler.Tracks.Count);
+            Assert.True(scheduler.Tracks[0].Sample(1100).DynamicOwnsTile);
+            Assert.False(scheduler.Tracks[1].HasStarted(1100));
+            Assert.True(scheduler.Tracks[1].HasStarted(1200));
+            Assert.Equal(0, scheduler.Tracks[1].Sample(1100).Progress);
+            Assert.True(scheduler.Advance(1200));
+            Assert.Single(scheduler.Tracks);
+            Assert.Equal((uint)13, scheduler.Tracks[0].Plan.TileId);
+            Assert.Throws<ArgumentOutOfRangeException>(() => scheduler.TrySchedule(call, 1200, 1199));
         }
 
         [Fact]
@@ -358,6 +532,36 @@ namespace Mahjong.Unity.TableModel.Tests
             Assert.True(plan.StartDisabled);
             Assert.True(plan.Sample(0).DynamicOwnsTile);
             Assert.False(plan.Sample(180).DynamicOwnsTile);
+        }
+
+        [Fact]
+        public void RedactedKanMovesFourAnonymousPosesWithoutTileIdentities()
+        {
+            var starts = new[] { Pose(0), Pose(10), Pose(20), Pose(30) };
+            var ends = new[] { Pose(40), Pose(50), Pose(60), Pose(70) };
+            var motion = new V3AnonymousKanMotion(2, 0, 8, 1, starts, ends, 100, 200);
+            starts[0] = Pose(999); ends[0] = Pose(999);
+            Assert.Equal(0f, motion.Sample(0, 100).A.X);
+            Assert.Equal(20f, motion.Sample(0, 200).A.X);
+            Assert.Equal(40f, motion.Sample(0, 300).A.X);
+            Assert.True(motion.Active(299)); Assert.False(motion.Active(300));
+            Assert.Null(typeof(V3AnonymousKanMotion).GetProperty("TileId"));
+            Assert.Null(typeof(V3AnonymousKanMotion).GetProperty("Face"));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3AnonymousKanMotion(0, 0, 8, 0, starts, ends, 100, 200));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new V3AnonymousKanMotion(1, 0, 8, 0, new[] { Pose(0) }, ends, 100, 200));
+        }
+
+        [Fact]
+        public void OpponentMeldUsesAnInwardArcWithoutMovingItsEndpoints()
+        {
+            var plan = new V3MotionPlan(12, 1, 9, 0, Pose(10), Pose(50), 200,
+                face: 3, kind: V3MotionKind.Pon, meldGroup: 0, meldSlot: 0);
+            Assert.Equal(10f, plan.Sample(0).Pose.A.X);
+            var middle = plan.Sample(100).Pose;
+            Assert.InRange(middle.A.X, 30.1f, 42f);
+            Assert.InRange(middle.A.Y, 1.1f, 13f);
+            Assert.InRange(middle.D.X, 0f, 1080f); Assert.InRange(middle.D.Y, 0f, 600f);
+            Assert.Equal(50f, plan.Sample(200).Pose.A.X);
         }
     }
 }

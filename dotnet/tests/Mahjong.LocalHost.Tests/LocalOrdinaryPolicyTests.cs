@@ -18,16 +18,19 @@ namespace Mahjong.LocalHost.Tests
     [Collection("LocalHostSerial")]
     public sealed class LocalOrdinaryPolicyTests
     {
-        [Fact]
-        public async Task ComputerDiscardWaitsFourSecondsIncludingInferenceWhileDriverKeepsTicking()
+        [Theory]
+        [InlineData(2000)]
+        [InlineData(4000)]
+        public async Task ComputerDiscardWaitsConfiguredDelayIncludingInferenceWhileDriverKeepsTicking(int delayMs)
         {
+            const int inferenceMs = 1200;
             await using var harness = new P41Harness();
             var policy = new TwoDecisionPolicy();
             var observer = new Observer();
             harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
             harness.Options.UseFourSecondTurns = true;
             harness.Options.AiDecisionObserver = observer;
-            harness.Options.Ai = new LocalAiOptions { OrdinaryPolicy = policy, DiscardDelay = TimeSpan.FromSeconds(4) };
+            harness.Options.Ai = new LocalAiOptions { OrdinaryPolicy = policy, DiscardDelay = TimeSpan.FromMilliseconds(delayMs) };
             using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
             bound.CancelAfter(TimeSpan.FromSeconds(15));
             await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(harness.Options, bound.Token);
@@ -36,10 +39,10 @@ namespace Mahjong.LocalHost.Tests
                 AiObservation original = await policy.First.Task.WaitAsync(bound.Token);
                 var runtime = room.AuthorityForTest!;
                 var driver = runtime.DriverForTest;
-                harness.Clock.MonotonicMillis += 1200;
+                harness.Clock.MonotonicMillis += inferenceMs;
                 policy.ReleaseFirst.TrySetResult(true);
                 await driver.WaitForIterationAfterForTest(driver.CompletedIterationsForTest, bound.Token);
-                harness.Clock.MonotonicMillis += 2799;
+                harness.Clock.MonotonicMillis += delayMs - inferenceMs - 1;
                 await driver.WaitForIterationAfterForTest(driver.CompletedIterationsForTest + 1, bound.Token);
                 Assert.Equal(original.DecisionId, runtime.ActorForTest.GetPendingDecisionId(original.Seat));
                 Assert.False(policy.Second.Task.IsCompleted);

@@ -141,6 +141,25 @@ namespace Mahjong.TableRuntime.Tests
         }
 
         [Fact]
+        public void draw_and_rinshan_are_never_projected_to_other_seats_or_spectators()
+        {
+            var policy = new TableProjectionPolicy();
+            foreach (var type in new[] { ProtocolEventType.TileDrawn, ProtocolEventType.RinshanDraw })
+            {
+                var input = V32Fixtures.Event(type, 2, new[] { 5u });
+                var owner = TableEventProjection.Project(input, TableProjectionAudience.ForSeat(2), policy);
+                Assert.NotNull(owner);
+                Assert.Equal(ProtocolEventVisibility.Private, owner!.Visibility);
+                Assert.Equal(input.EventSeq, owner.EventSeq);
+                Assert.Equal(input.EventOrdinal, owner.EventOrdinal);
+                Assert.Null(TableEventProjection.Project(input, TableProjectionAudience.ForSeat(0), policy));
+                Assert.Null(TableEventProjection.Project(input, TableProjectionAudience.ForSeat(1), policy));
+                Assert.Null(TableEventProjection.Project(input, TableProjectionAudience.ForSeat(3), policy));
+                Assert.Null(TableEventProjection.Project(input, TableProjectionAudience.Spectator, policy));
+            }
+        }
+
+        [Fact]
         public void private_events_reach_only_owner()
         {
             TableProjectionPolicy policy = new TableProjectionPolicy();

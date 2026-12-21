@@ -667,7 +667,7 @@ namespace Mahjong.Unity.App
 
         private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
 
-        private static readonly TimeSpan LocalDiscardDelay = TimeSpan.FromSeconds(4);
+        private static readonly TimeSpan LocalDiscardDelay = TimeSpan.FromSeconds(2);
 
         private LocalAiOptions CreateProductRoundAi(LocalMatchFixtureKind fixtureKind = LocalMatchFixtureKind.None)
         {

@@ -40,7 +40,10 @@
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\Table\TableCommandIntentFactory.cs" Link="Production\TableCommandIntentFactory.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\Table\ConfirmedAnimationQueue.cs" Link="Production\ConfirmedAnimationQueue.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\UI\Prototype\V3MotionPlan.cs" Link="Production\V3MotionPlan.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Tests\PlayMode\V3ClaimFrameAudit.cs" Link="Tests\V3ClaimFrameAudit.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)..\..\..\tools\unity\v3-motion-matrix-gate\V3MotionMatrixGate.cs" Link="Tests\V3MotionMatrixGate.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\Table\V3ConfirmedDiscard.cs" Link="Production\V3ConfirmedDiscard.cs" />
+    <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\Table\V3ConfirmedClosedKan.cs" Link="Production\V3ConfirmedClosedKan.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\Table\ClientVisibleEventMapper.cs" Link="Production\ClientVisibleEventMapper.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\UI\Session\ISessionView.cs" Link="Production\ISessionView.cs" />
     <Compile Include="$(MSBuildThisFileDirectory)..\..\..\unity\Mahjong.Unity\Assets\Scripts\App\ConfirmedVisibleEventObserver.cs" Link="Production\ConfirmedVisibleEventObserver.cs" />

@@ -298,6 +298,7 @@ namespace Mahjong.LocalHost
             }
             var publicFacts = new List<TableSeatPublicFacts>(4);
             var privateFacts = new List<TableSeatPrivateFacts>(4);
+            var concealedMeldFacts = new List<TablePublicConcealedMeldFact>();
             int[] discardCounters = new int[4];
             var projectionEvents = new List<(RoundEventType Type, int Seat, TileId? Tile)>();
             if (round.RoundId.StartsWith("c04-", StringComparison.Ordinal))
@@ -386,6 +387,8 @@ namespace Mahjong.LocalHost
 
                     if (meld.Kind == RoundMeldKind.ClosedKan)
                     {
+                        // The public projection gets only an identity-free placeholder.
+                        concealedMeldFacts.Add(new TablePublicConcealedMeldFact(seat));
                         melds.Add(new TableMeldFact(
                             ProtocolMeldType.ClosedKan,
                             tiles,
@@ -462,7 +465,8 @@ namespace Mahjong.LocalHost
                 privateFacts,
                 session,
                 new TableProjectionPolicy(false, round.IsFinished, round.IsFinished),
-                BuildEventFacts(request));
+                BuildEventFacts(request),
+                concealedMeldFacts);
         }
 
         private IReadOnlyList<TableProjectionEventFact> BuildEventFacts(TableProjectionContextRequest request)

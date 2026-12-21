@@ -34,6 +34,7 @@ param(
     [switch]$IncludePhase5Player,
     [switch]$FullPlayerValidation,
     [switch]$RunWrapperSelfTests,
+    [switch]$OpponentCallGraphicsMatrix,
     [switch]$ForceD3D11,
     [int]$MutexTimeoutSeconds = 600,
     [int]$HeartbeatSeconds = 30,
@@ -87,6 +88,15 @@ if (Test-Path -LiteralPath $RunRoot) {
 New-Item -ItemType Directory -Force -Path $RunRoot | Out-Null
 if ([string]::IsNullOrWhiteSpace($env:P44_SCREENSHOT_DIR)) { $env:P44_SCREENSHOT_DIR = Join-Path $RunRoot 'screenshots' }
 if ([string]::IsNullOrWhiteSpace($env:V3_SCREENSHOT_DIR)) { $env:V3_SCREENSHOT_DIR = Join-Path $RunRoot 'screenshots' }
+if ($OpponentCallGraphicsMatrix) {
+    if ($SkipPlayMode) { throw 'OpponentCallGraphicsMatrix requires PlayMode.' }
+    if ($SkipBuildShared) { throw 'OpponentCallGraphicsMatrix requires rebuilding shared plugins.' }
+    if ($IncludePlayer -or $IncludePhase5Player) { throw 'Run Player validation separately from the graphics matrix.' }
+    $env:V3_SCREENSHOT_DIR = Join-Path $RunRoot 'screenshots'
+    $PlayModeFilter = (@('Chi','Pon','OpenKan','ClosedKan','AddedKan') | ForEach-Object {
+        $kind = $_; 1..3 | ForEach-Object { 'Mahjong.Unity.Tests.PlayMode.C04PlayerCheatScenarioTests.Matrix' + $kind + $_ }
+    }) -join ';'
+}
 
 $logs = Join-Path $RunRoot 'logs'
 $xmlDir = Join-Path $RunRoot 'xml'
@@ -561,6 +571,10 @@ function Parse-UnityXml([string]$xmlPath) {
 }
 
 function Restore-UnitySideEffects {
+    if ($OpponentCallGraphicsMatrix) {
+        Write-StageLine 'Matrix mode preserves Unity side effects for provenance review.'
+        return
+    }
     $tracked = @(
         'unity/Mahjong.Unity/Assets/Art/UI/Fonts/NotoSansSC-Regular SDF.asset',
         'unity/Mahjong.Unity/Assets/Resources/PerformanceTestRunInfo.json',
@@ -651,13 +665,21 @@ function Acquire-UnityMutexAndRun([string]$stepName, [scriptblock]$body) {
 if (-not $SkipBuildShared) {
     Write-StageLine 'STAGE build-shared'
     $sharedLog = Join-Path $logs 'build-shared.log'
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\unity\build-shared.ps1') -Configuration $Configuration 2>&1 | Tee-Object -FilePath $sharedLog | Out-Null
+    if ($OpponentCallGraphicsMatrix) {
+        & powershell.exe -NoProfile -File (Join-Path $repo 'tools\unity\build-shared.ps1') -Configuration $Configuration 2>&1 | Tee-Object -FilePath $sharedLog | Out-Null
+    } else {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\unity\build-shared.ps1') -Configuration $Configuration 2>&1 | Tee-Object -FilePath $sharedLog | Out-Null
+    }
     $sharedExit = $LASTEXITCODE
     Record-Step 'build-shared' $sharedExit $sharedLog
 }
 
 $provLog = Join-Path $logs 'check-shared-plugins.log'
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\unity\check-shared-plugins.ps1') 2>&1 | Tee-Object -FilePath $provLog | Out-Null
+if ($OpponentCallGraphicsMatrix) {
+    & powershell.exe -NoProfile -File (Join-Path $repo 'tools\unity\check-shared-plugins.ps1') 2>&1 | Tee-Object -FilePath $provLog | Out-Null
+} else {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo 'tools\unity\check-shared-plugins.ps1') 2>&1 | Tee-Object -FilePath $provLog | Out-Null
+}
 Record-Step 'check-shared-plugins' $LASTEXITCODE $provLog
 
 # Stage 2: .NET targeted & full assembly suites
@@ -718,16 +740,27 @@ if (-not $SkipEditMode -and $overallExit -eq 0) {
 }
 
 # Stage 4: Unity PlayMode with graphics (NO -nographics, NO -quit)
+if ($OpponentCallGraphicsMatrix -and $overallExit -eq 0) {
+    $gateProject = Join-Path $repo 'tools\unity\v3-motion-matrix-gate\V3MotionMatrixGate.csproj'
+    $gateLog = Join-Path $logs 'matrix-gate-build.log'
+    $gateExit = Invoke-ProcessWithHeartbeat 'matrix-gate-build' $DotnetPath @('build', $gateProject, '-c', 'Release', '--nologo', '--artifacts-path', (Join-Path $RunRoot 'matrix-gate')) $gateLog ($gateLog + '.err') 120
+    Record-Step 'matrix-gate-build' $gateExit $gateLog
+}
 if (-not $SkipPlayMode -and $overallExit -eq 0) {
     Acquire-UnityMutexAndRun 'Unity-PlayMode' {
         $pmXml = Join-Path $xmlDir 'PlayMode-graphics.xml'
         $pmLog = Join-Path $logs 'PlayMode-graphics.log'
         $pmArgs = @(
-            '-batchmode', '-job-worker-count', '1', '-projectPath', $project, '-runTests', '-testPlatform', 'PlayMode',
+            '-job-worker-count', '1', '-projectPath', $project, '-runTests', '-testPlatform', 'PlayMode',
             '-testFilter', $PlayModeFilter, '-testResults', $pmXml, '-logFile', $pmLog
         )
+        if (-not $OpponentCallGraphicsMatrix) { $pmArgs = @('-batchmode') + $pmArgs }
         if ($ForceD3D11) { $pmArgs += '-force-d3d11' }
-        $ec = Invoke-ProcessWithHeartbeat 'Unity-PlayMode' $UnityPath $pmArgs (Join-Path $logs 'PlayMode.stdout') (Join-Path $logs 'PlayMode.stderr') $UnityTimeoutSeconds
+        if ($OpponentCallGraphicsMatrix) {
+            $ec = Invoke-ProcessWithHeartbeat 'Unity-PlayMode' $UnityPath $pmArgs (Join-Path $logs 'PlayMode.stdout') (Join-Path $logs 'PlayMode.stderr') $UnityTimeoutSeconds -VisibleWindow
+        } else {
+            $ec = Invoke-ProcessWithHeartbeat 'Unity-PlayMode' $UnityPath $pmArgs (Join-Path $logs 'PlayMode.stdout') (Join-Path $logs 'PlayMode.stderr') $UnityTimeoutSeconds
+        }
         $parsed = Parse-UnityXml $pmXml
         Restore-UnitySideEffects
         $logText = Read-TextSmart $pmLog
@@ -737,6 +770,13 @@ if (-not $SkipPlayMode -and $overallExit -eq 0) {
             Record-Step 'Unity-PlayMode-Phase4GlyphCheck' 1 ('Phase 4 missing glyph detected: ' + $Matches[0])
         }
         if ($ec -eq 0 -and ($null -eq $parsed -or $parsed.failed -gt 0 -or $parsed.total -le 0)) { $ec = 1 }
+        if ($OpponentCallGraphicsMatrix -and $ec -eq 0) {
+            $gateDll = Join-Path $RunRoot 'matrix-gate\bin\V3MotionMatrixGate\release\V3MotionMatrixGate.dll'
+            $gateOut = Join-Path $logs 'matrix-gate.log'
+            $gateEc = Invoke-ProcessWithHeartbeat 'matrix-gate' $DotnetPath @($gateDll, $pmXml, $env:V3_SCREENSHOT_DIR) $gateOut ($gateOut + '.err') 120
+            Record-Step 'Unity-OpponentCall-Matrix-Gate' $gateEc $gateOut
+            if ($gateEc -ne 0) { $ec = 1 }
+        }
         $detail = if ($parsed) { "total=$($parsed.total) passed=$($parsed.passed) failed=$($parsed.failed) skipped=$($parsed.skipped)" } else { 'XML_MISSING' }
         Record-Step 'Unity-PlayMode' $ec ($pmXml + ' | ' + $detail)
     } | Out-Null

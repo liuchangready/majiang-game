@@ -267,6 +267,9 @@ namespace Mahjong.LocalHost.Tests
                 Assert.NotNull(ronSnapshot.PrivateView.Decision);
                 DecisionView ronDecision = ronSnapshot.PrivateView.Decision!;
                 Assert.NotEqual(turn2Decision.DecisionId, ronDecision.DecisionId);
+                var priorPon = Assert.Single(ronSnapshot.PublicView.Board.Players.Single(p => p.Seat == 1).Melds,
+                    m => m.Type == MeldType.Pon);
+                int priorDoraCount = ronSnapshot.PublicView.Board.DoraIndicators.Count;
 
                 var ronResolved = new TaskCompletionSource<TableReceiptResolvedEventArgs>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
@@ -333,6 +336,18 @@ namespace Mahjong.LocalHost.Tests
                     "public snapshot reaches RoundEnd at the applied ron version",
                     pumpCts.Token);
                 Assert.Equal(GamePhase.RoundEnd, terminalSnapshot.PublicView.Board.Phase);
+                var retainedPon = Assert.Single(terminalSnapshot.PublicView.Board.Players.Single(p => p.Seat == 1).Melds,
+                    m => m.Type == MeldType.Pon);
+                Assert.Equal(priorPon.CalledTileId, retainedPon.CalledTileId);
+                Assert.Equal(priorPon.TileIds, retainedPon.TileIds);
+                Assert.Equal(priorDoraCount, terminalSnapshot.PublicView.Board.DoraIndicators.Count);
+                var runtime = ((LocalTableChannel)channel).RuntimeForMatch!;
+                var laterEvents = await runtime.StoreForTest.LoadEventsAfterAsync(harness.Options.RoomId,
+                    new EventSeq(afterSecondDiscardEventSeq), pumpCts.Token);
+                Assert.False(laterEvents.Any(e => e.Type == RoundEventType.KanDeclared && e.Seat == 1 && e.Detail == "ADDED_KAN"),
+                    "A robbed added kan must not commit the upgrade.");
+                Assert.False(laterEvents.Any(e => e.Type == RoundEventType.RinshanDrawn && e.Seat == 1),
+                    "A robbed added kan must not produce a replacement draw.");
 
                 RoundSettlementCalculation? chankanCalc = ((LocalTableChannel)channel).RuntimeForMatch?.ActorForTest.LastSettlementCalculation;
                 Assert.NotNull(chankanCalc);

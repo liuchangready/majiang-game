@@ -313,6 +313,86 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
+        public void WallPanelAndSwapTrayMatchReferenceGeometryAndShareTileRects()
+        {
+            V3TableView view = CreateV3View(out _, out RectTransform viewRt, out _);
+            viewRt.anchorMin = viewRt.anchorMax = new Vector2(0.5f, 0.5f);
+            viewRt.pivot = new Vector2(0.5f, 0.5f);
+            viewRt.sizeDelta = new Vector2(1280f, 720f);
+            Canvas.ForceUpdateCanvases();
+
+            var panel = (RectTransform)view.transform.Find("V3WallPanel");
+            Assert.AreEqual(42f, panel.anchorMin.x * 1280f, 0.1f);
+            Assert.AreEqual(12f, (1f - panel.anchorMax.y) * 720f, 0.1f);
+            Assert.AreEqual(1196f, panel.rect.width, 0.5f);
+            Assert.AreEqual(432f, panel.rect.height, 0.5f);
+
+            var tray = (RectTransform)view.transform.Find("V3WallPanel/WallSwapTray");
+            Assert.AreEqual(233f, 42f + tray.anchorMin.x * 1196f, 0.2f);
+            Assert.AreEqual(458f, 12f + (1f - tray.anchorMax.y) * 432f, 0.2f);
+            Assert.AreEqual(814f, tray.rect.width, 0.5f);
+            Assert.AreEqual(102f, tray.rect.height, 0.5f);
+
+            for (int col = 0; col < WallSlotLayout.ColumnsPerPage; col++)
+            for (int row = 0; row < WallSlotLayout.Rows; row++)
+            {
+                Rect cellNorm = V3WallGridGraphic.LiveCell(col, row);
+                var btn = (RectTransform)view.transform.Find("V3WallPanel/WallCell_" + (col * 4 + row));
+                Assert.AreEqual(cellNorm.xMin, btn.anchorMin.x, 0.0001f);
+                Assert.AreEqual(cellNorm.yMin, btn.anchorMin.y, 0.0001f);
+                Assert.AreEqual(cellNorm.xMax, btn.anchorMax.x, 0.0001f);
+                Assert.AreEqual(cellNorm.yMax, btn.anchorMax.y, 0.0001f);
+                Assert.AreEqual(38f, btn.rect.width, 0.2f);
+                Assert.AreEqual(51f, btn.rect.height, 0.2f);
+            }
+
+            for (int i = 0; i < 18; i++)
+            {
+                Rect specialNorm = V3WallGridGraphic.SpecialCell(i);
+                var btn = (RectTransform)view.transform.Find("V3WallPanel/WallSpecial_" + i);
+                Assert.AreEqual(specialNorm.xMin, btn.anchorMin.x, 0.0001f);
+                Assert.AreEqual(specialNorm.yMin, btn.anchorMin.y, 0.0001f);
+                Assert.AreEqual(specialNorm.xMax, btn.anchorMax.x, 0.0001f);
+                Assert.AreEqual(specialNorm.yMax, btn.anchorMax.y, 0.0001f);
+            }
+        }
+
+        [Test]
+        public void WallOrderAndNeutralRowLabelsRespectPublicConfirmationAndLastPageHoles()
+        {
+            V3TableView view = CreateV3View(out _, out _, out _);
+            var wall = new PlayerLocalWallPositions(10, 62, new uint[] { 10, 12, 13, 60 }, 1, 2);
+
+            PlayerTableViewState discardView = CreateView(0, PlayerTableRole.Player, true, "r-neutral", new uint[] { 0, 1 }, 8,
+                wall: wall, phase: PlayerGamePhase.Discard);
+            V3TableRenderState neutralState = PlayerTableV3Mapper.Map(discardView);
+            Assert.AreEqual(-1, neutralState.WallNextDrawSeat);
+            view.ApplyState(neutralState);
+            view.ToggleWall();
+            Assert.AreEqual("1", view.transform.Find("V3WallPanel/WallRowBadge_0").GetComponent<TextMeshProUGUI>().text);
+            Assert.AreEqual("第1位", view.transform.Find("V3WallPanel/WallRowName_0").GetComponent<TextMeshProUGUI>().text);
+            Assert.AreEqual("第4位", view.transform.Find("V3WallPanel/WallRowName_3").GetComponent<TextMeshProUGUI>().text);
+            Assert.IsFalse(view.transform.Find("V3WallPanel/WallCell_1").gameObject.activeSelf, "Hole at slot 11 must remain inactive.");
+
+            // Flip to page 2 (4 remaining of 52 span -> col 0 only)
+            view.transform.Find("V3WallPanel/WallNext").GetComponent<Button>().onClick.Invoke();
+            Assert.AreEqual("2 / 2", view.transform.Find("V3WallPanel/WallPage/Label").GetComponent<TextMeshProUGUI>().text);
+            Assert.IsTrue(view.transform.Find("V3WallPanel/WallTurnHeader_0").gameObject.activeSelf);
+            Assert.IsFalse(view.transform.Find("V3WallPanel/WallTurnHeader_1").gameObject.activeSelf);
+            Assert.IsTrue(view.transform.Find("V3WallPanel/WallCell_2").gameObject.activeSelf);
+            Assert.IsFalse(view.transform.Find("V3WallPanel/WallCell_3").gameObject.activeSelf);
+
+            PlayerTableViewState drawView = CreateView(0, PlayerTableRole.Player, true, "r-draw", new uint[] { 0, 1 }, 8,
+                wall: wall, phase: PlayerGamePhase.Draw);
+            V3TableRenderState confirmedDrawState = PlayerTableV3Mapper.Map(drawView);
+            Assert.AreEqual(0, confirmedDrawState.WallNextDrawSeat);
+            view.ApplyState(confirmedDrawState);
+            Assert.AreEqual("东", view.transform.Find("V3WallPanel/WallRowBadge_0").GetComponent<TextMeshProUGUI>().text);
+            Assert.AreEqual("本家", view.transform.Find("V3WallPanel/WallRowName_0").GetComponent<TextMeshProUGUI>().text);
+            Assert.AreEqual("下家", view.transform.Find("V3WallPanel/WallRowName_1").GetComponent<TextMeshProUGUI>().text);
+        }
+
+        [Test]
         public void PlayerTableV3Mapper_EntityIdTracking_DisambiguatesSameFaceCopiesAndRedFives()
         {
             // Entity 0 = 1m (copy A), Entity 1 = 1m (copy B), Entity 16 = 5m (normal), Entity 19 = 5m red five
@@ -780,7 +860,8 @@ namespace Mahjong.Unity.Tests.EditMode
             IReadOnlyList<PlayerMeldState>? seat3Melds = null,
             IReadOnlyList<PlayerTileMarkGroupState>? markGroups = null,
             PlayerLocalWallPositions? wall = null,
-            PlayerBeamSwapState? beam = null)
+            PlayerBeamSwapState? beam = null,
+            PlayerGamePhase phase = PlayerGamePhase.Discard)
         {
             var identity = new PlayerTableIdentity(
                 generation: 1,
@@ -808,7 +889,7 @@ namespace Mahjong.Unity.Tests.EditMode
             };
             var board = new PlayerBoardState(
                 hasData: true,
-                phase: PlayerGamePhase.Discard,
+                phase: phase,
                 roundWind: 0,
                 roundNumber: 0,
                 honba: 0,

@@ -146,6 +146,7 @@ namespace Mahjong.Unity.Table
         {
             PlayerLocalWallPositions wall = own.LocalWallPositions!;
             state.HasLocalWallPositions = true;
+            state.WallStartSlot = (int)wall.Start;
             state.WallSpan = (int)(wall.EndExclusive - wall.Start);
             state.RinshanPointer = (int)wall.RinshanPointer;
             state.ReplacementCount = (int)wall.ReplacementCount;
@@ -340,10 +341,16 @@ namespace Mahjong.Unity.Table
             state.CurrentTurnSeat = turnHighlightAllowed ? MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat) : -1;
             if (board.Phase == PlayerGamePhase.Draw && board.CurrentSeat >= 0 && board.CurrentSeat < 4)
             {
+                int relativeDrawSeat = MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat);
                 string[] seatNames = { "本家", "上家", "对家", "下家" };
-                state.WallDrawHint = "当前待摸：" + seatNames[MapAbsoluteSeatToRelative(ownSeat, board.CurrentSeat)];
+                state.WallNextDrawSeat = relativeDrawSeat;
+                state.WallDrawHint = "当前待摸：" + seatNames[relativeDrawSeat];
             }
-            else state.WallDrawHint = "摸牌顺序未知";
+            else
+            {
+                state.WallNextDrawSeat = -1;
+                state.WallDrawHint = "摸牌顺序未知";
+            }
 
             PlayerTileMarkState? tileMark = isPrivateAuthorized ? view.Own!.Cheat?.TileMark : null;
             if (tileMark != null)

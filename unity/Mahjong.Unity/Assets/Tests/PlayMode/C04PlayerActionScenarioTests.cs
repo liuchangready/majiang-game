@@ -236,6 +236,16 @@ namespace Mahjong.Unity.Tests.PlayMode
                 _original = (int)_selected.GetValue(_window)!;
                 _selected.SetValue(_window, _added);
             }
+            [System.Runtime.InteropServices.DllImport("user32.dll")]
+            private static extern bool SetForegroundWindow(IntPtr window);
+            public void Focus()
+            {
+                // Ask Windows to activate this test's own Editor window; the caller
+                // still waits for Application.isFocused and fails if activation is denied.
+                IntPtr handle = System.Diagnostics.Process.GetCurrentProcess().MainWindowHandle;
+                if (handle != IntPtr.Zero) SetForegroundWindow(handle);
+                _window.GetType().GetMethod("Focus", BindingFlags.Instance | BindingFlags.Public)!.Invoke(_window, null);
+            }
             public void Dispose() { _selected.SetValue(_window, _original); _remove.Invoke(_group, new object[] { _added }); }
         }
 
@@ -292,15 +302,35 @@ namespace Mahjong.Unity.Tests.PlayMode
 
                 TablePresenter? v3Presenter = null; int motionBefore = 0;
                 var actualKanTracks = new List<uint>(); uint? actualRinshanTrack = null;
+                var kanMotionAudit = new List<string>();
                 ulong? actualKanCommand = null, actualRinshanCommand = null;
                 EventHandler<SessionViewState>? observeKan = null;
+                void CaptureOwnKanTracks()
+                {
+                    if (!actualKanCommand.HasValue || !actualRinshanCommand.HasValue || v3Presenter?.V3TableView == null) return;
+                    for (int i = 0; i < v3Presenter.V3TableView.ActiveMotionCount; i++)
+                    {
+                        var track = v3Presenter.V3TableView.GetActiveMotion(i);
+                        if (track.Kind == V3MotionKind.Kan && !actualKanTracks.Contains(track.TileId)) actualKanTracks.Add(track.TileId);
+                        if (track.Kind == V3MotionKind.RinshanDraw) actualRinshanTrack = track.TileId;
+                    }
+                }
                 if (verifyV3Chain)
                 {
                     v3Presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
                     Assert.IsNotNull(v3Presenter);
                     v3Presenter!.ConfigureLocalLitePresentation(true); v3Presenter.SetUseV3Table(true);
                     yield return null;
+                    if (Application.isBatchMode)
+                    {
+                        // Batch has no focusable game window; exercise the active-view
+                        // scheduling contract using the existing test lifecycle seam.
+                        UiInputLifecycle.Instance.OnResume(); UiInputLifecycle.Instance.OnFocusGained();
+                        v3Presenter.ClearSmokeFocusSuspensionForInputOverride();
+                    }
                     Assert.IsNotNull(v3Presenter.V3TableView);
+                    v3Presenter.V3TableView!.PublicCallDiagnostic += (seq, ordinal, seat, phase, reason, frame) =>
+                    { if (seat == 0) kanMotionAudit.Add($"{seq}/{ordinal}/{phase}/{reason}"); };
                     motionBefore = v3Presenter.V3TableView!.MotionStartedCount;
                     if (action == PlayerActionKind.DeclareKan)
                     {
@@ -311,14 +341,12 @@ namespace Mahjong.Unity.Tests.PlayMode
                                 if (ev.Seat != 0) continue;
                                 if (ev.Type == ProtocolEventType.KanDeclared) actualKanCommand = ev.CommandVersion;
                                 if (ev.Type == ProtocolEventType.RinshanDraw) actualRinshanCommand = ev.CommandVersion;
+                                if (ev.Type == ProtocolEventType.KanDeclared || ev.Type == ProtocolEventType.RinshanDraw)
+                                    kanMotionAudit.Add($"{ev.Type}/{ev.EventSeq}/{ev.EventOrdinal}:v3={v3Presenter.IsV3TableActive}:" +
+                                        $"motions={v3Presenter.V3TableView!.ActiveMotionCount}:started={v3Presenter.V3TableView.MotionStartedCount}:" +
+                                        $"focused={Application.isFocused}:paused={UiInputLifecycle.Instance.IsPaused}");
                             }
-                            if (actualKanCommand.HasValue && actualRinshanCommand.HasValue && actualKanTracks.Count == 0)
-                                for (int i = 0; i < v3Presenter.V3TableView!.ActiveMotionCount; i++)
-                                {
-                                    var track = v3Presenter.V3TableView.GetActiveMotion(i);
-                                    if (track.Kind == V3MotionKind.Kan) actualKanTracks.Add(track.TileId);
-                                    if (track.Kind == V3MotionKind.RinshanDraw) actualRinshanTrack = track.TileId;
-                                }
+                            CaptureOwnKanTracks();
                         };
                         coordinator.Changed += observeKan;
                     }
@@ -386,7 +414,10 @@ namespace Mahjong.Unity.Tests.PlayMode
                     if (verifyV3Chain)
                     {
                         Assert.IsNotNull(actualKanCommand); Assert.AreEqual(actualKanCommand, actualRinshanCommand);
-                        CollectionAssert.AreEquivalent(new uint[] { 0, 1, 2, 3 }, actualKanTracks);
+                        float motionDeadline = Time.realtimeSinceStartup + 3f;
+                        while ((actualKanTracks.Count < 4 || !actualRinshanTrack.HasValue) && Time.realtimeSinceStartup < motionDeadline)
+                        { CaptureOwnKanTracks(); yield return null; }
+                        CollectionAssert.AreEquivalent(new uint[] { 0, 1, 2, 3 }, actualKanTracks, string.Join("|", kanMotionAudit));
                         Assert.AreEqual(73u, actualRinshanTrack);
                         coordinator.Changed -= observeKan;
                     }

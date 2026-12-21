@@ -469,6 +469,10 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.AreEqual(4, Enumerable.Range(0, view.ActiveMotionCount).Count(i => view.GetActiveMotion(i).Kind == V3MotionKind.Kan));
             Assert.AreEqual(1, Enumerable.Range(0, view.ActiveMotionCount).Count(i => view.GetActiveMotion(i).Kind == V3MotionKind.RinshanDraw && view.GetActiveMotion(i).TileId == 64));
             Assert.AreEqual(view.ActiveMotionCount, Enumerable.Range(0, view.ActiveMotionCount).Select(i => view.GetActiveMotion(i).TileId).Distinct().Count());
+            var scheduler = (V3MotionScheduler)typeof(V3TableView).GetField("_motions", flags)!.GetValue(view)!;
+            var kanEnd = scheduler.Tracks.Where(t => t.Plan.Kind == V3MotionKind.Kan).Max(t => t.StartedMilliseconds + t.Plan.DurationMilliseconds);
+            Assert.GreaterOrEqual(scheduler.Tracks.Single(t => t.Plan.Kind == V3MotionKind.RinshanDraw).StartedMilliseconds, kanEnd,
+                "The confirmed replacement draw begins after its kan has landed.");
             var hideMeld = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
             var hideHand = typeof(V3TableGraphic).GetMethod("IsHandSlotHidden", flags)!;
             Assert.IsTrue((bool)hideMeld.Invoke(view.Graphic, new object[] { 0, 0 })!);
@@ -483,14 +487,149 @@ namespace Mahjong.Unity.Tests.PlayMode
             }
             int started = view.MotionStartedCount; coordinator.Publish(update);
             Assert.AreEqual(started, view.MotionStartedCount, "A repeated batch must not replay either track.");
-            yield return new WaitForSecondsRealtime(.35f);
+            yield return new WaitForSecondsRealtime(.50f);
             Assert.IsFalse(view.HasActiveMotion); Assert.AreEqual(10, view.CurrentState!.Hand.Count); Assert.GreaterOrEqual(view.CurrentState.Drawn, 0);
             Assert.IsFalse((bool)hideMeld.Invoke(view.Graphic, new object[] { 0, 0 })!);
             Assert.IsFalse((bool)hideHand.Invoke(view.Graphic, new object[] { 10 })!);
         }
 
+        [UnityTest] public IEnumerator OpponentAddedKanSeat1StacksOnPon() => RunOpponentAddedKan(1);
+        [UnityTest] public IEnumerator OpponentAddedKanSeat2StacksOnPon() => RunOpponentAddedKan(2);
+        [UnityTest] public IEnumerator OpponentAddedKanSeat3StacksOnPon() => RunOpponentAddedKan(3);
+        [UnityTest] public IEnumerator PresenterAddedKanDiagnosticsQueueAndDeduplicate() => RunOpponentAddedKan(2, 1);
+        [UnityTest] public IEnumerator PresenterAddedKanConflictHasNoPlanOrDeclaration() => RunOpponentAddedKan(2, 2);
+        [UnityTest] public IEnumerator PresenterAddedKanInapplicableIsRejectedWithoutStart() => RunOpponentAddedKan(2, 3);
+
+        private static IEnumerator RunOpponentAddedKan(int caller, int mode = 0)
+        {
+            string root = NewShortRoot("motion-opponent-added");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "opponent-added");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = OpponentAddedKanBody(app, caller, mode);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "V3_OPPONENT_ADDED_KAN_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator OpponentAddedKanBody(AppRoot app, int caller, int mode)
+        {
+            Task<bool> task = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(task, 30f); Assert.IsTrue(task.Result); yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>()!;
+            var coordinator = new TestCoordinatorView(); presenter.ConfigureLocalLitePresentation(true);
+            presenter.Bind(new ConfigurableCommandSink(), app.Router, coordinator); presenter.SetUseV3Table(true);
+            var binding = new TableSessionBinding(new SessionId("s-opp-added"), new RoomId("r-opp-added"), "t-opp-added", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("sc-opp-added"), "p0", ProtocolRole.Player, new RoomId("r-opp-added"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var before = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "s-opp-added", RoundId = "round-opp-added", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = new Mahjong.Contracts.Wire.PublicBoardView {
+                    Phase = Mahjong.Contracts.Wire.GamePhase.Discard, CurrentSeat = caller, DealerSeat = 0, WallRemaining = 50 }, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() },
+                PrivateView = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0, Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 } } };
+            for (int s = 0; s < 4; s++) { before.PublicView.Board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = s == caller ? 11u : 13u }); before.PublicView.Board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); }
+            before.PrivateView.ClosedTiles.Add(new uint[] { 0, 4, 8, 12, 24, 28, 32, 36, 40, 44, 48, 52, 56 });
+            int source = (caller + 2) % 4;
+            before.PublicView.Board.Players[caller].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = source, CalledTileId = 16, TileIds = { 16, 17, 18 } });
+            if (mode == 1) before.PublicView.Board.DoraIndicators.Add(100);
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, before, null, null, null, null, isFullBaseline: true));
+            yield return null;
+            var after = before.Clone(); after.StateVersion = 2; after.EventSeq = 2; after.Cursor.StreamVersion = 2; after.Cursor.ProjectionSeq = 2;
+            after.PublicView.Board.Players[caller].HandCount = 10;
+            after.PublicView.Board.Players[caller].Melds[0] = new Mahjong.Contracts.Wire.MeldView {
+                Type = Mahjong.Contracts.Wire.MeldType.AddedKan, FromSeat = source, CalledTileId = 16, TileIds = { 16, 17, 18, 19 } };
+            var meld = new Mahjong.Contracts.MeldView(ProtocolMeldType.AddedKan, new uint[] { 16, 17, 18, 19 }, 16, source);
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var eventCtor = typeof(TableVisibleEvent).GetConstructors(flags).Single();
+            var kan = (TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 2ul, 2ul, mode == 1 ? 1u : 0u, ProtocolEventVisibility.Public, -1,
+                ProjectedEventPayload.KanDeclared(1, caller, meld, ProtocolMeldType.AddedKan) });
+            var events = new List<TableVisibleEvent>();
+            if (mode == 1)
+            {
+                after.PublicView.Board.DoraIndicators.Add(104);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 2ul, 2ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.DoraRevealed(1, 104, false, false) }));
+            }
+            events.Add(kan);
+            if (mode == 2)
+            {
+                after.StateVersion = 3; after.EventSeq = 3;
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 3ul, 3ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.KanDeclared(1, caller, meld, ProtocolMeldType.AddedKan) }));
+            }
+            var batchCtor = typeof(TableVisibleEventBatch).GetConstructors(flags).Single(c => c.GetParameters().Length == 7);
+            var batch = (TableVisibleEventBatch)batchCtor.Invoke(new object[] { binding,
+                new StreamCursor(new StreamVersion(2), new ProjectionSeq(2)), false, mode == 2 ? 3ul : 2ul, mode == 2 ? 3ul : 2ul, "round-opp-added", events });
+            var update = new SessionViewState(1, TableConnectionState.Ready, binding, after, null, null, null, null, visibleEventBatch: batch);
+            var view = presenter.V3TableView!; int relative = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, caller);
+            var trace = new List<(ulong seq, uint ordinal, int seat, string phase)>();
+            view.PublicCallDiagnostic += (seq, ordinal, seat, phase, reason, frame) => trace.Add((seq, ordinal, seat, phase));
+            if (mode == 3) view.SetMotionMode(V3MotionMode.Off);
+            coordinator.Publish(update);
+            uint ordinal = mode == 1 ? 1u : 0u;
+            if (mode == 2)
+            {
+                Assert.IsFalse(trace.Any(t => t.seat == relative && (t.phase == "planned" || t.phase == "started" || t.phase == "declaration-started")));
+                Assert.IsFalse(view.HasActiveMotion); yield break;
+            }
+            Assert.AreEqual(1, trace.Count(t => t.seq == 2 && t.ordinal == ordinal && t.seat == relative && t.phase == "planned"));
+            if (mode == 3)
+            {
+                Assert.AreEqual(1, trace.Count(t => t.seq == 2 && t.ordinal == ordinal && t.seat == relative && t.phase == "rejected"));
+                Assert.IsFalse(trace.Any(t => t.seq == 2 && t.seat == relative && (t.phase == "queued" || t.phase == "started")));
+                yield break;
+            }
+            if (mode == 1)
+            {
+                Assert.AreEqual(1, trace.Count(t => t.seq == 2 && t.ordinal == ordinal && t.seat == relative && t.phase == "queued"));
+                Assert.IsFalse(trace.Any(t => t.seq == 2 && t.ordinal == ordinal && t.seat == relative && t.phase == "started"));
+                coordinator.Publish(update);
+                Assert.AreEqual(1, trace.Count(t => t.seq == 2 && t.ordinal == ordinal && t.seat == relative && t.phase == "planned"));
+                yield return new WaitForSecondsRealtime(.19f);
+            }
+            var tracks = Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion).Where(p => p.TileId == 19).ToArray();
+            Assert.AreEqual(1, tracks.Length); Assert.AreEqual(relative, tracks[0].ScreenSeat);
+            Assert.AreEqual(3, tracks[0].MeldSlot);
+            Assert.IsTrue(view.Graphic.TryAddedKanFace(relative, 0, out var target));
+            Assert.AreEqual(target.A.X, tracks[0].End.A.X, .001f); Assert.AreEqual(target.A.Y, tracks[0].End.A.Y, .001f);
+            var hideGroup = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
+            var hideAdded = typeof(V3TableGraphic).GetMethod("IsAddedTileHidden", flags)!;
+            Assert.IsFalse((bool)hideGroup.Invoke(view.Graphic, new object[] { relative, 0 })!, "The original pon remains visible.");
+            Assert.IsTrue((bool)hideAdded.Invoke(view.Graphic, new object[] { relative, 0 })!);
+            Canvas.ForceUpdateCanvases();
+            var moving = (V3TableGraphic)typeof(V3TableView).GetField("_motionGraphic", flags)!.GetValue(view)!;
+            Assert.AreEqual(1, moving.LastMotionTileCount);
+            int started = view.MotionStartedCount; coordinator.Publish(update); Assert.AreEqual(started, view.MotionStartedCount);
+            yield return new WaitForSecondsRealtime(.25f);
+            Assert.IsFalse((bool)hideAdded.Invoke(view.Graphic, new object[] { relative, 0 })!);
+            foreach (string phase in new[] { "planned", "started", "first-mesh", "completed", "declaration-started" })
+                Assert.AreEqual(1, trace.Count(t => t.seq == 2 && t.ordinal == ordinal && t.seat == relative && t.phase == phase), phase);
+        }
+
         [UnityTest]
-        public IEnumerator PresenterAddedKanKeepsPonAndConsumesIndependentDoraFact()
+        public IEnumerator PresenterAddedKanKeepsPonAndConsumesIndependentDoraFact() => RunPresenterAddedKan(0);
+
+        [UnityTest]
+        public IEnumerator PresenterDecisionWhileDoraAndKanWaitPreemptsWithoutReplay() => RunPresenterAddedKan(1);
+
+        [UnityTest]
+        public IEnumerator PresenterRevocationWhileDoraAndKanWaitClearsWithoutReplay() => RunPresenterAddedKan(2);
+
+        [UnityTest]
+        public IEnumerator PresenterPauseWhileDoraAndKanWaitClearsWithoutReplay() => RunPresenterAddedKan(3);
+
+        private static IEnumerator RunPresenterAddedKan(int preempt)
         {
             string root = NewShortRoot("motion-added");
             LocalLiteRunContext.ResetForTest();
@@ -499,7 +638,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
                 pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
             ExceptionDispatchInfo? failure = null;
-            IEnumerator body = PresenterAddedKanBody(app);
+            IEnumerator body = PresenterAddedKanBody(app, preempt);
             while (true)
             {
                 object? current;
@@ -510,7 +649,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             yield return CleanupApp(app, "V3_ADDED_KAN_END"); failure?.Throw();
         }
 
-        private static IEnumerator PresenterAddedKanBody(AppRoot app)
+        private static IEnumerator PresenterAddedKanBody(AppRoot app, int preempt)
         {
             Task<bool> task = app.Router.LoadAsync(SceneId.Table);
             yield return WaitTask(task, 30f); Assert.IsTrue(task.Result); yield return null;
@@ -555,10 +694,9 @@ namespace Mahjong.Unity.Tests.PlayMode
             coordinator.Publish(update);
             var view = presenter.V3TableView!;
             Assert.IsTrue(view.CurrentState!.Public[0].Groups[0].Added);
-            Assert.IsTrue(Enumerable.Range(0, view.ActiveMotionCount).Any(i => view.GetActiveMotion(i).TileId == 19 &&
-                view.GetActiveMotion(i).MeldSlot == 3 && view.GetActiveMotion(i).EndFace == 34));
-            Assert.AreEqual(1, Enumerable.Range(0, view.ActiveMotionCount).Count(i => view.GetActiveMotion(i).TileId == 64 && view.GetActiveMotion(i).Kind == V3MotionKind.RinshanDraw),
-                "The same committed command must schedule its unique private replacement draw alongside the added Kan.");
+            Assert.AreEqual(0, view.ActiveMotionCount, "The earlier confirmed dora must finish before the queued kan.");
+            var hideAdded = typeof(V3TableGraphic).GetMethod("IsAddedTileHidden", flags)!;
+            Assert.IsTrue((bool)hideAdded.Invoke(view.Graphic, new object[] { 0, 0 })!, "The queued fourth tile must not flash in its final position.");
             var hint = view.transform.Find("V3ConfirmedCallHint").GetComponent<TextMeshProUGUI>();
             Assert.IsTrue(hint.gameObject.activeSelf); Assert.AreEqual("杠", hint.text); Assert.IsFalse(hint.raycastTarget);
             var flip = typeof(V3TableGraphic).GetField("DoraFlipIndex", flags)!;
@@ -567,8 +705,37 @@ namespace Mahjong.Unity.Tests.PlayMode
             long started = (long)start.GetValue(view.Graphic)!;
             coordinator.Publish(update);
             Assert.AreEqual(started, (long)start.GetValue(view.Graphic)!, "A repeated batch must not replay dora.");
-            yield return new WaitForSecondsRealtime(.30f);
+            if (preempt != 0)
+            {
+                Assert.IsTrue(view.HasMotionToSettle);
+                Assert.AreEqual(0, view.ActiveMotionCount, "This must exercise the waiting-only state.");
+                var next = after.Clone(); next.StateVersion = 3; next.Cursor.StreamVersion = 3; next.Cursor.ProjectionSeq = 3;
+                if (preempt == 1)
+                {
+                    next.PrivateView.Decision = new Mahjong.Contracts.Wire.DecisionView { DecisionId = "during-dora", ControlEpoch = 1, DeadlineRemainingMs = 4000 };
+                    next.PrivateView.Decision.Actions.Add(new Mahjong.Contracts.Wire.LegalActionView { ActionType = (uint)ProtocolActionType.DiscardTile, OptionId = "discard", TileIds = { 0u } });
+                }
+                else if (preempt == 2) next.PrivateView = null;
+                else { next.PublicView.Paused = true; next.PublicView.Board.Paused = true; }
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, next, null, null, null, null));
+                Assert.IsFalse(view.HasMotionToSettle, "Decision or revocation must settle pending visuals immediately.");
+                Assert.IsFalse((bool)hideAdded.Invoke(view.Graphic, new object[] { 0, 0 })!);
+                if (preempt == 1) Assert.IsTrue(view.GetOwnSlotButton(0)!.interactable, "The real decision is immediately usable.");
+                else if (preempt == 2) Assert.IsFalse(view.CurrentState!.IsPrivateAuthorized);
+                int oldStarts = view.MotionStartedCount;
+                yield return new WaitForSecondsRealtime(.45f);
+                Assert.AreEqual(oldStarts, view.MotionStartedCount, "A cancelled queued kan must not revive after the flip duration.");
+                Assert.IsFalse(view.HasMotionToSettle);
+                yield break;
+            }
+            yield return new WaitForSecondsRealtime(.19f);
             Assert.AreEqual(-1, flip.GetValue(view.Graphic));
+            Assert.IsTrue(Enumerable.Range(0, view.ActiveMotionCount).Any(i => view.GetActiveMotion(i).TileId == 19 &&
+                view.GetActiveMotion(i).MeldSlot == 3 && view.GetActiveMotion(i).EndFace == 34), "The added kan begins after the reveal.");
+            Assert.AreEqual(0, Enumerable.Range(0, view.ActiveMotionCount).Count(i => view.GetActiveMotion(i).TileId == 64), "The replacement must wait for the kan.");
+            yield return new WaitForSecondsRealtime(.20f);
+            Assert.AreEqual(1, Enumerable.Range(0, view.ActiveMotionCount).Count(i => view.GetActiveMotion(i).TileId == 64 && view.GetActiveMotion(i).Kind == V3MotionKind.RinshanDraw),
+                "The confirmed private replacement follows the added kan exactly once.");
             Assert.AreEqual(2, view.CurrentState!.DoraIndicators.Count);
             var won = after.Clone(); won.StateVersion = 3; won.EventSeq = 5;
             won.Cursor.StreamVersion = 3; won.Cursor.ProjectionSeq = 3; won.PublicView.Board.Phase = Mahjong.Contracts.Wire.GamePhase.RoundEnd;
@@ -677,6 +844,547 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.AreEqual(0, Enumerable.Range(0, view.ActiveMotionCount).Count(i => view.GetActiveMotion(i).Kind == V3MotionKind.Chi));
             Assert.AreEqual(11, view.CurrentState!.Hand.Count); Assert.AreEqual(-1, view.CurrentState.Drawn);
             coordinator.Publish(update); Assert.AreEqual(started, view.MotionStartedCount, "A late repeated projection must not restart the call.");
+        }
+
+        [UnityTest] public IEnumerator OpponentChiSeat1WithoutRiver() => RunOpponentCallWithoutRiver(1, 0);
+        [UnityTest] public IEnumerator OpponentChiSeat2WithoutRiver() => RunOpponentCallWithoutRiver(2, 0);
+        [UnityTest] public IEnumerator OpponentChiSeat3WithoutRiver() => RunOpponentCallWithoutRiver(3, 0);
+        [UnityTest] public IEnumerator OpponentPonSeat1WithoutRiver() => RunOpponentCallWithoutRiver(1, 1);
+        [UnityTest] public IEnumerator OpponentPonSeat2WithoutRiver() => RunOpponentCallWithoutRiver(2, 1);
+        [UnityTest] public IEnumerator OpponentPonSeat3WithoutRiver() => RunOpponentCallWithoutRiver(3, 1);
+        [UnityTest] public IEnumerator OpponentOpenKanSeat1WithoutRiver() => RunOpponentCallWithoutRiver(1, 2);
+        [UnityTest] public IEnumerator OpponentOpenKanSeat2WithoutRiver() => RunOpponentCallWithoutRiver(2, 2);
+        [UnityTest] public IEnumerator OpponentOpenKanSeat3WithoutRiver() => RunOpponentCallWithoutRiver(3, 2);
+        [UnityTest] public IEnumerator OpponentCallRejectsMismatchedSource() => RunOpponentCallWithoutRiver(1, 0, true);
+        [UnityTest] public IEnumerator TwoConfirmedOpponentCallsInOneBatchBothAnimate() => RunOpponentCallWithoutRiver(1, 0, false, true);
+        [UnityTest] public IEnumerator TwoConfirmedCallsBySameOpponentBothAnimate() => RunOpponentCallWithoutRiver(1, 0, false, true, true);
+        [UnityTest] public IEnumerator TwoConfirmedCallsWithDistinctOrdinalsBothAnimate() => RunOpponentCallWithoutRiver(1, 0, false, true, false, true);
+        [UnityTest] public IEnumerator OpponentRedactedClosedKanSeat1UsesOnlyBacks() => RunOpponentCallWithoutRiver(1, 3);
+        [UnityTest] public IEnumerator OpponentRedactedClosedKanSeat2UsesOnlyBacks() => RunOpponentCallWithoutRiver(2, 3);
+        [UnityTest] public IEnumerator OpponentRedactedClosedKanSeat3UsesOnlyBacks() => RunOpponentCallWithoutRiver(3, 3);
+        [UnityTest] public IEnumerator OpponentRedactedClosedKanStopsOnRevocation() => RunOpponentCallWithoutRiver(1, 3, revoke: true);
+        [UnityTest] public IEnumerator QueuedOpponentCallStopsOnRevocation() => RunOpponentCallWithoutRiver(1, 0, twoCalls: true, revoke: true);
+        [UnityTest] public IEnumerator OpponentCallAfterExistingConcealedMeldAnimates() => RunOpponentCallWithoutRiver(1, 0, existingClosed: true);
+        [UnityTest] public IEnumerator OpponentChiThenDiscardInOneBatchAnimatesInOrder() => RunOpponentCallWithoutRiver(1, 0, laterDiscard: true);
+        [UnityTest] public IEnumerator RejectedQueuedCallDoesNotDropLaterIndependentCall() => RunOpponentCallWithoutRiver(1, 0, twoCalls: true, rejectQueued: true);
+        [UnityTest] public IEnumerator PublicCallAndRedactedKanInOneBatchBothAnimate() => RunOpponentCallWithoutRiver(1, 3, mixedClosed: true);
+        [UnityTest] public IEnumerator AmbiguousRedactedKanHasNeitherMotionNorDeclaration() => RunOpponentCallWithoutRiver(1, 3, ambiguousClosed: true);
+        [UnityTest] public IEnumerator AmbiguousPublicCallHasNeitherMotionNorDeclaration() => RunOpponentCallWithoutRiver(1, 0, ambiguousPublic: true);
+        [UnityTest] public IEnumerator OpponentCallDiscardThenOwnDrawInOneBatchAnimatesInOrder() => RunOpponentCallWithoutRiver(3, 0, laterDiscard: true, laterOwnDraw: true);
+
+        [UnityTest] public IEnumerator PresenterCallAddedKanDoraDiscardUsesConfirmedOrder() => RunOpponentCallWithoutRiver(1, 0, mixedTimeline: true);
+        [UnityTest] public IEnumerator PresenterQueuedDiscardClaimKeepsPriorMotionAndPose() => RunOpponentCallWithoutRiver(1, 0, laterDiscard: true, claimDiscard: true);
+        [UnityTest] public IEnumerator PresenterFlyingDiscardClaimContinuesFromCurrentPose() => RunOpponentCallWithoutRiver(1, 0, laterDiscard: true, claimDiscard: true, claimInFlight: true);
+        [UnityTest] public IEnumerator PresenterQueuedOwnDiscardClaimRetainsHandReorder() => RunOpponentCallWithoutRiver(1, 0, ownDiscardClaim: true);
+        [UnityTest] public IEnumerator PresenterFlyingOwnDiscardClaimRetainsCompanionsAndQueuedDora() => RunOpponentCallWithoutRiver(1, 0, ownDiscardClaim: true, claimInFlight: true);
+        [UnityTest] public IEnumerator PresenterTwoOpponentsClaimSameTileSuppressesBothDeclarations() => RunOpponentCallWithoutRiver(2, 0, claimConflict: 1);
+        [UnityTest] public IEnumerator PresenterOwnAndOpponentClaimSameTileSuppressesBothDeclarations() => RunOpponentCallWithoutRiver(2, 0, claimConflict: 2);
+
+        private static IEnumerator RunOpponentCallWithoutRiver(int caller, int kind, bool mismatchedSource = false, bool twoCalls = false, bool sameSeat = false, bool sameSequence = false, bool revoke = false, bool existingClosed = false, bool laterDiscard = false, bool rejectQueued = false, bool mixedClosed = false, bool ambiguousClosed = false, bool ambiguousPublic = false, bool laterOwnDraw = false, bool mixedTimeline = false, bool claimDiscard = false, bool claimInFlight = false, bool ownDiscardClaim = false, int claimConflict = 0)
+        {
+            string root = NewShortRoot("motion-opponent-chi");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "motion-opponent-chi");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig { localLiteMode = true, localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000, closeTimeoutMs = 5000, cancelObservationMs = 50 }, null, root);
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = OpponentCallWithoutRiverBody(app, caller, kind, mismatchedSource, twoCalls, sameSeat, sameSequence, revoke, existingClosed, laterDiscard, rejectQueued, mixedClosed, ambiguousClosed, ambiguousPublic, laterOwnDraw, mixedTimeline, claimDiscard, claimInFlight, ownDiscardClaim, claimConflict);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "V3_CHI_MOTION_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator OpponentCallWithoutRiverBody(AppRoot app, int caller, int kind, bool mismatchedSource, bool twoCalls, bool sameSeat, bool sameSequence, bool revoke, bool existingClosed, bool laterDiscard, bool rejectQueued, bool mixedClosed, bool ambiguousClosed, bool ambiguousPublic, bool laterOwnDraw, bool mixedTimeline, bool claimDiscard, bool claimInFlight, bool ownDiscardClaim, int claimConflict)
+        {
+            Task<bool> task = app.Router.LoadAsync(SceneId.Table);
+            yield return WaitTask(task, 30f); Assert.IsTrue(task.Result); yield return null;
+            var presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>()!;
+            var coordinator = new TestCoordinatorView();
+            presenter.ConfigureLocalLitePresentation(true);
+            presenter.Bind(new ConfigurableCommandSink(), app.Router, coordinator);
+            presenter.SetUseV3Table(true);
+            presenter.ClearSmokeFocusSuspensionForInputOverride();
+            var binding = new TableSessionBinding(new SessionId("s-chi"), new RoomId("room-chi"), "t-chi", ProtocolRole.Player, 0,
+                new ConnectionEpoch(1), new OwnerEpoch(1), new BindingEpoch(1),
+                new RequestScope(new RequestScopeId("sc-chi"), "p0", ProtocolRole.Player, new RoomId("room-chi"), 1000, 2000),
+                new StreamBaseline(new StateVersion(1), new EventSeq(1), new StreamCursor(new StreamVersion(1), new ProjectionSeq(1))));
+            var before = new Mahjong.Contracts.Wire.PlayerSnapshot { SessionId = "s-chi", RoundId = "r-chi", StateVersion = 1, EventSeq = 1,
+                Cursor = new Mahjong.Contracts.Wire.StreamCursor { StreamVersion = 1, ProjectionSeq = 1 },
+                PublicView = new Mahjong.Contracts.Wire.PublicMatchView { Board = new Mahjong.Contracts.Wire.PublicBoardView {
+                    Phase = Mahjong.Contracts.Wire.GamePhase.Discard, CurrentSeat = 3, DealerSeat = 0, WallRemaining = 60 }, Session = new Mahjong.Contracts.Wire.PublicSessionSummary() },
+                PrivateView = new Mahjong.Contracts.Wire.PlayerPrivateView { Seat = 0, Control = new Mahjong.Contracts.Wire.PlayerControlView { ControlEpoch = 1, ControlVersion = 1 } } };
+            for (int s = 0; s < 4; s++) { before.PublicView.Board.Players.Add(new Mahjong.Contracts.Wire.PlayerPublicView { Seat = s, HandCount = 13 }); before.PublicView.Board.Scores.Add(new Mahjong.Contracts.Wire.ScoreView { Seat = s, Score = 25000 }); }
+            if (existingClosed)
+            {
+                before.PublicView.Board.Players[caller].HandCount = 10;
+                before.PublicView.Board.Players[caller].ConcealedMelds.Add(new Mahjong.Contracts.Wire.ConcealedMeldView { Type = Mahjong.Contracts.Wire.MeldType.ClosedKan, TileCount = 4, FromSeat = -1 });
+            }
+            if (mixedTimeline)
+            {
+                before.PublicView.Board.DoraIndicators.Add(100);
+                before.PublicView.Board.Players[2].HandCount = 11;
+                before.PublicView.Board.Players[2].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = 0, CalledTileId = 80, TileIds = { 80, 81, 82 } });
+            }
+            if (ownDiscardClaim)
+            {
+                before.PrivateView.DrawnTileId = 64;
+                before.PublicView.Board.Players[0].HandCount = 14;
+                before.PublicView.Board.DoraIndicators.Add(100);
+            }
+            before.PrivateView.ClosedTiles.Add(new uint[] { 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60 });
+            if (claimConflict != 0) before.PublicView.Board.Players[1].Discards.Add(new Mahjong.Contracts.Wire.DiscardView { TileId = 4, TurnNumber = 1 });
+            if (claimConflict == 2) { before.PrivateView.ClosedTiles[0] = 5; before.PrivateView.ClosedTiles[1] = 6; }
+            coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, before, null, null, null, null, isFullBaseline: true));
+            yield return null;
+            var after = before.Clone(); after.StateVersion = 2; after.EventSeq = 2; after.Cursor.StreamVersion = 2; after.Cursor.ProjectionSeq = 2;
+            int source = (caller + 3) % 4;
+            var tileIds = kind == 0 ? new uint[] { 0, 4, 8 } : kind == 1 ? new uint[] { 4, 5, 6 } : kind == 2 ? new uint[] { 4, 5, 6, 7 } : Array.Empty<uint>();
+            var wireKind = kind == 0 ? Mahjong.Contracts.Wire.MeldType.Chi : kind == 1 ? Mahjong.Contracts.Wire.MeldType.Pon : Mahjong.Contracts.Wire.MeldType.OpenKan;
+            var protocolKind = kind == 0 ? ProtocolMeldType.Chi : kind == 1 ? ProtocolMeldType.Pon : kind == 2 ? ProtocolMeldType.OpenKan : ProtocolMeldType.ClosedKan;
+            after.PublicView.Board.CurrentSeat = caller;
+            after.PublicView.Board.Players[caller].HandCount = existingClosed ? 8u : kind == 2 ? 10u : 11u;
+            var wireMeld = new Mahjong.Contracts.Wire.MeldView { Type = wireKind, FromSeat = source, CalledTileId = 4 };
+            if (kind == 3)
+                after.PublicView.Board.Players[caller].ConcealedMelds.Add(new Mahjong.Contracts.Wire.ConcealedMeldView { Type = Mahjong.Contracts.Wire.MeldType.ClosedKan, TileCount = 4, FromSeat = -1 });
+            else { wireMeld.TileIds.Add(tileIds); after.PublicView.Board.Players[caller].Melds.Add(wireMeld); }
+            var meld = kind == 3 ? null : new Mahjong.Contracts.MeldView(protocolKind, tileIds, 4, source);
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var eventCtor = typeof(TableVisibleEvent).GetConstructors(flags).Single();
+            var payload = kind == 0 ? ProjectedEventPayload.ChiDeclared(1, caller, meld, mismatchedSource ? (source + 2) % 4 : source) :
+                kind == 1 ? ProjectedEventPayload.PonDeclared(1, caller, meld!, source) :
+                ProjectedEventPayload.KanDeclared(1, caller, meld, protocolKind);
+            var ev = (TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 2ul, 2ul, mixedClosed ? 1u : 0u, ProtocolEventVisibility.Public, -1, payload });
+            var events = new List<TableVisibleEvent>();
+            if (mixedClosed)
+            {
+                after.PublicView.Board.Players[caller].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Chi, FromSeat = source, CalledTileId = 4, TileIds = { 0, 4, 8 } });
+                var exposed = new Mahjong.Contracts.MeldView(ProtocolMeldType.Chi, new uint[] { 0, 4, 8 }, 4, source);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 2ul, 2ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.ChiDeclared(1, caller, exposed, source) }));
+            }
+            events.Add(ev);
+            if (claimConflict != 0)
+            {
+                after.StateVersion = 4; after.EventSeq = 4;
+                after.PublicView.Board.Players[1].Discards.Clear();
+                int secondCaller = claimConflict == 2 ? 0 : 3;
+                after.PublicView.Board.Players[secondCaller].HandCount = 11;
+                after.PublicView.Board.Players[secondCaller].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = 1, CalledTileId = 4, TileIds = { 4, 5, 6 } });
+                if (claimConflict == 2) { after.PrivateView.ClosedTiles.Remove(5); after.PrivateView.ClosedTiles.Remove(6); }
+                var competing = new Mahjong.Contracts.MeldView(ProtocolMeldType.Pon, new uint[] { 4, 5, 6 }, 4, 1);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 3ul, 3ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.PonDeclared(2, secondCaller, competing, 1) }));
+                int independentCaller = claimConflict == 2 ? 3 : 1;
+                after.PublicView.Board.Players[independentCaller].HandCount = 11;
+                after.PublicView.Board.Players[independentCaller].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = 2, CalledTileId = 80, TileIds = { 80, 81, 82 } });
+                var independent = new Mahjong.Contracts.MeldView(ProtocolMeldType.Pon, new uint[] { 80, 81, 82 }, 80, 2);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 4ul, 4ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.PonDeclared(3, independentCaller, independent, 2) }));
+            }
+            if (ownDiscardClaim)
+            {
+                after.StateVersion = 3; after.EventSeq = 3;
+                after.PrivateView.ClosedTiles.Remove(12);
+                after.PublicView.Board.Players[0].HandCount = 13;
+                after.PublicView.Board.Players[0].Discards.Add(new Mahjong.Contracts.Wire.DiscardView { TileId = 12, TurnNumber = 2 });
+                after.PublicView.Board.DoraIndicators.Add(104);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 2ul, 2ul, 1u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.TileDiscarded(2, 0, 12, false, false) }));
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 3ul, 3ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.DoraRevealed(2, 104, false, false) }));
+            }
+            if (ambiguousClosed)
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 2ul, 2ul, 1u, ProtocolEventVisibility.Public, -1, payload }));
+            if (ambiguousPublic)
+            {
+                after.StateVersion = 3; after.EventSeq = 3;
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 3ul, 3ul, 0u, ProtocolEventVisibility.Public, -1, payload }));
+            }
+            if (laterDiscard)
+            {
+                after.PublicView.Board.Players[caller].HandCount = 10;
+                after.PublicView.Board.Players[caller].Discards.Add(new Mahjong.Contracts.Wire.DiscardView { TileId = 68, TurnNumber = 2 });
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, laterOwnDraw ? 3ul : 2ul, laterOwnDraw ? 3ul : 2ul, laterOwnDraw ? 0u : 1u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.TileDiscarded(2, caller, 68, false, false) }));
+            }
+            if (laterOwnDraw)
+            {
+                after.PrivateView.DrawnTileId = 72;
+                after.PublicView.Board.Players[0].HandCount = 14;
+                after.PublicView.Board.CurrentSeat = 0;
+                after.StateVersion = 4; after.EventSeq = 4;
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 4ul, 4ul, 0u, ProtocolEventVisibility.Private, 0,
+                    ProjectedEventPayload.TileDrawn(2, 0, 72, 39) }));
+            }
+            if (mixedTimeline)
+            {
+                after.StateVersion = 5; after.EventSeq = 5;
+                after.PublicView.Board.Players[2].Melds[0] = new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.AddedKan, FromSeat = 0, CalledTileId = 80, TileIds = { 80, 81, 82, 83 } };
+                after.PublicView.Board.Players[2].HandCount = 10;
+                after.PublicView.Board.Players[2].Discards.Add(new Mahjong.Contracts.Wire.DiscardView { TileId = 84, TurnNumber = 3 });
+                after.PublicView.Board.DoraIndicators.Add(104);
+                var upgraded = new Mahjong.Contracts.MeldView(ProtocolMeldType.AddedKan, new uint[] { 80, 81, 82, 83 }, 80, 0);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 3ul, 3ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.KanDeclared(2, 2, upgraded, ProtocolMeldType.AddedKan) }));
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 4ul, 4ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.DoraRevealed(2, 104, false, false) }));
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 5ul, 5ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.TileDiscarded(3, 2, 84, false, false) }));
+            }
+            if (twoCalls)
+            {
+                after.StateVersion = sameSequence ? 2ul : 3ul; after.EventSeq = sameSequence ? 2ul : 3ul;
+                int secondCaller = sameSeat ? caller : 2, secondSource = sameSeat ? 3 : 1;
+                after.PublicView.Board.Players[secondCaller].HandCount = sameSeat ? 9u : 11u;
+                after.PublicView.Board.Players[secondCaller].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = secondSource, CalledTileId = 64, TileIds = { 64, 65, 66 } });
+                var second = new Mahjong.Contracts.MeldView(ProtocolMeldType.Pon, new uint[] { 64, 65, 66 }, 64, secondSource);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, sameSequence ? 2ul : 3ul, sameSequence ? 2ul : 3ul, sameSequence ? 1u : 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.PonDeclared(2, secondCaller, second, secondSource) }));
+            }
+            if (rejectQueued)
+            {
+                after.StateVersion = 4; after.EventSeq = 4;
+                after.PublicView.Board.Players[3].HandCount = 11;
+                after.PublicView.Board.Players[3].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = 2, CalledTileId = 80, TileIds = { 80, 81, 82 } });
+                var third = new Mahjong.Contracts.MeldView(ProtocolMeldType.Pon, new uint[] { 80, 81, 82 }, 80, 2);
+                events.Add((TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 4ul, 4ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.PonDeclared(3, 3, third, 2) }));
+            }
+            var batchCtor = typeof(TableVisibleEventBatch).GetConstructors(flags).Single(c => c.GetParameters().Length == 7);
+            var batch = (TableVisibleEventBatch)batchCtor.Invoke(new object[] { binding,
+                new StreamCursor(new StreamVersion(2), new ProjectionSeq(2)), false, mixedTimeline ? 5ul : claimConflict != 0 || rejectQueued || laterOwnDraw ? 4ul : ownDiscardClaim || ambiguousPublic || (twoCalls && !sameSequence) ? 3ul : 2ul, mixedTimeline ? 5ul : claimConflict != 0 || rejectQueued || laterOwnDraw ? 4ul : ownDiscardClaim || ambiguousPublic || (twoCalls && !sameSequence) ? 3ul : 2ul, "r-chi", events });
+            var update = new SessionViewState(1, TableConnectionState.Ready, binding, after, null, null, null, null, visibleEventBatch: batch);
+            var view = presenter.V3TableView!;
+            var trace = new List<(ulong seq, uint ordinal, int seat, string phase, string reason, int frame)>();
+            view.PublicCallDiagnostic += (seq, ordinal, seat, phase, reason, frame) => trace.Add((seq, ordinal, seat, phase, reason, frame));
+            coordinator.Publish(update);
+            if (claimConflict != 0)
+            {
+                Assert.IsFalse(trace.Any(t => (t.seq == 2 || t.seq == 3) && (t.phase == "started" || t.phase == "queued")), "Neither competing claim may move.");
+                Assert.IsTrue(trace.Any(t => t.seq == 4 && t.phase == "started"), "An independent confirmed claim remains playable.");
+                Assert.AreEqual(4ul, (ulong)typeof(V3TableView).GetField("_declarationSequence", flags)!.GetValue(view)!, "Only the independent declaration may be accepted.");
+                int independentSeat = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, claimConflict == 2 ? 3 : 1);
+                Assert.AreEqual(independentSeat, (int)typeof(V3TableView).GetField("_declarationSeat", flags)!.GetValue(view)!, "A rejected competing declaration must not occupy the active banner.");
+                Assert.AreEqual(0, ((System.Collections.ICollection)typeof(V3TableView).GetField("_pendingDeclarations", flags)!.GetValue(view)!).Count,
+                    "A rejected competing declaration must not remain queued.");
+                Assert.IsTrue(Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion).All(p => p.EventSeq == 4));
+                yield return new WaitForSecondsRealtime(.35f);
+                Assert.IsFalse(view.HasMotionToSettle);
+                yield break;
+            }
+            if (ownDiscardClaim)
+            {
+                var queueField = typeof(V3TableView).GetField("_pendingPublicCalls", flags)!;
+                var scheduler = (V3MotionScheduler)typeof(V3TableView).GetField("_motions", flags)!.GetValue(view)!;
+                if (claimInFlight) yield return new WaitForSecondsRealtime(.30f);
+                var priorCompanions = scheduler.Tracks.Where(t => t.Plan.Kind == V3MotionKind.HandReorder)
+                    .Select(t => (t.Plan.TileId, t.Plan.EventSeq, t.Plan.EventOrdinal)).ToArray();
+                if (claimInFlight) Assert.IsNotEmpty(priorCompanions, "The own-discard companions must be in flight before the claim.");
+                else Assert.IsTrue(((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>().Any(item =>
+                    (bool)item.GetType().GetField("OwnDiscard")!.GetValue(item)!), "The own discard must actually be queued.");
+                Assert.IsTrue(((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>().Any(item =>
+                    (bool)item.GetType().GetField("Dora")!.GetValue(item)!), "An unrelated later dora must already be waiting.");
+                var claimed = after.Clone(); claimed.StateVersion = 4; claimed.EventSeq = 4;
+                claimed.Cursor.StreamVersion = 4; claimed.Cursor.ProjectionSeq = 4;
+                claimed.PublicView.Board.Players[0].Discards.Clear();
+                claimed.PublicView.Board.Players[2].HandCount = 11;
+                claimed.PublicView.Board.Players[2].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = 0, CalledTileId = 12, TileIds = { 12, 13, 14 } });
+                var claimedMeld = new Mahjong.Contracts.MeldView(ProtocolMeldType.Pon, new uint[] { 12, 13, 14 }, 12, 0);
+                var claimEvent = (TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 4ul, 4ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.PonDeclared(3, 2, claimedMeld, 0) });
+                var claimBatch = (TableVisibleEventBatch)batchCtor.Invoke(new object[] { binding,
+                    new StreamCursor(new StreamVersion(4), new ProjectionSeq(4)), false, 4ul, 4ul, "r-chi", new List<TableVisibleEvent> { claimEvent } });
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, claimed, null, null, null, null, visibleEventBatch: claimBatch));
+                if (claimInFlight)
+                    CollectionAssert.AreEquivalent(priorCompanions, scheduler.Tracks.Where(t => t.Plan.Kind == V3MotionKind.HandReorder)
+                        .Select(t => (t.Plan.TileId, t.Plan.EventSeq, t.Plan.EventOrdinal)).ToArray(), "Claiming the discard must preserve every companion coordinate.");
+                else Assert.IsTrue(((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>().Any(item =>
+                    (bool)item.GetType().GetField("ConsumedOwnDiscard")!.GetValue(item)!), "The own hand still needs its queued reorder.");
+                Assert.IsTrue(((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>().Any(item =>
+                    (bool)item.GetType().GetField("Dora")!.GetValue(item)!), "The unrelated waiting event must survive.");
+                int dynamicOwners = scheduler.Tracks.Count(t => t.Plan.TileId == 12);
+                foreach (object item in ((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>())
+                    dynamicOwners += ((uint[])item.GetType().GetField("Tiles")!.GetValue(item)!).Count(id => id == 12);
+                Assert.AreEqual(1, dynamicOwners, "The claimed entity has one dynamic owner while the call waits.");
+                int targetSeat = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, 2);
+                Assert.IsTrue((bool)typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!.Invoke(view.Graphic, new object[] { targetSeat, 0 })!,
+                    "The final meld must not duplicate the waiting tile.");
+                Assert.IsFalse(trace.Any(t => t.phase == "interrupted" && t.reason != "claimed-by-public-call"));
+                var moving = (V3TableGraphic)typeof(V3TableView).GetField("_motionGraphic", flags)!.GetValue(view)!;
+                for (int frame = 0; frame < 6; frame++)
+                {
+                    yield return new WaitForEndOfFrame();
+                    int owned = scheduler.Tracks.Count(t => t.Plan.TileId == 12);
+                    foreach (object item in ((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>())
+                        owned += ((uint[])item.GetType().GetField("Tiles")!.GetValue(item)!).Count(id => id == 12);
+                    bool targetHidden = (bool)typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!.Invoke(view.Graphic, new object[] { targetSeat, 0 })!;
+                    if (!targetHidden) owned++;
+                    Assert.AreEqual(1, owned, "The claimed tile has exactly one owner on each rendered frame.");
+                    if (targetHidden) Assert.Greater(moving.LastMotionTileCount, 0, "A hidden static tile needs a visible motion mesh.");
+                }
+                yield return new WaitForSecondsRealtime(.9f);
+                Assert.IsTrue(trace.Any(t => t.seq == 3 && t.phase == "completed"));
+                Assert.IsTrue(trace.Any(t => t.seq == 4 && t.phase == "completed"));
+                Assert.IsFalse(view.HasMotionToSettle);
+                yield break;
+            }
+            if (claimDiscard)
+            {
+                var queueField = typeof(V3TableView).GetField("_pendingPublicCalls", flags)!;
+                if (claimInFlight) yield return new WaitForSecondsRealtime(.30f);
+                else Assert.IsTrue(view.HasActiveMotion, "The earlier call must still be playing.");
+                var queued = ((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>().ToArray();
+                V3MotionPose displayed;
+                if (claimInFlight)
+                {
+                    yield return new WaitForEndOfFrame();
+                    Assert.IsTrue(view.TryCaptureCalledRiver(68, PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, caller), 0, out displayed, out _));
+                    // Model a delayed main-thread update after the last rendered frame.
+                    System.Threading.Thread.Sleep(67);
+                }
+                else
+                {
+                    var pendingDiscard = queued.Single(item => (bool)item.GetType().GetField("Discard")!.GetValue(item)!);
+                    displayed = ((V3MotionPose[])pendingDiscard.GetType().GetField("Starts")!.GetValue(pendingDiscard)!)[0];
+                }
+                var claimed = after.Clone(); claimed.StateVersion = 3; claimed.EventSeq = 3;
+                claimed.Cursor.StreamVersion = 3; claimed.Cursor.ProjectionSeq = 3;
+                claimed.PublicView.Board.Players[1].Discards.Clear();
+                claimed.PublicView.Board.Players[2].HandCount = 11;
+                claimed.PublicView.Board.Players[2].Melds.Add(new Mahjong.Contracts.Wire.MeldView {
+                    Type = Mahjong.Contracts.Wire.MeldType.Pon, FromSeat = 1, CalledTileId = 68, TileIds = { 68, 69, 70 } });
+                var claimedMeld = new Mahjong.Contracts.MeldView(ProtocolMeldType.Pon, new uint[] { 68, 69, 70 }, 68, 1);
+                var claimEvent = (TableVisibleEvent)eventCtor.Invoke(new object[] { 1u, 3ul, 3ul, 0u, ProtocolEventVisibility.Public, -1,
+                    ProjectedEventPayload.PonDeclared(3, 2, claimedMeld, 1) });
+                var claimBatch = (TableVisibleEventBatch)batchCtor.Invoke(new object[] { binding,
+                    new StreamCursor(new StreamVersion(3), new ProjectionSeq(3)), false, 3ul, 3ul, "r-chi", new List<TableVisibleEvent> { claimEvent } });
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, claimed, null, null, null, null, visibleEventBatch: claimBatch));
+                var owners = new List<V3MotionPose>();
+                var activeScheduler = (V3MotionScheduler)typeof(V3TableView).GetField("_motions", flags)!.GetValue(view)!;
+                foreach (var track in activeScheduler.Tracks.Where(t => t.Plan.TileId == 68)) owners.Add(track.Sample((long)(Time.realtimeSinceStartupAsDouble * 1000.0)).Pose);
+                foreach (object item in ((System.Collections.IEnumerable)queueField.GetValue(view)!).Cast<object>())
+                {
+                    var ids = (uint[])item.GetType().GetField("Tiles")!.GetValue(item)!;
+                    var starts = (V3MotionPose[])item.GetType().GetField("Starts")!.GetValue(item)!;
+                    for (int i = 0; i < ids.Length; i++) if (ids[i] == 68) owners.Add(starts[i]);
+                }
+                Assert.AreEqual(1, owners.Count, "The claimed physical entity has exactly one dynamic owner.");
+                Assert.Less(Mathf.Abs(owners[0].A.X - displayed.A.X), 3f, "Handoff must continue from the displayed pose.");
+                Assert.Less(Mathf.Abs(owners[0].A.Y - displayed.A.Y), 3f);
+                if (!claimInFlight) Assert.IsTrue(trace.Any(t => t.seq == 2 && t.phase == "started") && view.HasActiveMotion,
+                    "The unrelated earlier call must survive handoff.");
+                yield return new WaitForSecondsRealtime(.65f);
+                Assert.IsTrue(trace.Any(t => t.seq == 3 && t.phase == "started"));
+                Assert.IsTrue(trace.Any(t => t.seq == 3 && t.phase == "completed"));
+                Assert.IsFalse(view.HasMotionToSettle);
+                yield break;
+            }
+            if (mixedTimeline)
+            {
+                var doraVisible = typeof(V3TableGraphic).GetMethod("DoraFaceVisible", flags)!;
+                var hiddenAdded = typeof(V3TableGraphic).GetMethod("IsAddedTileHidden", flags)!;
+                var hiddenRiver = typeof(V3TableGraphic).GetMethod("IsRiverSlotHidden", flags)!;
+                int relative = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, 2);
+                Assert.IsTrue(trace.Any(t => t.seq == 2 && t.phase == "started"));
+                Assert.IsTrue(trace.Any(t => t.seq == 3 && t.phase == "queued"));
+                Assert.IsTrue(trace.Any(t => t.seq == 4 && t.phase == "queued"));
+                Assert.IsTrue(trace.Any(t => t.seq == 5 && t.phase == "queued"));
+                Assert.IsTrue((bool)doraVisible.Invoke(view.Graphic, new object[] { 0 })!);
+                Assert.IsFalse((bool)doraVisible.Invoke(view.Graphic, new object[] { 1 })!);
+                Assert.IsTrue((bool)hiddenAdded.Invoke(view.Graphic, new object[] { relative, 0 })!);
+                Assert.IsTrue((bool)hiddenRiver.Invoke(view.Graphic, new object[] { relative, 0 })!);
+                coordinator.Publish(update);
+                yield return new WaitForSecondsRealtime(.26f);
+                Assert.IsTrue(trace.Any(t => t.seq == 3 && t.phase == "started"));
+                Assert.IsFalse(trace.Any(t => t.seq == 4 && t.phase == "started"));
+                Assert.IsFalse((bool)doraVisible.Invoke(view.Graphic, new object[] { 1 })!);
+                yield return new WaitForSecondsRealtime(.21f);
+                Assert.IsTrue(trace.Any(t => t.seq == 4 && t.phase == "started"));
+                Assert.IsFalse(trace.Any(t => t.seq == 5 && t.phase == "started"));
+                yield return new WaitForSecondsRealtime(.19f);
+                Assert.IsTrue(trace.Any(t => t.seq == 5 && t.phase == "started"));
+                Assert.IsTrue((bool)doraVisible.Invoke(view.Graphic, new object[] { 1 })!);
+                CollectionAssert.AreEqual(new ulong[] { 2, 3, 4, 5 }, trace.Where(t => t.phase == "started" && t.seq >= 2 && t.seq <= 5).Select(t => t.seq).ToArray());
+                yield return new WaitForSecondsRealtime(.25f);
+                Assert.IsFalse(view.HasMotionToSettle);
+                Assert.IsFalse((bool)hiddenAdded.Invoke(view.Graphic, new object[] { relative, 0 })!);
+                Assert.IsFalse((bool)hiddenRiver.Invoke(view.Graphic, new object[] { relative, 0 })!);
+                coordinator.Publish(update);
+                CollectionAssert.AreEqual(new ulong[] { 2, 3, 4, 5 }, trace.Where(t => t.phase == "started" && t.seq >= 2 && t.seq <= 5).Select(t => t.seq).ToArray());
+                yield break;
+            }
+            if (ambiguousPublic)
+            {
+                Assert.IsFalse(view.HasActiveMotion, "Distinct public facts cannot both own the same new group.");
+                var hint = (TMPro.TextMeshProUGUI)typeof(V3TableView).GetField("_callHint", flags)!.GetValue(view)!;
+                Assert.IsFalse(hint.gameObject.activeSelf, "An ambiguous public match must not announce a call.");
+                Assert.IsTrue(trace.Any(t => t.phase == "rejected" && t.reason == "ambiguous-target"));
+                yield break;
+            }
+            if (ambiguousClosed)
+            {
+                Assert.IsFalse(view.HasActiveMotion, "Two distinct redacted facts cannot identify one anonymous placeholder.");
+                var hint = (TMPro.TextMeshProUGUI)typeof(V3TableView).GetField("_callHint", flags)!.GetValue(view)!;
+                Assert.IsFalse(hint.gameObject.activeSelf, "The rejected match must not announce a kan.");
+                Assert.IsTrue(trace.Any(t => t.phase == "rejected" && t.reason == "ambiguous-redacted-placeholder"));
+                yield break;
+            }
+            if (mixedClosed)
+            {
+                int relative = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, caller);
+                var hide = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
+                Assert.IsTrue(trace.Any(t => t.seq == 2 && t.ordinal == 1 && t.phase == "queued"));
+                Assert.IsTrue((bool)hide.Invoke(view.Graphic, new object[] { relative, 1 })!);
+                Canvas.ForceUpdateCanvases();
+                var drawing = (V3TableGraphic)typeof(V3TableView).GetField("_motionGraphic", flags)!.GetValue(view)!;
+                Assert.AreEqual(7, drawing.LastMotionTileCount, "Three public tiles and four anonymous backs must each be drawn once.");
+                yield return new WaitForSecondsRealtime(.26f);
+                Canvas.ForceUpdateCanvases();
+                Assert.AreEqual(4, drawing.LastMotionTileCount);
+                Assert.IsTrue(trace.Any(t => t.seq == 2 && t.ordinal == 1 && t.phase == "first-mesh"));
+                yield return new WaitForSecondsRealtime(.35f);
+                Assert.IsFalse(view.HasActiveMotion);
+                Assert.IsFalse((bool)hide.Invoke(view.Graphic, new object[] { relative, 1 })!);
+                yield break;
+            }
+            if (revoke)
+            {
+                Assert.IsTrue(view.HasActiveMotion, "The test must first observe an active confirmed motion.");
+                var withdrawn = after.Clone(); withdrawn.StateVersion++; withdrawn.Cursor.StreamVersion++; withdrawn.Cursor.ProjectionSeq++;
+                withdrawn.PrivateView = null;
+                coordinator.Publish(new SessionViewState(1, TableConnectionState.Ready, binding, withdrawn, null, null, null, null));
+                Assert.IsFalse(view.HasActiveMotion, "Revocation must immediately cancel all active and queued visual state.");
+                Assert.IsFalse(view.CurrentState!.IsPrivateAuthorized);
+                Assert.IsTrue(trace.Any(t => t.phase == "interrupted" && t.reason == "authorization-lost"));
+                yield return null;
+                yield break;
+            }
+            if (kind == 3)
+            {
+                int screen = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, caller);
+                Assert.IsTrue(view.HasActiveMotion, "A confirmed redacted closed kan needs an anonymous transition.");
+                var group = view.CurrentState!.Public[screen].Groups.Single();
+                Assert.IsTrue(group.Values.All(v => v == -1) && group.TileIds.All(id => !id.HasValue));
+                var hide = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
+                Assert.IsTrue((bool)hide.Invoke(view.Graphic, new object[] { screen, 0 })!, "The static placeholder must stay hidden during gathering.");
+                Canvas.ForceUpdateCanvases();
+                var drawn = (V3TableGraphic)typeof(V3TableView).GetField("_motionGraphic", flags)!.GetValue(view)!;
+                Assert.AreEqual(4, drawn.LastMotionTileCount, "The motion mesh must contain four anonymous backs.");
+                Assert.IsTrue(trace.Any(t => t.phase == "first-mesh" && t.seq == 2 && t.ordinal == 0 && t.seat == screen));
+                int closedStarted = view.MotionStartedCount;
+                coordinator.Publish(update);
+                Assert.AreEqual(closedStarted, view.MotionStartedCount, "A repeated redacted fact must not replay.");
+                yield return new WaitForSecondsRealtime(.35f);
+                Assert.IsFalse(view.HasActiveMotion);
+                Assert.IsFalse((bool)hide.Invoke(view.Graphic, new object[] { screen, 0 })!);
+                Assert.IsTrue(trace.Any(t => t.phase == "completed" && t.seq == 2 && t.ordinal == 0 && t.seat == screen));
+                coordinator.Publish(update);
+                Assert.AreEqual(closedStarted, view.MotionStartedCount, "A late repeat must not replay the placeholder.");
+                yield break;
+            }
+            var motionKind = kind == 0 ? V3MotionKind.Chi : kind == 1 ? V3MotionKind.Pon : V3MotionKind.Kan;
+            var tracks = Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion)
+                .Where(p => p.Kind == motionKind).ToArray();
+            if (mismatchedSource)
+            {
+                Assert.AreEqual(0, tracks.Length, "Conflicting public source facts must not start a guessed trajectory.");
+                var hint = (TMPro.TextMeshProUGUI)typeof(V3TableView).GetField("_callHint", flags)!.GetValue(view)!;
+                Assert.IsFalse(hint.gameObject.activeSelf, "Conflicting public source facts must not announce a call either.");
+                Assert.IsTrue(trace.Any(t => t.phase == "rejected" && t.reason == "source-conflict"));
+                yield break;
+            }
+            Assert.AreEqual(tileIds.Length, tracks.Length, "Confirmed opponent call must animate when the source discard was not displayed separately.");
+            Assert.AreEqual(PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, caller), tracks.Select(p => p.ScreenSeat).Distinct().Single());
+            CollectionAssert.AreEquivalent(tileIds, tracks.Select(p => p.TileId).ToArray());
+            foreach (var track in tracks)
+            {
+                float dx = track.Start.A.X - track.End.A.X, dy = track.Start.A.Y - track.End.A.Y;
+                Assert.Greater(Mathf.Sqrt(dx * dx + dy * dy), 10f, "Every public tile needs a visible journey.");
+                Assert.IsTrue(track.Sample(track.DurationMilliseconds / 2).DynamicOwnsTile);
+                Assert.IsFalse(track.Sample(track.DurationMilliseconds).DynamicOwnsTile);
+            }
+            var hidden = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
+            Assert.IsTrue((bool)hidden.Invoke(view.Graphic, new object[] { tracks[0].ScreenSeat, 0 })!);
+            Canvas.ForceUpdateCanvases();
+            var motionGraphic = (V3TableGraphic)typeof(V3TableView).GetField("_motionGraphic", flags)!.GetValue(view)!;
+            Assert.AreEqual(tileIds.Length + (twoCalls ? 3 : 0) + (laterDiscard ? 1 : 0) + (rejectQueued ? 3 : 0), motionGraphic.LastMotionTileCount,
+                "The motion mesh must draw active and queued public tiles exactly once.");
+            Assert.IsTrue(trace.Any(t => t.phase == "first-mesh" && t.seq == 2 && t.ordinal == 0 && t.seat == tracks[0].ScreenSeat));
+            var callHint = (TMPro.TextMeshProUGUI)typeof(V3TableView).GetField("_callHint", flags)!.GetValue(view)!;
+            Assert.IsTrue(callHint.gameObject.activeSelf, "The confirmed call must display its declaration.");
+            if (laterDiscard)
+            {
+                var hiddenRiver = typeof(V3TableGraphic).GetMethod("IsRiverSlotHidden", flags)!;
+                int relative = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, caller);
+                Assert.IsTrue((bool)hiddenRiver.Invoke(view.Graphic, new object[] { relative, 0 })!,
+                    "The final river tile stays hidden while its confirmed discard is queued.");
+                int startsBeforeRepeat = view.MotionStartedCount;
+                coordinator.Publish(update);
+                Assert.AreEqual(startsBeforeRepeat, view.MotionStartedCount, "A repeated snapshot cannot replay or discard the pending action.");
+                Assert.IsTrue((bool)hiddenRiver.Invoke(view.Graphic, new object[] { relative, 0 })!);
+                yield return new WaitForSecondsRealtime(.26f);
+                var discardTracks = Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion)
+                    .Where(p => p.Kind == V3MotionKind.Discard && p.TileId == 68).ToArray();
+                Assert.AreEqual(1, discardTracks.Length, "A later confirmed discard in the same batch must follow the call.");
+                Assert.AreEqual(laterOwnDraw ? 3ul : 2ul, discardTracks[0].EventSeq);
+                Assert.AreEqual(laterOwnDraw ? 0u : 1u, discardTracks[0].EventOrdinal);
+                Assert.IsTrue((bool)hiddenRiver.Invoke(view.Graphic, new object[] { relative, 0 })!,
+                    "The moving discard owns the tile until landing.");
+                Canvas.ForceUpdateCanvases();
+                foreach (string phase in new[] { "planned", "queued", "started", "first-mesh" })
+                    Assert.AreEqual(1, trace.Count(t => t.seq == (laterOwnDraw ? 3ul : 2ul) && t.ordinal == (laterOwnDraw ? 0u : 1u) && t.phase == phase), phase);
+            }
+            if (laterOwnDraw)
+            {
+                var hideHand = typeof(V3TableGraphic).GetMethod("IsHandSlotHidden", flags)!;
+                Assert.IsTrue((bool)hideHand.Invoke(view.Graphic, new object[] { 13 })!, "The final drawn tile must stay hidden before its turn.");
+                Assert.IsFalse(Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion).Any(p => p.Kind == V3MotionKind.Draw));
+                yield return new WaitForSecondsRealtime(.20f);
+                var drawTracks = Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion)
+                    .Where(p => p.Kind == V3MotionKind.Draw && p.TileId == 72).ToArray();
+                Assert.AreEqual(1, drawTracks.Length, "The confirmed own draw follows the earlier discard.");
+                Assert.AreEqual(4ul, drawTracks[0].EventSeq); Assert.AreEqual(0u, drawTracks[0].EventOrdinal);
+            }
+            if (twoCalls)
+            {
+                int secondSeat = PlayerTableV3Mapper.MapAbsoluteSeatToRelative(0, sameSeat ? caller : 2);
+                Assert.IsTrue((bool)hidden.Invoke(view.Graphic, new object[] { secondSeat, sameSeat ? 1 : 0 })!, "A queued group must not flash before its flight.");
+                if (rejectQueued)
+                {
+                    var queue = (System.Collections.IEnumerable)typeof(V3TableView).GetField("_pendingPublicCalls", flags)!.GetValue(view)!;
+                    var firstPending = queue.Cast<object>().First();
+                    var faces = (int[])firstPending.GetType().GetField("Faces")!.GetValue(firstPending)!;
+                    faces[0] = -99; // Controlled rejection of this item, leaving the later public fact intact.
+                }
+                yield return new WaitForSecondsRealtime(.26f);
+                var secondTracks = Enumerable.Range(0, view.ActiveMotionCount).Select(view.GetActiveMotion)
+                    .Where(p => p.Kind == V3MotionKind.Pon).ToArray();
+                Assert.AreEqual(3, secondTracks.Length, "The next applicable confirmed call must begin after the first.");
+                Assert.IsTrue(secondTracks.All(p => p.EventSeq == (rejectQueued ? 4ul : sameSequence ? 2ul : 3ul) && p.EventOrdinal == (sameSequence ? 1u : 0u)));
+                if (rejectQueued) Assert.IsTrue(trace.Any(t => t.seq == 3 && t.phase == "rejected"));
+            }
+            int started = view.MotionStartedCount;
+            coordinator.Publish(update);
+            Assert.AreEqual(started, view.MotionStartedCount, "Repeated projections must not replay.");
+            yield return new WaitForSecondsRealtime(.35f);
+            Assert.IsFalse(view.HasActiveMotion);
+            Assert.IsTrue(trace.Any(t => t.phase == "completed" && t.seq == 2 && t.ordinal == 0 && t.seat == tracks[0].ScreenSeat));
+            if (laterDiscard) Assert.AreEqual(1, trace.Count(t => t.phase == "completed" && t.seq == (laterOwnDraw ? 3ul : 2ul) && t.ordinal == (laterOwnDraw ? 0u : 1u)));
         }
 
         [UnityTest]
@@ -958,7 +1666,24 @@ namespace Mahjong.Unity.Tests.PlayMode
             grid.FaceAtlas = Texture2D.whiteTexture;
             var mesh = new VertexHelper();
             typeof(V3WallGridGraphic).GetMethod("OnPopulateMesh", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(VertexHelper) }, null)!.Invoke(grid, new object[] { mesh });
-            Assert.AreEqual(28, mesh.currentVertCount, "The expired mark-only wall face must be a back, while the independently authorized face remains drawn.");
+            Rect uvExpired = V3FaceSheet.UV(22, state.Skin.face);
+            Rect uvIndependent = V3FaceSheet.UV(23, state.Skin.face);
+            int expiredFaceVerts = 0, independentFaceVerts = 0;
+            var vert = new UIVertex();
+            for (int v = 0; v < mesh.currentVertCount; v++)
+            {
+                mesh.PopulateUIVertex(ref vert, v);
+                Vector2 uv = vert.uv0;
+                if (uv.x >= uvExpired.xMin - 0.001f && uv.x <= uvExpired.xMax + 0.001f &&
+                    uv.y >= uvExpired.yMin - 0.001f && uv.y <= uvExpired.yMax + 0.001f)
+                    expiredFaceVerts++;
+                if (uv.x >= uvIndependent.xMin - 0.001f && uv.x <= uvIndependent.xMax + 0.001f &&
+                    uv.y >= uvIndependent.yMin - 0.001f && uv.y <= uvIndependent.yMax + 0.001f)
+                    independentFaceVerts++;
+            }
+            Assert.AreEqual(0, expiredFaceVerts, "The expired mark-only wall face must not draw its face quad.");
+            Assert.AreEqual(4, independentFaceVerts, "The independently authorized wall face must keep its face quad.");
+            Assert.AreEqual(620, mesh.currentVertCount, "The expired mark-only wall face must be a back, while the independently authorized face remains drawn.");
             mesh.Dispose();
             view.ApplyState(new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false });
             Assert.IsFalse(view.IsOpponentBubbleOpen);
@@ -1158,6 +1883,195 @@ namespace Mahjong.Unity.Tests.PlayMode
                 Assert.IsFalse(view.BeginConfirmedPublicCall((ulong)seat + 10, 0, V3MotionKind.Pon, seat, 0, 0,
                     new uint[] { 18, 16, 16 }, new[] { 4, 4, 4 }, river, false));
                 Assert.IsFalse(view.HasActiveMotion, "Duplicate physical entities must not hide a static meld.");
+            }
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator PendingDoraAndAddedKanClearOnAuthorizationLoss()
+        {
+            var canvas = new GameObject("DoraRevocationCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("DoraRevocationView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            state.DoraIndicators.Add(0); state.DoraIndicators.Add(4);
+            state.Public[2].Groups.Add(new V3Group(new[] { 4, 4, 4 }, 0, true, 34, addedTileId: 19));
+            view.ApplyState(state);
+            Assert.IsTrue(view.BeginConfirmedDoraReveal(0));
+            Assert.IsTrue(view.BeginConfirmedAddedKan(3, 0, 2, 0, 19, 34, null, false,
+                Array.Empty<uint>(), Array.Empty<int>(), Array.Empty<V3MotionPose>(), Array.Empty<bool>(), Array.Empty<bool>()));
+            Assert.IsTrue(view.BeginOrderedDoraReveal(4, 0, 1));
+            Assert.AreEqual(0, view.ActiveMotionCount);
+            Assert.IsTrue(view.HasMotionToSettle);
+            var revoked = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = false };
+            revoked.DoraIndicators.Add(0); revoked.DoraIndicators.Add(4);
+            view.ApplyState(revoked);
+            Assert.IsFalse(view.HasMotionToSettle);
+            yield return new WaitForSecondsRealtime(.40f);
+            Assert.IsFalse(view.HasMotionToSettle);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator OpponentCallThenOwnCallDoesNotFastForwardEarlierTrack()
+        {
+            var canvas = new GameObject("OwnAfterOpponentCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("OwnAfterOpponentView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            var opponent = new uint[] { 0, 4, 8 }; var opponentFaces = opponent.Select(TileFaceMapper.ToV3FaceIndex).ToArray();
+            var own = new uint[] { 12, 16, 20 }; var ownFaces = own.Select(TileFaceMapper.ToV3FaceIndex).ToArray();
+            state.Public[1].Groups.Add(new V3Group(opponentFaces, 0, tileIds: new uint?[] { 0, 4, 8 }));
+            state.Public[0].Groups.Add(new V3Group(ownFaces, 0, tileIds: new uint?[] { 12, 16, 20 }));
+            view.ApplyState(state);
+            Assert.IsTrue(view.BeginConfirmedPublicCall(2, 0, V3MotionKind.Chi, 1, 0, 0, opponent, opponentFaces, null, false, 0));
+            var starts = new V3MotionPose[3];
+            for (int i = 0; i < 3; i++) Assert.IsTrue(view.Graphic!.TryMeldFace(0, 0, i, out starts[i]));
+            Assert.IsTrue(view.BeginConfirmedOwnCall(2, 1, V3MotionKind.Chi, 0, own, ownFaces, starts, new[] { false, false, false },
+                Array.Empty<uint>(), Array.Empty<int>(), Array.Empty<V3MotionPose>(), Array.Empty<bool>(), Array.Empty<bool>()));
+            Assert.AreEqual(3, view.ActiveMotionCount);
+            Assert.IsTrue(Enumerable.Range(0, 3).All(i => view.GetActiveMotion(i).ScreenSeat == 1));
+            yield return new WaitForSecondsRealtime(.26f);
+            Assert.AreEqual(3, view.ActiveMotionCount);
+            Assert.IsTrue(Enumerable.Range(0, 3).All(i => view.GetActiveMotion(i).ScreenSeat == 0 && view.GetActiveMotion(i).EventOrdinal == 1));
+            view.FastForwardMotion("test-cancel"); UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator AddedKanBeforeDoraAndDiscardKeepsDoraHiddenUntilFlip()
+        {
+            var canvas = new GameObject("DoraSequenceCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("DoraSequenceView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            state.DoraIndicators.Add(0); state.DoraIndicators.Add(4);
+            var ids = new uint[] { 0, 4, 8 }; var faces = ids.Select(TileFaceMapper.ToV3FaceIndex).ToArray();
+            state.Public[1].Groups.Add(new V3Group(faces, 0, tileIds: new uint?[] { 0, 4, 8 }));
+            state.Public[2].Groups.Add(new V3Group(new[] { 4, 4, 4 }, 0, true, 34, addedTileId: 19));
+            state.Public[3].River.Add(TileFaceMapper.ToV3FaceIndex(64)); state.Public[3].RiverTileIds.Add(64);
+            view.ApplyState(state);
+            var started = new List<(ulong seq, int frame, float time)>();
+            view.PublicCallDiagnostic += (seq, ordinal, seat, phase, reason, frame) => { if (phase == "started") started.Add((seq, frame, Time.realtimeSinceStartup)); };
+            Assert.IsTrue(view.BeginConfirmedPublicCall(2, 0, V3MotionKind.Chi, 1, 0, 0, ids, faces, null, false, 0));
+            Assert.IsTrue(view.BeginConfirmedAddedKan(3, 0, 2, 0, 19, 34, null, false,
+                Array.Empty<uint>(), Array.Empty<int>(), Array.Empty<V3MotionPose>(), Array.Empty<bool>(), Array.Empty<bool>()));
+            Assert.IsTrue(view.BeginOrderedDoraReveal(4, 0, 1));
+            Assert.IsTrue(view.BeginConfirmedOpponentDiscard(64, 5, 0, 3, TileFaceMapper.ToV3FaceIndex(64)));
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var visible = typeof(V3TableGraphic).GetMethod("DoraFaceVisible", flags)!;
+            Assert.IsTrue((bool)visible.Invoke(view.Graphic, new object[] { 0 })!);
+            Assert.IsFalse((bool)visible.Invoke(view.Graphic, new object[] { 1 })!);
+            yield return new WaitForSecondsRealtime(.26f);
+            Assert.AreEqual(19u, view.GetActiveMotion(0).TileId);
+            Assert.IsFalse((bool)visible.Invoke(view.Graphic, new object[] { 1 })!);
+            yield return new WaitForSecondsRealtime(.21f);
+            Assert.AreEqual(0, view.ActiveMotionCount, "Dora flip precedes the later discard.");
+            Assert.IsFalse((bool)visible.Invoke(view.Graphic, new object[] { 1 })!);
+            yield return new WaitForSecondsRealtime(.09f);
+            Assert.IsTrue((bool)visible.Invoke(view.Graphic, new object[] { 1 })!);
+            yield return new WaitForSecondsRealtime(.10f);
+            Assert.AreEqual(64u, view.GetActiveMotion(0).TileId);
+            CollectionAssert.AreEqual(new ulong[] { 2, 3, 4, 5 }, started.Select(item => item.seq), "Confirmed actions start in coordinate order.");
+            for (int i = 1; i < started.Count; i++)
+            {
+                Assert.Greater(started[i].frame, started[i - 1].frame);
+                Assert.Greater(started[i].time, started[i - 1].time);
+            }
+            view.FastForwardMotion("test-cancel");
+            Assert.IsTrue((bool)visible.Invoke(view.Graphic, new object[] { 1 })!);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator DoraThenQueuedAddedKanThenCallPreservesOrder()
+        {
+            var canvas = new GameObject("OrderedDoraCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("OrderedDoraView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            state.DoraIndicators.Add(0); state.DoraIndicators.Add(1);
+            var ids = new uint[] { 0, 4, 8 }; var faces = ids.Select(TileFaceMapper.ToV3FaceIndex).ToArray();
+            state.Public[1].Groups.Add(new V3Group(faces, 0, tileIds: new uint?[] { 0, 4, 8 }));
+            state.Public[2].Groups.Add(new V3Group(new[] { 4, 4, 4 }, 0, true, 34, addedTileId: 19));
+            view.ApplyState(state);
+            Assert.IsTrue(view.BeginConfirmedDoraReveal(1));
+            Assert.IsTrue(view.BeginConfirmedAddedKan(3, 0, 2, 0, 19, 34, null, false,
+                Array.Empty<uint>(), Array.Empty<int>(), Array.Empty<V3MotionPose>(), Array.Empty<bool>(), Array.Empty<bool>()));
+            Assert.IsTrue(view.BeginConfirmedPublicCall(4, 0, V3MotionKind.Chi, 1, 0, 0, ids, faces, null, false, 0));
+            Assert.AreEqual(0, view.ActiveMotionCount, "Neither queued action may overtake the dora reveal.");
+            yield return new WaitForSecondsRealtime(.19f);
+            Assert.AreEqual(19u, view.GetActiveMotion(0).TileId, "The earlier added kan starts first.");
+            yield return new WaitForSecondsRealtime(.21f);
+            Assert.AreEqual(3, view.ActiveMotionCount);
+            Assert.IsTrue(Enumerable.Range(0, 3).All(i => view.GetActiveMotion(i).EventSeq == 4));
+            view.FastForwardMotion("test-cancel");
+            yield return null;
+            Assert.IsFalse(view.HasActiveMotion);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator QueuedOpponentAddedKanKeepsOriginalPonVisible()
+        {
+            var canvas = new GameObject("QueuedAddedCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("QueuedAddedView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+            var ids = new uint[] { 0, 4, 8 };
+            var faces = ids.Select(TileFaceMapper.ToV3FaceIndex).ToArray();
+            state.Public[1].Groups.Add(new V3Group(faces, 0, tileIds: new uint?[] { 0, 4, 8 }));
+            state.Public[2].Groups.Add(new V3Group(new[] { 4, 4, 4 }, 0, true, 34, addedTileId: 19));
+            view.ApplyState(state);
+            Assert.IsTrue(view.BeginConfirmedPublicCall(2, 0, V3MotionKind.Chi, 1, 0, 0, ids, faces, null, false, 0));
+            Assert.IsTrue(view.BeginConfirmedAddedKan(3, 0, 2, 0, 19, 34, null, false,
+                Array.Empty<uint>(), Array.Empty<int>(), Array.Empty<V3MotionPose>(), Array.Empty<bool>(), Array.Empty<bool>()));
+            Assert.AreEqual(3, view.ActiveMotionCount, "The first call must remain active while the added kan waits.");
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var hideGroup = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
+            var hideAdded = typeof(V3TableGraphic).GetMethod("IsAddedTileHidden", flags)!;
+            Assert.IsFalse((bool)hideGroup.Invoke(view.Graphic, new object[] { 2, 0 })!);
+            Assert.IsTrue((bool)hideAdded.Invoke(view.Graphic, new object[] { 2, 0 })!);
+            yield return new WaitForSecondsRealtime(.26f);
+            Assert.AreEqual(19u, view.GetActiveMotion(0).TileId);
+            Assert.IsFalse((bool)hideGroup.Invoke(view.Graphic, new object[] { 2, 0 })!);
+            Assert.IsTrue((bool)hideAdded.Invoke(view.Graphic, new object[] { 2, 0 })!);
+            yield return new WaitForSecondsRealtime(.22f);
+            Assert.IsFalse((bool)hideAdded.Invoke(view.Graphic, new object[] { 2, 0 })!);
+            UnityEngine.Object.Destroy(canvas); yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator OpponentAddedKanUsesPublicFourthTileAndPreservesPon()
+        {
+            var canvas = new GameObject("OpponentAddedKanCanvas", typeof(RectTransform), typeof(Canvas));
+            var go = new GameObject("OpponentAddedKanView", typeof(RectTransform), typeof(V3TableView));
+            go.transform.SetParent(canvas.transform, false);
+            var view = go.GetComponent<V3TableView>(); view.Initialize(V3TableThemeLoader.Load(), null);
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var hideGroup = typeof(V3TableGraphic).GetMethod("IsMeldGroupHidden", flags)!;
+            var hideAdded = typeof(V3TableGraphic).GetMethod("IsAddedTileHidden", flags)!;
+            for (int seat = 1; seat <= 3; seat++)
+            {
+                view.ResetMotionContext();
+                var state = new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true };
+                state.Public[seat].Count = 10;
+                state.Public[seat].Groups.Add(new V3Group(new[] { 4, 4, 4 }, 0, true, 34));
+                view.ApplyState(state);
+                Assert.IsTrue(view.BeginConfirmedAddedKan((ulong)seat, 0, seat, 0, 19, 34, null, false,
+                    Array.Empty<uint>(), Array.Empty<int>(), Array.Empty<V3MotionPose>(), Array.Empty<bool>(), Array.Empty<bool>()));
+                Assert.AreEqual(1, view.ActiveMotionCount);
+                var track = view.GetActiveMotion(0);
+                Assert.AreEqual(19u, track.TileId); Assert.AreEqual(34, track.EndFace);
+                Assert.Greater(Mathf.Abs(track.Start.A.X - track.End.A.X) + Mathf.Abs(track.Start.A.Y - track.End.A.Y), 10f);
+                Assert.IsFalse((bool)hideGroup.Invoke(view.Graphic, new object[] { seat, 0 })!, "The original pon remains visible.");
+                Assert.IsTrue((bool)hideAdded.Invoke(view.Graphic, new object[] { seat, 0 })!, "The static stacked tile is hidden during flight.");
+                view.FastForwardMotion();
+                Assert.IsFalse((bool)hideAdded.Invoke(view.Graphic, new object[] { seat, 0 })!);
             }
             UnityEngine.Object.Destroy(canvas); yield return null;
         }
@@ -1867,6 +2781,76 @@ namespace Mahjong.Unity.Tests.PlayMode
             RaycastAndClick(canvas, keep);
             RaycastAndClick(canvas, confirm);
             Assert.AreEqual(1, keeps); Assert.AreEqual(1, confirms);
+
+            // Clear selection & mode action + toggle buttons must also bind pointer-down context
+            int clears = 0, modes = 0, toggles = 0;
+            view.WallClearSelectionRequested += () => clears++;
+            view.WallModeRequested += () => modes++;
+            view.WallToggleRequested += () => toggles++;
+            state.WallSelectedHandFace = 3;
+            view.ApplyState(state);
+            var clearBtn = view.transform.Find("V3WallPanel/WallClearSelection").gameObject;
+            Assert.IsTrue(clearBtn.GetComponent<Button>().interactable);
+            // Offer + selection change
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallOfferId += "c"; state.WallSelectionKey += "c"; view.ApplyState(state);
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
+            // Authority control epoch change
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallAuthorityKey += "c"; view.ApplyState(state);
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
+            // Snapshot / round change
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallSnapshotKey += "c"; view.ApplyState(state);
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
+            // Close + reopen
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
+            view.CloseWall(); view.ToggleWall();
+            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(0, clears, "Stale clear press across offer/selection/control/snapshot/close must not fire.");
+            RaycastAndClick(canvas, clearBtn);
+            Assert.AreEqual(1, clears, "Fresh valid clear click must emit exactly once.");
+
+            // Switch to ordinary wall preview mode with mode action enabled
+            state.HasWallOffer = false; state.WallCanModeAction = true; state.WallModeActionLabel = "移花接木";
+            view.SetWallOfferStatus(false, string.Empty, false, false);
+            view.ApplyState(state);
+            var modeBtn = view.transform.Find("V3WallPanel/WallModeButton").gameObject;
+            Assert.IsTrue(modeBtn.GetComponent<Button>().interactable);
+            // Control epoch + label semantic shift
+            ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallAuthorityKey += "m"; state.WallModeActionLabel = "已开偷梁"; view.ApplyState(state);
+            ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerClickHandler);
+            // Snapshot / round change
+            ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallSnapshotKey += "m"; view.ApplyState(state);
+            ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerClickHandler);
+            // Close + reopen
+            ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerDownHandler);
+            view.CloseWall(); view.ToggleWall();
+            ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(0, modes, "Stale mode press across control/semantic/snapshot/close must not fire.");
+            RaycastAndClick(canvas, modeBtn);
+            Assert.AreEqual(1, modes, "Fresh valid mode click must emit exactly once.");
+
+            // Toggle/Close buttons must reject presses across open/close generation and authority/snapshot changes
+            var wallToggle = view.transform.Find("V3WallToggle").gameObject;
+            ExecuteEvents.Execute(wallToggle, pointer, ExecuteEvents.pointerDownHandler);
+            view.CloseWall();
+            ExecuteEvents.Execute(wallToggle, pointer, ExecuteEvents.pointerClickHandler);
+            ExecuteEvents.Execute(wallToggle, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallAuthorityKey += "t"; view.ApplyState(state);
+            ExecuteEvents.Execute(wallToggle, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.AreEqual(0, toggles, "Stale toggle press across close or control change must not emit inverted toggle.");
+            RaycastAndClick(canvas, wallToggle);
+            Assert.AreEqual(1, toggles, "Fresh valid toggle click must emit once.");
+            view.ToggleWall();
+            Assert.IsTrue(view.IsWallOpen);
+            var backdrop = view.transform.Find("V3WallBackdrop").gameObject;
+            ExecuteEvents.Execute(backdrop, pointer, ExecuteEvents.pointerDownHandler);
+            state.WallSnapshotKey += "b"; view.ApplyState(state);
+            ExecuteEvents.Execute(backdrop, pointer, ExecuteEvents.pointerClickHandler);
+            Assert.IsTrue(view.IsWallOpen, "Stale backdrop press across snapshot change must not close.");
             UnityEngine.Object.Destroy(canvasGo); UnityEngine.Object.Destroy(systemGo);
             yield return null;
         }
@@ -4802,18 +5786,22 @@ namespace Mahjong.Unity.Tests.PlayMode
             riichiSnap.PrivateView.Decision.Actions.Add(rAct);
             riichiSnap.PrivateView.Decision.Actions.Add(rPass);
 
-            var riichiState = new SessionViewState(
-                sessionView.Current.Generation,
-                TableConnectionState.Ready,
-                new TableSessionBinding(
+            var riichiBinding = new TableSessionBinding(
                     new SessionId(binding.SessionId), new RoomId(binding.RoomId), binding.TableId,
                     (ProtocolRole)binding.Role, binding.SeatId,
                     new ConnectionEpoch(binding.ConnectionEpoch), new OwnerEpoch(binding.OwnerEpoch),
                     new BindingEpoch(binding.BindingEpoch),
                     new RequestScope(new RequestScopeId(binding.ScopeId), binding.AccountId, (ProtocolRole)binding.Role, new RoomId(binding.RoomId), 1000, 2000),
                     new StreamBaseline(new StateVersion(riichiSnap.StateVersion), new EventSeq(riichiSnap.EventSeq),
-                        new StreamCursor(new StreamVersion(riichiSnap.Cursor.StreamVersion), new ProjectionSeq(riichiSnap.Cursor.ProjectionSeq)))),
-                riichiSnap, null, null, null, null);
+                        new StreamCursor(new StreamVersion(riichiSnap.Cursor.StreamVersion), new ProjectionSeq(riichiSnap.Cursor.ProjectionSeq))));
+            var riichiWallPositions = sessionView.Current.LocalWallPositions ??
+                new LocalWallPositionView(56, 122, new uint[] { 56, 57, 58, 59 }, 0, 0);
+            var riichiState = new SessionViewState(
+                sessionView.Current.Generation,
+                TableConnectionState.Ready,
+                riichiBinding,
+                riichiSnap, null, null, null, null,
+                localWallPositions: riichiWallPositions);
 
             presenter.OnSessionViewChanged(presenter, riichiState);
             yield return null;
@@ -4833,10 +5821,58 @@ namespace Mahjong.Unity.Tests.PlayMode
             RaycastAndClick(canvas, slot0);
             yield return null;
             Assert.IsTrue(confirmBtn.gameObject.activeInHierarchy, "Confirm Riichi must activate after picking legal declaration tile.");
+            var toggleW = typeof(TablePresenter).GetMethod("TryToggleV3Wall", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            toggleW.Invoke(presenter, null);
+            Assert.IsTrue(v3.IsWallInteractive);
+            Assert.IsTrue(presenter.TryHandleV3Back(), "Esc closes ordinary wall preview.");
+            Assert.IsFalse(v3.IsWallOpen);
+            Assert.IsTrue(confirmBtn.gameObject.activeInHierarchy && !passBtn.gameObject.activeInHierarchy,
+                "Opening and closing preview via W/Esc on the same decision must preserve Confirm Riichi mode.");
+            var indicatorGo = v3.transform.Find("V3WallIndicatorToggle")!.gameObject;
+            RaycastAndClick(canvas, indicatorGo);
+            Assert.IsTrue(v3.IsWallInteractive);
+            RaycastAndClick(canvas, indicatorGo);
+            Assert.IsFalse(v3.IsWallOpen);
+            Assert.IsTrue(confirmBtn.gameObject.activeInHierarchy && !passBtn.gameObject.activeInHierarchy,
+                "Opening and closing preview via Dora indicator on the same decision must preserve Confirm Riichi mode.");
             CaptureViewportToPng(canvas, 1280, 720, Path.Combine(shotDir, "phase3-04b-riichi-mode.png"));
             RaycastAndClick(canvas, cancelSelBtn.gameObject);
             yield return null;
             Assert.IsTrue(passBtn.gameObject.activeInHierarchy, "CancelSelection must exit Riichi mode cleanly without Pass.");
+
+            // Negative invalidation while wall open: decision expiry / control loss / decision update must not revive old Riichi selection
+            RaycastAndClick(canvas, riichiBtn.gameObject);
+            yield return null;
+            RaycastAndClick(canvas, slot0);
+            yield return null;
+            Assert.IsTrue(confirmBtn.gameObject.activeInHierarchy);
+            toggleW.Invoke(presenter, null);
+            Assert.IsTrue(v3.IsWallOpen);
+            var expiredSnap = riichiSnap.Clone();
+            expiredSnap.StateVersion += 1;
+            expiredSnap.EventSeq += 1;
+            expiredSnap.Cursor.StreamVersion = expiredSnap.StateVersion;
+            expiredSnap.Cursor.ProjectionSeq = expiredSnap.StateVersion;
+            expiredSnap.PrivateView.Decision = new Mahjong.Contracts.Wire.DecisionView
+            {
+                DecisionId = "pm-riichi-dec-2",
+                ControlEpoch = riichiSnap.PrivateView.Control.ControlEpoch + 1,
+                DeadlineRemainingMs = 20000
+            };
+            var nextDisp = new Mahjong.Contracts.Wire.LegalActionView { ActionType = 4, OptionId = "d0-new" };
+            nextDisp.TileIds.Add(firstClosed);
+            expiredSnap.PrivateView.Decision.Actions.Add(nextDisp);
+            var invalidatedState = new SessionViewState(
+                sessionView.Current.Generation,
+                TableConnectionState.Ready,
+                riichiBinding,
+                expiredSnap, null, null, null, null,
+                localWallPositions: riichiWallPositions);
+            presenter.OnSessionViewChanged(presenter, invalidatedState);
+            yield return null;
+            Assert.IsTrue(presenter.TryHandleV3Back());
+            Assert.IsFalse(v3.IsWallOpen);
+            Assert.IsFalse(confirmBtn.gameObject.activeInHierarchy, "Updated/expired decision while preview open must clear Confirm Riichi without reviving old selection.");
 
             // 4. Legacy toggle & back
             ClickSceneButton("LocalLiteUiToggleButton");
@@ -7621,6 +8657,342 @@ namespace Mahjong.Unity.Tests.PlayMode
             presenter.OnSleeveChoiceClicked(SleeveBloomChoice.Second);
             yield return null;
             Assert.AreEqual(5, sink.Submitted.Count, "Takeover must forbid SleeveBloom submit.");
+        }
+
+        [UnityTest]
+        [Timeout(240000)]
+        public IEnumerator WallRedesignOrdinarySwapMidframeAndComparisonScreenshots()
+        {
+            string root = NewShortRoot("wall641");
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.Initialize(Path.Combine(root, "lite-run"), "test", "test", "wall641");
+            DestroyExistingAppRoot();
+            var app = AppRoot.EnsureInitialized(new AppConfig
+            {
+                localLiteMode = true,
+                localLiteDataRoot = root,
+                pumpBarrierTimeoutMs = 5000,
+                closeTimeoutMs = 5000,
+                cancelObservationMs = 50
+            }, null, root);
+            if (app.Composition.ChannelFactory is LocalTableChannelFactory factory)
+                factory.LiteDeterministicSeedForTest = 20261216;
+
+            ExceptionDispatchInfo? failure = null;
+            IEnumerator body = WallRedesignBody(app);
+            while (true)
+            {
+                object? current;
+                try { if (!body.MoveNext()) break; current = body.Current; }
+                catch (Exception ex) { failure = ExceptionDispatchInfo.Capture(ex); break; }
+                yield return current;
+            }
+            yield return CleanupApp(app, "WALL_641_END");
+            failure?.Throw();
+        }
+
+        private static IEnumerator WallRedesignBody(AppRoot app)
+        {
+            string shotDir = GetScreenshotDir();
+            Task<bool> menu = app.Router.LoadAsync(SceneId.Menu);
+            yield return WaitTask(menu, 30f);
+            Assert.IsTrue(menu.Result);
+            yield return null;
+            var play = GameObject.Find("PlayButton");
+            Assert.IsNotNull(play);
+            RaycastAndClick(play.GetComponentInParent<Canvas>(), play);
+            float deadline = Time.realtimeSinceStartup + 15f;
+            GameObject? opening = null;
+            while (Time.realtimeSinceStartup < deadline && (opening = GameObject.Find("OpeningChoiceConfirm")) == null) yield return null;
+            Assert.IsNotNull(opening);
+            yield return null;
+            RaycastAndClick(opening!.GetComponentInParent<Canvas>(), opening);
+            TablePresenter? presenter = null;
+            deadline = Time.realtimeSinceStartup + 30f;
+            while (Time.realtimeSinceStartup < deadline)
+            {
+                presenter = UnityEngine.Object.FindFirstObjectByType<TablePresenter>();
+                if (presenter?.LatestView?.Own?.Cheat != null && presenter.LatestView.Own.Decision != null && presenter.V3TableView != null) break;
+                yield return null;
+            }
+            Assert.IsNotNull(presenter?.LatestView?.Own?.Decision);
+            yield return null;
+
+            var canvas = presenter!.GetComponentInParent<Canvas>();
+            var v3 = presenter.V3TableView!;
+            var wallEntry = v3.transform.Find("V3WallToggle").gameObject;
+            var wallPanel = (RectTransform)v3.transform.Find("V3WallPanel");
+            var wallGroup = wallPanel.GetComponent<CanvasGroup>();
+
+            // 1. Open ordinary wall -> check reveal mid-frame -> wait for settle -> verify labels & screenshots
+            RaycastAndClick(canvas, wallEntry);
+            Assert.IsTrue(v3.IsWallOpen);
+            Assert.Less(wallGroup.alpha, 0.99f, "Opening reveal mid-frame must start translucent.");
+            Assert.Greater(wallPanel.anchoredPosition.y, 0.01f, "Opening reveal mid-frame must slide into place.");
+            CaptureViewportToPng(canvas, 1280, 720, Path.Combine(shotDir, "wall-641-open-midframe.png"));
+            yield return new WaitForSecondsRealtime(0.18f);
+            Assert.AreEqual(1f, wallGroup.alpha, 0.01f);
+            Assert.AreEqual(0f, wallPanel.anchoredPosition.y, 0.05f);
+            Assert.IsTrue(presenter.WallStatusOverlaysSuppressed);
+
+            void AssertWallLabelsFit(Camera cam, int w, int h)
+            {
+                foreach (var tmp in wallPanel.GetComponentsInChildren<TextMeshProUGUI>(false))
+                    AssertLabelFits(tmp, cam, w, h);
+            }
+            CaptureViewportToPng(canvas, 1280, 720, Path.Combine(shotDir, "wall-641-ordinary-1280x720.png"),
+                cam => AssertWallLabelsFit(cam, 1280, 720));
+            CaptureViewportToPng(canvas, 1600, 600, Path.Combine(shotDir, "wall-641-ordinary-1600x600.png"),
+                cam => AssertWallLabelsFit(cam, 1600, 600));
+
+            // Verify font coverage & neutral labels during Discard phase, pagination to last page, W/Esc/Indicator shortcuts
+            Assert.IsTrue(v3.HasWallFontCharacters("牌山预览移花接木第1巡后续巡目>清空选择每列从上往下摸牌，鸣牌后顺序可能改变·×选择下方手牌和青色框内的目标牌"),
+                "Wall font + OS fallback must cover all redesigned wall/swap Chinese characters.");
+            Assert.AreEqual("1", v3.transform.Find("V3WallPanel/WallRowBadge_0").GetComponent<TextMeshProUGUI>().text);
+            Assert.AreEqual("第1位", v3.transform.Find("V3WallPanel/WallRowName_0").GetComponent<TextMeshProUGUI>().text);
+            var nextBtn = v3.transform.Find("V3WallPanel/WallNext").GetComponent<Button>();
+            var prevBtn = v3.transform.Find("V3WallPanel/WallPrevious").GetComponent<Button>();
+            Assert.IsTrue(nextBtn.interactable);
+            Assert.IsFalse(prevBtn.interactable);
+            RaycastAndClick(canvas, nextBtn.gameObject);
+            Assert.IsFalse(nextBtn.interactable, "Last page disables Next.");
+            Assert.IsTrue(prevBtn.interactable, "Last page enables Previous.");
+            Assert.IsFalse(v3.transform.Find("V3WallPanel/WallTurnHeader_11").gameObject.activeSelf, "Partial last page hides unused turn headers.");
+            RaycastAndClick(canvas, prevBtn.gameObject);
+            Assert.IsTrue(presenter.TryHandleV3Back(), "Esc closes open wall.");
+            Assert.IsFalse(v3.IsWallOpen);
+
+            // Toggle open/close via TablePresenter W shortcut path
+            var toggleW = typeof(TablePresenter).GetMethod("TryToggleV3Wall", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            toggleW.Invoke(presenter, null);
+            Assert.IsTrue(v3.IsWallOpen);
+            toggleW.Invoke(presenter, null);
+            Assert.IsFalse(v3.IsWallOpen);
+
+            // Re-open via indicator rack and close via backdrop click below panel
+            RaycastAndClick(canvas, v3.transform.Find("V3WallIndicatorToggle").gameObject);
+            Assert.IsTrue(v3.IsWallOpen);
+            yield return new WaitForSecondsRealtime(0.18f);
+            var backdrop = v3.transform.Find("V3WallBackdrop").gameObject;
+            var eventData = new PointerEventData(EventSystem.current)
+            {
+                position = new Vector2(Screen.width * 0.5f, Screen.height * 0.16f),
+                button = PointerEventData.InputButton.Left
+            };
+            var hits = new List<RaycastResult>();
+            EventSystem.current.RaycastAll(eventData, hits);
+            Assert.Greater(hits.Count, 0, "Expected UI raycast hit on bottom felt backdrop.");
+            Assert.AreSame(backdrop, hits[0].gameObject, "Bottom felt outside wall panel must hit V3WallBackdrop, not V3WallPanel or hand.");
+            ExecuteEvents.Execute(hits[0].gameObject, eventData, ExecuteEvents.pointerDownHandler);
+            ExecuteEvents.Execute(hits[0].gameObject, eventData, ExecuteEvents.pointerUpHandler);
+            ExecuteEvents.Execute(hits[0].gameObject, eventData, ExecuteEvents.pointerClickHandler);
+            Assert.IsFalse(v3.IsWallOpen);
+
+            // 2. Toggle BeamSwap arm/disarm directly via WallModeButton, then advance to real BeamSwap offer
+            RaycastAndClick(canvas, v3.transform.Find("V3WallIndicatorToggle").gameObject);
+            Assert.IsTrue(v3.IsWallOpen);
+            yield return new WaitForSecondsRealtime(0.18f);
+            var modeBtn = v3.transform.Find("V3WallPanel/WallModeButton").gameObject;
+            var modeBtnLabel = modeBtn.GetComponentInChildren<TextMeshProUGUI>();
+            Assert.IsTrue(modeBtn.GetComponent<Button>().interactable);
+            Assert.AreEqual("移花接木", modeBtnLabel.text);
+            RaycastAndClick(canvas, modeBtn);
+            deadline = Time.realtimeSinceStartup + 10f;
+            while (Time.realtimeSinceStartup < deadline && (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.BeamSwap || presenter.InteractionState.Pending != null))
+                yield return null;
+            Assert.AreEqual(PlayerArmedDrawCheatKind.BeamSwap, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
+            Assert.AreEqual("已开偷梁", modeBtnLabel.text);
+            // Click WallModeButton again to disarm back to None
+            RaycastAndClick(canvas, modeBtn);
+            deadline = Time.realtimeSinceStartup + 10f;
+            while (Time.realtimeSinceStartup < deadline && (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.None || presenter.InteractionState.Pending != null))
+                yield return null;
+            Assert.AreEqual(PlayerArmedDrawCheatKind.None, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
+            Assert.AreEqual("移花接木", modeBtnLabel.text);
+            // Re-arm via WallModeButton, close wall, then discard to trigger real BeamSwap offer
+            RaycastAndClick(canvas, modeBtn);
+            deadline = Time.realtimeSinceStartup + 10f;
+            while (Time.realtimeSinceStartup < deadline && (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.BeamSwap || presenter.InteractionState.Pending != null))
+                yield return null;
+            Assert.AreEqual(PlayerArmedDrawCheatKind.BeamSwap, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
+            Assert.IsTrue(presenter.TryHandleV3Back());
+            Assert.IsFalse(v3.IsWallOpen);
+            int discard = FindFirstDiscardableV3SlotOrDisplayed(presenter);
+            Assert.GreaterOrEqual(discard, 0);
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(discard)!);
+            yield return null;
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(discard)!);
+
+            string lastDecision = string.Empty;
+            deadline = Time.realtimeSinceStartup + 55f;
+            while (Time.realtimeSinceStartup < deadline && presenter.LatestView?.Own?.Cheat?.BeamSwap == null)
+            {
+                var view = presenter.LatestView;
+                Assert.AreNotEqual(PlayerGamePhase.RoundEnd, view?.Board.Phase, "Round ended before armed BeamSwap draw.");
+                var decision = view?.Own?.Decision;
+                if (decision != null && presenter.InteractionState.Pending == null && decision.DecisionId != lastDecision)
+                {
+                    string? name = HasAction(decision, PlayerActionKind.DrawTile) ? "DiscardButton" : HasAction(decision, PlayerActionKind.Pass) ? "PassButton" : null;
+                    if (name != null)
+                    {
+                        var button = GameObject.Find(name);
+                        if (button != null && button.GetComponent<Button>().interactable)
+                        { lastDecision = decision.DecisionId; RaycastAndClick(canvas, button); }
+                    }
+                }
+                yield return null;
+            }
+            var offer = presenter.LatestView?.Own?.Cheat?.BeamSwap;
+            Assert.IsNotNull(offer);
+            Assert.IsTrue(v3.IsWallOpen);
+            yield return new WaitForSecondsRealtime(0.18f);
+
+            var confirmBtn = v3.transform.Find("V3WallPanel/WallConfirm").GetComponent<Button>();
+            var keepBtn = v3.transform.Find("V3WallPanel/WallKeep").GetComponent<Button>();
+            var clearBtn = v3.transform.Find("V3WallPanel/WallClearSelection").GetComponent<Button>();
+            Assert.IsFalse(confirmBtn.interactable);
+            Assert.IsTrue(keepBtn.interactable);
+            Assert.IsFalse(clearBtn.interactable);
+            // BeamSwap runs in CheatWindow after own draw; next live-wall drawer depends on discard/calls, so rows stay neutral
+            Assert.AreEqual("1", v3.transform.Find("V3WallPanel/WallRowBadge_0").GetComponent<TextMeshProUGUI>().text);
+            Assert.AreEqual("第1位", v3.transform.Find("V3WallPanel/WallRowName_0").GetComponent<TextMeshProUGUI>().text);
+
+            // Drawn tile cannot be selected as swap outgoing tile
+            if (v3.CurrentState!.Drawn >= 0)
+            {
+                var drawnBtn = v3.GetOwnSlotButton(v3.CurrentState.Hand.Count);
+                Assert.IsNotNull(drawnBtn);
+                Assert.IsFalse(drawnBtn!.interactable, "Current drawn tile must be disabled for BeamSwap.");
+            }
+
+            var displayed = (List<uint>)typeof(TablePresenter).GetField("_displayedClosedTiles", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter);
+            int handIndex = displayed.FindIndex(tile => offer!.SelectableHandTileIds.Contains(tile));
+            Assert.GreaterOrEqual(handIndex, 0);
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(handIndex)!);
+            yield return null;
+
+            var slot = v3.CurrentState!.WallSlots.Find(s => s.Selectable && s.CandidateId == offer!.Candidates[0].CandidateId);
+            Assert.IsNotNull(slot);
+            string targetName = slot!.Kind == 1 ? "WallCell_" + (slot.Column * 4 + slot.Row) : "WallSpecial_" + (slot.Kind == 2 ? slot.Index : 14 + slot.Index);
+            var targetGo = v3.transform.Find("V3WallPanel/" + targetName).gameObject;
+            RaycastAndClick(canvas, targetGo);
+            yield return null;
+            Assert.IsTrue(confirmBtn.interactable);
+            Assert.IsTrue(clearBtn.interactable);
+
+            // Clear selection and reselect
+            RaycastAndClick(canvas, clearBtn.gameObject);
+            yield return null;
+            Assert.IsFalse(confirmBtn.interactable);
+            Assert.IsFalse(clearBtn.interactable);
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(handIndex)!);
+            yield return null;
+            RaycastAndClick(canvas, targetGo);
+            yield return null;
+            Assert.IsTrue(confirmBtn.interactable);
+
+            CaptureViewportToPng(canvas, 1280, 720, Path.Combine(shotDir, "wall-641-swap-1280x720.png"),
+                cam => AssertWallLabelsFit(cam, 1280, 720));
+            CaptureViewportToPng(canvas, 1600, 600, Path.Combine(shotDir, "wall-641-swap-1600x600.png"),
+                cam => AssertWallLabelsFit(cam, 1600, 600));
+            yield return null;
+            Canvas.ForceUpdateCanvases();
+
+            // 3. Confirm exchange and reliably verify bidirectional tracks + hidden wall slot + dismiss mid-frame + clean terminal state
+            Assert.IsTrue(v3.TryCaptureOwnSlot(handIndex, out V3MotionPose expectedHandPose, out _, out _));
+            Assert.IsTrue(v3.TryCaptureWallSlot((int)slot.Kind, (int)slot.Index, slot.CandidateId, out V3MotionPose expectedWallPose));
+            int expectedOutgoingFace = v3.CurrentState!.Hand[handIndex];
+            int startMotions = v3.MotionStartedCount;
+            bool applied = false;
+            var coordinator = app.Composition.SessionCoordinator!;
+            bool sawExchangeTracks = false, sawBlindIn = false, sawHandOut = false, blindFaceFlippedEarly = false;
+            bool sawWallHiddenSlot = false, sawPassiveWallHold = false, sawFlightMidframe = false;
+            var wallGrid = v3.transform.Find("V3WallPanel/V3WallGridMesh").GetComponent<V3WallGridGraphic>();
+            var wallCloseField = typeof(V3TableView).GetField("_wallCloseStart", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var tickDismissMethod = typeof(V3TableView).GetMethod("TickWallDismiss", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var advanceMotionsMethod = typeof(V3TableView).GetMethod("AdvanceMotions", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var motionNowField = typeof(V3TableGraphic).GetField("MotionNow", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var motionGraphic = v3.transform.Find("V3MotionMesh").GetComponent<V3TableGraphic>();
+            string dismissShotPath = Path.Combine(shotDir, "wall-641-dismiss-midframe.png");
+            if (File.Exists(dismissShotPath)) File.Delete(dismissShotPath);
+            void InspectExchangeState()
+            {
+                bool hasIn = false, hasOut = false;
+                for (int i = 0; i < v3.ActiveMotionCount; i++)
+                {
+                    V3MotionPlan m = v3.GetActiveMotion(i);
+                    if (m.Kind == V3MotionKind.BeamIn)
+                    {
+                        hasIn = true;
+                        blindFaceFlippedEarly |= m.Face != -1;
+                        Assert.GreaterOrEqual(m.EndFace, 0);
+                        Assert.AreEqual(expectedWallPose.A.X, m.Start.A.X, 1.5f);
+                        Assert.AreEqual(expectedWallPose.A.Y, m.Start.A.Y, 1.5f);
+                    }
+                    else if (m.Kind == V3MotionKind.BeamOut)
+                    {
+                        hasOut = true;
+                        Assert.AreEqual(expectedOutgoingFace, m.Face);
+                        Assert.AreEqual(expectedHandPose.A.X, m.Start.A.X, 1.5f);
+                        Assert.AreEqual(expectedHandPose.A.Y, m.Start.A.Y, 1.5f);
+                        Assert.AreEqual(expectedWallPose.A.X, m.End.A.X, 1.5f);
+                        Assert.AreEqual(expectedWallPose.A.Y, m.End.A.Y, 1.5f);
+                    }
+                }
+                if (hasIn && hasOut)
+                {
+                    sawBlindIn = true;
+                    sawHandOut = true;
+                    sawExchangeTracks = true;
+                    if (v3.IsWallOpen && !wallGroup.blocksRaycasts) sawPassiveWallHold = true;
+                    if (wallGrid.HiddenSlotKind == (int)slot.Kind && wallGrid.HiddenSlotIndex == slot.Index) sawWallHiddenSlot = true;
+                    if (!sawFlightMidframe && v3.IsWallOpen && v3.ActiveMotionCount >= 2 && !wallGroup.blocksRaycasts)
+                    {
+                        sawFlightMidframe = true;
+                        wallCloseField.SetValue(v3, Time.realtimeSinceStartup - 0.07f);
+                        tickDismissMethod.Invoke(v3, null);
+                        Assert.That(wallGroup.alpha, Is.InRange(0.15f, 0.85f), "Wall dismiss mid-frame must be partially faded.");
+                        advanceMotionsMethod.Invoke(v3, new object[] { (long)motionNowField.GetValue(motionGraphic) + 70L });
+                        CaptureViewportToPng(canvas, 1280, 720, dismissShotPath, _ =>
+                        {
+                            Assert.GreaterOrEqual(motionGraphic.LastMotionTileCount, 2, "Mid-frame render must draw both flying tiles.");
+                        });
+                        wallCloseField.SetValue(v3, Time.realtimeSinceStartup - 0.07f);
+                    }
+                }
+            }
+            void OnReceipt(object? sender, TableReceiptResolvedEventArgs e)
+            {
+                if (e.Command.Kind == CommandKind.SubmitBeamSwapChoice && e.Resolution.ReceiptStatus == Mahjong.Contracts.ReceiptStatus.Applied)
+                    applied = true;
+                InspectExchangeState();
+            }
+            void OnChanged(object? sender, SessionViewState state) => InspectExchangeState();
+            coordinator.ReceiptResolved += OnReceipt;
+            coordinator.Changed += OnChanged;
+            RaycastAndClick(canvas, confirmBtn.gameObject);
+            deadline = Time.realtimeSinceStartup + 10f;
+            while (Time.realtimeSinceStartup < deadline && (!applied || presenter.LatestView?.Own?.Cheat?.BeamSwap != null || !sawExchangeTracks))
+            {
+                InspectExchangeState();
+                yield return null;
+            }
+            coordinator.ReceiptResolved -= OnReceipt;
+            coordinator.Changed -= OnChanged;
+            Assert.IsTrue(applied, "Applied SubmitBeamSwapChoice receipt must arrive.");
+            Assert.IsTrue(sawExchangeTracks && sawBlindIn && sawHandOut,
+                $"Bidirectional swap tracks must start; tracks={v3.ActiveMotionCount} beamDiag={typeof(TablePresenter).GetField("_beamMotionDiagnostic", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(presenter)} viewDiag={typeof(V3TableView).GetField("_beamStartDiagnostic", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(v3)}");
+            Assert.IsFalse(blindFaceFlippedEarly, "Blind incoming tile must remain face-down during flight.");
+            Assert.IsTrue(sawWallHiddenSlot && sawPassiveWallHold, "Swapped wall slot must hide and passive wall hold while dismissing.");
+
+            Assert.IsTrue(sawFlightMidframe && File.Exists(dismissShotPath), "Dismiss + bidirectional flight mid-frame screenshot must be captured during live motion.");
+            Assert.Greater(v3.MotionStartedCount, startMotions);
+            Assert.IsNull(presenter.LatestView!.Own!.Cheat!.BeamSwap);
+            yield return new WaitForSecondsRealtime(0.30f);
+            Assert.IsFalse(v3.IsWallOpen, "Wall must finish closing after dismiss.");
+            Assert.AreEqual(0, v3.ActiveMotionCount, "Exchange tracks must settle cleanly.");
+            Assert.AreEqual(0, wallGrid.HiddenSlotKind, "Wall grid hidden slot must clear after close.");
+            Assert.IsFalse(presenter.WallStatusOverlaysSuppressed, "Overlays must restore when wall closes.");
         }
     }
 }
