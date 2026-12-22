@@ -75,6 +75,8 @@ namespace Mahjong.Unity.Tests.PlayMode
                 Assert.IsTrue(before.Seat(3)!.Discards.Any(d => d.TileId == 2));
                 var receipts = new List<TableReceiptResolvedEventArgs>();
                 var visible = new List<TableVisibleEvent>();
+                var visibleTimes = new List<(TableVisibleEvent ev, long monoMs)>();
+                var eventRows = new List<string>();
                 EventHandler<TableReceiptResolvedEventArgs> onReceipt = (_, e) => receipts.Add(e);
                 string shots = Path.Combine(Environment.GetEnvironmentVariable("V3_SCREENSHOT_DIR") ?? dataRoot, "real-localhost-ui-pon");
                 Directory.CreateDirectory(shots);
@@ -102,6 +104,9 @@ namespace Mahjong.Unity.Tests.PlayMode
                     foreach (var item in e.VisibleEventBatch.PlayableEvents)
                     {
                         visible.Add(item);
+                        long evMs = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
+                        visibleTimes.Add((item, evMs));
+                        eventRows.Add($"{item.EventSeq},{item.CommandVersion},{DateTimeOffset.UtcNow:o},{evMs},{Time.frameCount},{item.Type},{item.Seat},{(item.TileIds.Count > 0 ? item.TileId.ToString() : string.Empty)}");
                         if (item.Type == ProtocolEventType.PonDeclared && item.Seat == 0 && ponEntities.Count == 0)
                         {
                             for (int i = 0; i < v3.ActiveMotionCount; i++)
@@ -165,8 +170,10 @@ namespace Mahjong.Unity.Tests.PlayMode
                 Assert.IsTrue(receipts.Any(e => e.Resolution.Disposition == OutboxDisposition.Applied && e.Resolution.CommandVersion.HasValue &&
                     visible.Any(v => v.Type == ProtocolEventType.PonDeclared && v.CommandVersion == e.Resolution.CommandVersion.Value.Value)));
                 var displayed = new List<uint>(); PlayerTableV3Mapper.BuildDisplayedClosedTiles(after.Own!, true, displayed);
-                uint selected = displayed[0]; int nextBefore = after.Seat(1)!.Discards.Count;
-                var slot = v3.GetOwnSlotButton(0)!; Assert.IsTrue(slot.interactable);
+                int cutSlot = displayed.IndexOf(72u);
+                Assert.GreaterOrEqual(cutSlot, 0, "Un-intercepted 1p (72) must exist in the 11-tile hand.");
+                uint selected = displayed[cutSlot]; int nextBefore = after.Seat(1)!.Discards.Count;
+                var slot = v3.GetOwnSlotButton(cutSlot)!; Assert.IsTrue(slot.interactable);
                 RaycastClick(slot.gameObject);
                 Assert.IsNotNull(presenter.InteractionState.Selection.Action);
                 Assert.AreEqual(selected, presenter.InteractionState.Selection.Action!.TileIds[0]);
@@ -186,11 +193,26 @@ namespace Mahjong.Unity.Tests.PlayMode
                 while ((long)(Time.realtimeSinceStartupAsDouble * 1000.0) - cutTrack!.StartedMilliseconds < 50) yield return null;
                 Assert.IsTrue(cutTrack!.Sample((long)(Time.realtimeSinceStartupAsDouble * 1000.0)).DynamicOwnsTile);
                 yield return CaptureFrame("05-hand-cut");
+                long cutMs = visibleTimes.Single(x => ReferenceEquals(x.ev, cut)).monoMs;
+                deadline = Time.realtimeSinceStartup + 10f;
                 PlayerTableViewState next = mapper.Project(coordinator.Current);
-                while ((next.Seat(1)?.Discards.Count ?? 0) <= nextBefore && Time.realtimeSinceStartup < deadline)
-                { yield return null; next = mapper.Project(coordinator.Current); }
-                Assert.Greater(next.Seat(1)!.Discards.Count, nextBefore); yield return CaptureFrame("06-next-seat");
+                while ((!visible.Any(v => v.CommandVersion > cut.CommandVersion && v.Seat == 1 && v.Type == ProtocolEventType.TileDiscarded) ||
+                        (next.Seat(1)?.Discards.Count ?? 0) <= nextBefore) &&
+                       Time.realtimeSinceStartup < deadline)
+                {
+                    yield return null;
+                    next = mapper.Project(coordinator.Current);
+                }
+                var nextSeatCut = visibleTimes.FirstOrDefault(x => x.ev.CommandVersion > cut.CommandVersion && x.ev.Seat == 1 && x.ev.Type == ProtocolEventType.TileDiscarded);
+                Assert.IsNotNull(nextSeatCut.ev, "True next-seat (Seat 1) must discard after un-intercepted hand cut.");
+                long cutToNextMs = nextSeatCut.monoMs - cutMs;
+                Assert.GreaterOrEqual(cutToNextMs, 0L);
+                Assert.Less(cutToNextMs, 4000L, "True next-seat Seat 1 discard after hand-cut must not wait on a 23s idle turn timeout.");
+                Assert.AreEqual(nextBefore + 1, next.Seat(1)!.Discards.Count);
+                Assert.AreEqual(nextSeatCut.ev.TileId, next.Seat(1)!.Discards.Last().TileId);
+                yield return CaptureFrame("06-next-seat");
                 coordinator.ReceiptResolved -= onReceipt; coordinator.Changed -= onState;
+                File.WriteAllText(Path.Combine(shots, "events.csv"), "event_seq,command_version,utc,monotonic_ms,frame,type,seat,tile_id\n" + string.Join("\n", eventRows) + "\n");
                 File.WriteAllText(Path.Combine(shots, "frames.csv"), "file,utc,frame,monotonic_ms\n" + string.Join("\n", pendingShots.Select(s => s.row)) + "\n");
                 File.WriteAllText(Path.Combine(shots, "motion.csv"), "entity,start_ms,early_ms,middle_ms,duration_ms,start_x,start_y,early_x,early_y,middle_x,middle_y,end_x,end_y\n" +
                     string.Join("\n", ponTracks.Select(t => { var e = t.Sample(earlyNow).Pose; var p = t.Sample(middleNow).Pose; return $"{t.Plan.TileId},{t.StartedMilliseconds},{earlyNow},{middleNow},{t.Plan.DurationMilliseconds},{t.Plan.Start.A.X},{t.Plan.Start.A.Y},{e.A.X},{e.A.Y},{p.A.X},{p.A.Y},{t.Plan.End.A.X},{t.Plan.End.A.Y}"; })) + "\n");
@@ -447,13 +469,21 @@ namespace Mahjong.Unity.Tests.PlayMode
                         Assert.AreEqual(-1, v3Presenter.V3TableView.CurrentState.Drawn);
                         int nextSeatDiscardsBefore = after.Seat(1)?.Discards.Count ?? 0;
                         deadline = Time.realtimeSinceStartup + 30f;
-                        PlayerLegalActionState? discard = Candidate(after, PlayerActionKind.DiscardTile);
+                        PlayerLegalActionState? PickDiscard(PlayerTableViewState st) =>
+                            string.Equals(scenario, "pon", StringComparison.Ordinal)
+                                ? st.Own?.Decision?.Candidates.FirstOrDefault(c => c.Action == PlayerActionKind.DiscardTile && c.TileIds.Contains(72u))
+                                    ?? Candidate(st, PlayerActionKind.DiscardTile)
+                                : Candidate(st, PlayerActionKind.DiscardTile);
+                        PlayerLegalActionState? discard = PickDiscard(after);
                         while (discard == null && Time.realtimeSinceStartup < deadline)
                         {
-                            yield return null; after = mapper.Project(coordinator.Current); discard = Candidate(after, PlayerActionKind.DiscardTile);
+                            yield return null; after = mapper.Project(coordinator.Current); discard = PickDiscard(after);
                         }
                         Assert.IsNotNull(discard); Assert.Greater(discard!.TileIds.Count, 0);
-                        uint discarded = discard.TileIds[0]; Assert.IsTrue(ContainsAny(after.Own!.ClosedTiles, new[] { discarded }));
+                        uint discarded = string.Equals(scenario, "pon", StringComparison.Ordinal) && discard.TileIds.Contains(72u)
+                            ? 72u
+                            : discard.TileIds[0];
+                        Assert.IsTrue(ContainsAny(after.Own!.ClosedTiles, new[] { discarded }));
                         string discardRequest = requestId + "-hand-cut";
                         var discardOwner = new TableCommandOwnerContext(new RequestId(discardRequest), new RequestScopeId(after.Identity.ScopeId),
                             new StateVersion(after.Identity.StateVersion), new OwnerEpoch(after.Identity.OwnerEpoch));
@@ -475,7 +505,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                         PlayerTableViewState next = mapper.Project(coordinator.Current);
                         while ((next.Seat(1) == null || next.Seat(1)!.Discards.Count <= nextSeatDiscardsBefore) && Time.realtimeSinceStartup < deadline)
                         { yield return null; next = mapper.Project(coordinator.Current); }
-                        Assert.IsNotNull(next.Seat(1)); Assert.Greater(next.Seat(1)!.Discards.Count, nextSeatDiscardsBefore, "The next seat must actually discard after the hand cut.");
+                        Assert.IsNotNull(next.Seat(1)); Assert.AreEqual(nextSeatDiscardsBefore + 1, next.Seat(1)!.Discards.Count, "The next seat must actually discard after the hand cut.");
                     }
                 }
                 else if (action == PlayerActionKind.DeclareTsumo)

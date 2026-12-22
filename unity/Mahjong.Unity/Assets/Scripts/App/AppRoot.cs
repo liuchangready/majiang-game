@@ -180,6 +180,14 @@ namespace Mahjong.Unity.App
 
         private void Update()
         {
+            if (LocalLiteFrameDiagnostics.Enabled)
+            {
+                LocalLiteFrameDiagnostics.RecordFrame(
+                    Time.frameCount,
+                    Time.realtimeSinceStartupAsDouble,
+                    LocalLiteRunContext.CurrentStage);
+            }
+
             _dispatcher?.Update(_config.maxDispatchPerFrame, _config.maxDispatchMsPerFrame);
 
             // Back router polling
@@ -221,12 +229,20 @@ namespace Mahjong.Unity.App
 
         private void OnApplicationQuit()
         {
+            if (LocalLiteFrameDiagnostics.Enabled)
+            {
+                LocalLiteFrameDiagnostics.Flush(isFinal: true);
+            }
             _lifecycle?.HandleApplicationQuit();
             WaitForShutdown("APP_QUIT");
         }
 
         private void OnDestroy()
         {
+            if (LocalLiteFrameDiagnostics.Enabled)
+            {
+                LocalLiteFrameDiagnostics.Flush(isFinal: true);
+            }
             if (_instance == this)
             {
                 _instance = null;

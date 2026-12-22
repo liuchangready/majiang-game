@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using Mahjong.Client;
 using Mahjong.Contracts;
@@ -953,6 +954,208 @@ namespace Mahjong.Unity.Tests.EditMode
                 Array.Empty<PlayerClockState>(),
                 false,
                 Array.Empty<string>());
+        }
+
+        [Test]
+        public void LocalLiteRunContext_MotionMode_PersistsUntilReset()
+        {
+            LocalLiteRunContext.ResetForTest();
+            Assert.AreEqual(V3MotionMode.Normal, LocalLiteRunContext.MotionMode);
+            LocalLiteRunContext.MotionMode = V3MotionMode.Off;
+            Assert.AreEqual(V3MotionMode.Off, LocalLiteRunContext.MotionMode);
+            LocalLiteRunContext.MotionMode = V3MotionMode.Reduced;
+            Assert.AreEqual(V3MotionMode.Reduced, LocalLiteRunContext.MotionMode);
+            LocalLiteRunContext.ResetForTest();
+            Assert.AreEqual(V3MotionMode.Normal, LocalLiteRunContext.MotionMode);
+        }
+
+        [Test]
+        public void LocalLiteRunContext_ApplyCliMotionModeOnce_PreservesManualOverrideAcrossContinuation()
+        {
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.ApplyCliMotionModeOnce(new[] { "Mahjong.exe", "--v3-motion-off" });
+            Assert.AreEqual(V3MotionMode.Off, LocalLiteRunContext.MotionMode);
+
+            // Player manually presses M mid-round to re-enable Normal motion
+            LocalLiteRunContext.MotionMode = V3MotionMode.Normal;
+            LocalLiteRunContext.MarkMotionModeOverridden();
+
+            // Re-entering TablePresenter.Start() on Settlement continuation must NOT overwrite manual mode back to Off
+            LocalLiteRunContext.ApplyCliMotionModeOnce(new[] { "Mahjong.exe", "--v3-motion-off" });
+            Assert.AreEqual(V3MotionMode.Normal, LocalLiteRunContext.MotionMode);
+
+            LocalLiteRunContext.ResetForTest();
+            LocalLiteRunContext.ApplyCliMotionModeOnce(new[] { "Mahjong.exe", "--v3-motion-reduced" });
+            Assert.AreEqual(V3MotionMode.Reduced, LocalLiteRunContext.MotionMode);
+            LocalLiteRunContext.ResetForTest();
+        }
+
+        [Test]
+        public void V3TableView_CancelDeclarations_HidesActiveHintAndArt()
+        {
+            V3TableView view = CreateV3View(out Canvas canvas, out _, out _);
+            try
+            {
+                view.ApplyState(new V3TableRenderState { HasBoardData = true, IsPrivateAuthorized = true });
+                Assert.IsTrue(view.BeginConfirmedDeclaration(V3DeclarationEffect.Pon, 10, 0, 1));
+                Assert.IsTrue(view.BeginConfirmedDeclaration(V3DeclarationEffect.Riichi, 11, 0, 1));
+                var hint = view.transform.Find("V3ConfirmedCallHint")!.GetComponent<TMPro.TextMeshProUGUI>();
+                var art = view.transform.Find("V3ConfirmedDeclaration")!.GetComponent<RawImage>();
+                Assert.IsTrue(hint.gameObject.activeSelf);
+
+                view.CancelDeclarations();
+                Assert.IsFalse(hint.gameObject.activeSelf);
+                Assert.IsFalse(art.enabled);
+                // Non-reset cancellation preserves coordinate monotonicity to prevent replay
+                Assert.IsFalse(view.BeginConfirmedDeclaration(V3DeclarationEffect.Riichi, 11, 0, 1));
+                // Resetting coordinate on auth loss allows fresh declaration in new authorization
+                view.CancelDeclarations(resetCoordinate: true);
+                Assert.IsTrue(view.BeginConfirmedDeclaration(V3DeclarationEffect.Pon, 10, 0, 1));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(canvas.gameObject);
+            }
+        }
+
+        [Test]
+        public void LocalLiteFrameDiagnostics_DefaultOffAndRejectsInvalidArgsNonLiteAndNonWindows()
+        {
+            LocalLiteRunContext.ResetForTest();
+            int prevRate = Application.targetFrameRate;
+            int prevVsync = QualitySettings.vSyncCount;
+            string root = Path.GetFullPath("build/diag-neg-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string diagPath = Path.Combine(root, "logs", "frame-diag.json");
+
+                Assert.IsFalse(LocalLiteFrameDiagnostics.ConfigureFromCli(
+                    new[] { "Mahjong.exe" }, true, RuntimePlatform.WindowsPlayer, root));
+                Assert.IsFalse(LocalLiteFrameDiagnostics.Enabled);
+
+                foreach (string bad in new[]
+                {
+                    "--v3-diag-fps",
+                    "--v3-diag-fps=",
+                    "--v3-diag-fps=0",
+                    "--v3-diag-fps=-30",
+                    "--v3-diag-fps=45",
+                    "--v3-diag-fps=144",
+                    "--v3-diag-fps=abc"
+                })
+                {
+                    Assert.IsFalse(LocalLiteFrameDiagnostics.ConfigureFromCli(
+                        new[] { "Mahjong.exe", bad }, true, RuntimePlatform.WindowsPlayer, root), bad);
+                    Assert.IsFalse(LocalLiteFrameDiagnostics.Enabled);
+                    Assert.AreEqual(0, LocalLiteFrameDiagnostics.TargetFps);
+                }
+
+                // Conflicting multiple flags must stay off
+                Assert.IsFalse(LocalLiteFrameDiagnostics.ConfigureFromCli(
+                    new[] { "Mahjong.exe", "--v3-diag-fps=30", "--v3-diag-fps=60" },
+                    true, RuntimePlatform.WindowsPlayer, root));
+                Assert.IsFalse(LocalLiteFrameDiagnostics.Enabled);
+
+                // Non-Lite must stay off
+                Assert.IsFalse(LocalLiteFrameDiagnostics.ConfigureFromCli(
+                    new[] { "Mahjong.exe", "--v3-diag-fps=60" },
+                    false, RuntimePlatform.WindowsPlayer, root));
+                Assert.IsFalse(LocalLiteFrameDiagnostics.Enabled);
+
+                // Non-Windows and Editor platforms must stay off
+                foreach (RuntimePlatform plat in new[]
+                {
+                    RuntimePlatform.Android,
+                    RuntimePlatform.OSXPlayer,
+                    RuntimePlatform.LinuxPlayer,
+                    RuntimePlatform.WindowsEditor
+                })
+                {
+                    Assert.IsFalse(LocalLiteFrameDiagnostics.ConfigureFromCli(
+                        new[] { "Mahjong.exe", "--v3-diag-fps=60" },
+                        true, plat, root), plat.ToString());
+                    Assert.IsFalse(LocalLiteFrameDiagnostics.Enabled);
+                }
+
+                Assert.AreEqual(prevRate, Application.targetFrameRate);
+                Assert.AreEqual(prevVsync, QualitySettings.vSyncCount);
+                Assert.IsFalse(File.Exists(diagPath));
+            }
+            finally
+            {
+                LocalLiteFrameDiagnostics.ResetForTest();
+                Application.targetFrameRate = prevRate;
+                QualitySettings.vSyncCount = prevVsync;
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
+        }
+
+        [TestCase(30)]
+        [TestCase(60)]
+        public void LocalLiteFrameDiagnostics_WindowsLocalLiteEnablesTargetFpsAndAvoidsPerFrameDiskIo(int targetFps)
+        {
+            LocalLiteRunContext.ResetForTest();
+            int prevRate = Application.targetFrameRate;
+            int prevVsync = QualitySettings.vSyncCount;
+            float prevScale = Time.timeScale;
+            float prevFixedDelta = Time.fixedDeltaTime;
+            string root = Path.GetFullPath("build/diag-pos-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                bool ok = LocalLiteFrameDiagnostics.ConfigureFromCli(
+                    new[] { "Mahjong.exe", "--v3-diag-fps=" + targetFps },
+                    true,
+                    RuntimePlatform.WindowsPlayer,
+                    root,
+                    applyFrameRate: true);
+                Assert.IsTrue(ok);
+                Assert.IsTrue(LocalLiteFrameDiagnostics.Enabled);
+                Assert.AreEqual(targetFps, LocalLiteFrameDiagnostics.TargetFps);
+                Assert.AreEqual(0, QualitySettings.vSyncCount);
+                Assert.AreEqual(targetFps, Application.targetFrameRate);
+                Assert.AreEqual(prevScale, Time.timeScale);
+                Assert.AreEqual(prevFixedDelta, Time.fixedDeltaTime);
+
+                double step = 1.0 / targetFps;
+                double t = 10.0;
+                int frame = 1;
+                string[] stages = { "boot", "menu", "table", "settlement", "table_secret:invalid" };
+                for (int s = 0; s < stages.Length; s++)
+                {
+                    for (int k = 0; k < 20; k++)
+                    {
+                        LocalLiteFrameDiagnostics.RecordFrame(frame++, t, stages[s]);
+                        t += step;
+                    }
+                    // Recording frames in memory must never trigger per-frame disk writes.
+                    Assert.AreEqual(0, LocalLiteFrameDiagnostics.DiskWrites);
+                }
+
+                Assert.IsFalse(File.Exists(LocalLiteFrameDiagnostics.OutputPath));
+                Assert.IsTrue(LocalLiteFrameDiagnostics.Flush(isFinal: true));
+                Assert.AreEqual(1, LocalLiteFrameDiagnostics.DiskWrites);
+                Assert.IsTrue(File.Exists(LocalLiteFrameDiagnostics.OutputPath));
+
+                var summary = LocalLiteFrameDiagnostics.BuildSummary(finalized: true);
+                Assert.IsNotNull(summary);
+                Assert.AreEqual(targetFps, summary!.targetFps);
+                Assert.AreEqual(99, summary.intervalCount);
+                Assert.That(summary.avgFps, Is.EqualTo(targetFps).Within(0.05));
+                Assert.AreEqual(5, summary.stages.Length);
+                Assert.AreEqual("table_secretinvalid", summary.stages[4].stage);
+
+                string json = File.ReadAllText(LocalLiteFrameDiagnostics.OutputPath!);
+                StringAssert.Contains("\"targetFps\": " + targetFps, json);
+                StringAssert.DoesNotContain("hand", json.ToLowerInvariant());
+                StringAssert.DoesNotContain("sleeve", json.ToLowerInvariant());
+            }
+            finally
+            {
+                LocalLiteFrameDiagnostics.ResetForTest();
+                Assert.AreEqual(prevRate, Application.targetFrameRate);
+                Assert.AreEqual(prevVsync, QualitySettings.vSyncCount);
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
         }
     }
 }

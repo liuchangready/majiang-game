@@ -252,5 +252,32 @@ namespace Mahjong.Unity.TableModel.Tests
             after.PublicView.Board.Players[1].HandCount = 13;
             Assert.Null(V3ConfirmedDiscard.FindPublicDraw(Project(before), Project(after), new[] { evt }));
         }
+
+        [Fact]
+        public void SameFaceRedFiveAndOrdinaryFivePreserveEntityAndRejectUnauthorizedOrDuplicateBatch()
+        {
+            var before = P43TestData.PlayerSnapshot();
+            before.PrivateView.ClosedTiles.Clear();
+            // 5m ordinary (16, 17, 18) and red-5m (19) plus filler (avoiding P43 melds 30..32 & discard 40)
+            before.PrivateView.ClosedTiles.AddRange(new uint[] { 0, 1, 2, 3, 4, 5, 16, 17, 19, 24, 25, 26, 27 });
+            before.PrivateView.DrawnTileId = 18;
+            var after = before.Clone();
+            after.StateVersion = 6; after.EventSeq = 106; after.Cursor.ProjectionSeq++;
+            after.PrivateView.ClosedTiles.Remove(19);
+            after.PrivateView.ClosedTiles.Add(18);
+            after.PrivateView.ClearDrawnTileId();
+            after.PublicView.Board.Players[0].Discards.Add(new DiscardView { TileId = 19, TurnNumber = 6 });
+
+            var evt = Discard(19, 106, 0);
+            Assert.Same(evt, V3ConfirmedDiscard.Find(Project(before), Project(after), new[] { evt }));
+            // Discarding ordinary 5m (16) does not match red-5m (19) river append
+            Assert.Null(V3ConfirmedDiscard.Find(Project(before), Project(after), new[] { Discard(16, 106, 0) }));
+            // Duplicate event in same batch is rejected
+            Assert.Null(V3ConfirmedDiscard.Find(Project(before), Project(after), new[] { evt, evt }));
+            // Spectator/unauthorized projection rejects own private discard pairing
+            var spectatorAfter = after.Clone();
+            spectatorAfter.PrivateView = null;
+            Assert.Null(V3ConfirmedDiscard.Find(Project(before), Project(spectatorAfter), new[] { evt }));
+        }
     }
 }

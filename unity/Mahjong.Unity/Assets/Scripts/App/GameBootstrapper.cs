@@ -96,6 +96,11 @@ namespace Mahjong.Unity.App
 
             AppRoot.EnsureInitialized(_config, _theme,
                 string.IsNullOrWhiteSpace(persistentDataPath) ? _config.localLiteDataRoot : persistentDataPath);
+            LocalLiteFrameDiagnostics.ConfigureFromCli(
+                args,
+                _config.localLiteMode && LocalLiteRunContext.Enabled,
+                Application.platform,
+                LocalLiteRunContext.RunRoot);
         }
 
         private async void Start()

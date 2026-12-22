@@ -122,6 +122,8 @@ namespace Mahjong.Unity.UI.Prototype
             _declarationArt.enabled = true;
         }
 
+        public void CancelDeclarations(bool resetCoordinate = false) => ClearDeclarations(resetCoordinate);
+
         private void ClearDeclarations(bool resetCoordinate)
         {
             _declarationActive = false;

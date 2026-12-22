@@ -415,10 +415,14 @@ namespace Mahjong.Unity.Table
         {
             if (LocalLiteRunContext.Enabled && Application.platform == RuntimePlatform.WindowsPlayer)
                 _autoSortHand = PlayerPrefs.GetInt(AutoSortHandPreferenceKey, 1) != 0;
-            if (LocalLiteRunContext.Enabled &&
-                Array.IndexOf(Environment.GetCommandLineArgs(), "--legacy-table-ui") >= 0)
+            if (LocalLiteRunContext.Enabled)
             {
-                LocalLiteRunContext.UseLegacyTableUi = true;
+                string[] cliArgs = Environment.GetCommandLineArgs();
+                if (Array.IndexOf(cliArgs, "--legacy-table-ui") >= 0)
+                {
+                    LocalLiteRunContext.UseLegacyTableUi = true;
+                }
+                LocalLiteRunContext.ApplyCliMotionModeOnce(cliArgs);
             }
             WireButtons();
             WireControlButtons();
@@ -458,10 +462,16 @@ namespace Mahjong.Unity.Table
                 {
                     V3MotionMode mode = (V3MotionMode)(((int)_v3TableView.MotionMode + 1) % 3);
                     _v3TableView.SetMotionMode(mode);
+                    if (LocalLiteRunContext.Enabled)
+                    {
+                        LocalLiteRunContext.MotionMode = mode;
+                        LocalLiteRunContext.MarkMotionModeOverridden();
+                    }
+                    if (_latestView != null) SyncDisplayedScoreBridge(_latestView);
                     ClearCheatFeeFlash();
                     UpdateStatusText(mode == V3MotionMode.Normal ? "动画：正常" : mode == V3MotionMode.Reduced ? "动画：减少动态" : "动画：关闭");
                 }
-                if (Keyboard.current.fKey.wasPressedThisFrame) { _v3TableView.FastForwardMotion(); _v3TableView.FinishMarkAnimation(); ClearCheatFeeFlash(); }
+                if (Keyboard.current.fKey.wasPressedThisFrame) { _v3TableView.FastForwardMotion(); _v3TableView.CancelDeclarations(); _v3TableView.FinishMarkAnimation(); ClearCheatFeeFlash(); }
             }
             if (UiInputLifecycle.Instance.IsPaused || !UiInputLifecycle.Instance.AcceptingInput)
             {
@@ -927,6 +937,7 @@ namespace Mahjong.Unity.Table
             ClearCheatFeeFlash();
             _v3TableView?.CancelMarkPulse();
             _v3TableView?.FastForwardMotion("lifecycle-suspended");
+            _v3TableView?.CancelDeclarations();
             RecordLifecycleFence();
 
             if (_sessionView != null)
@@ -1927,6 +1938,8 @@ namespace Mahjong.Unity.Table
                     if (_sleeveMotionDiagnostic == 8) _sleeveMotionDiagnostic = decisionPreemptedMotion ? 9 : 10;
                     _v3TableView.FastForwardMotion(isBaselineTransition ? "baseline" : authorizationLost ? "authorization-lost" :
                         decisionPreemptedMotion ? "decision-preempted" : nextView.Paused ? "paused" : "control-or-binding-changed");
+                    if (isBaselineTransition || authorizationLost || nextView.Paused)
+                        _v3TableView.CancelDeclarations(resetCoordinate: authorizationLost);
                 }
                 else
                 {
@@ -2863,7 +2876,12 @@ namespace Mahjong.Unity.Table
             }
 
             _v3TableView.ApplyState(state);
-            if (LocalLiteRunContext.Enabled && view.Identity.IsPrivateAuthorized &&
+            SyncDisplayedScoreBridge(view);
+        }
+
+        private void SyncDisplayedScoreBridge(PlayerTableViewState view)
+        {
+            if (_v3TableView != null && LocalLiteRunContext.Enabled && view.Identity.IsPrivateAuthorized &&
                 view.Board.Phase is not (PlayerGamePhase.RoundEnd or PlayerGamePhase.MatchEnd) &&
                 view.Board.Scores.Count == 4 && _navigation is ILocalLiteDisplayedScoreBridge scoreBridge)
             {
@@ -7173,6 +7191,10 @@ namespace Mahjong.Unity.Table
                 _v3TableView.WallClearSelectionRequested += OnV3WallClearSelectionRequested;
                 _v3TableView.WallModeRequested += OnV3WallModeRequested;
                 _v3TableView.WallVisibilityChanged += OnV3WallVisibilityChanged;
+            }
+            if (LocalLiteRunContext.Enabled && _v3TableView != null && _v3TableView.MotionMode != LocalLiteRunContext.MotionMode)
+            {
+                _v3TableView.SetMotionMode(LocalLiteRunContext.MotionMode);
             }
             EnsureHandSortButton();
 

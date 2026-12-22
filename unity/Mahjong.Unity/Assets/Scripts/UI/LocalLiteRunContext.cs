@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.IO;
+using Mahjong.Unity.UI.Prototype;
 using UnityEngine;
 
 namespace Mahjong.Unity.UI
@@ -31,6 +32,8 @@ namespace Mahjong.Unity.UI
 
         public static bool Enabled { get; private set; }
         public static bool UseLegacyTableUi { get; set; }
+        public static V3MotionMode MotionMode { get; set; } = V3MotionMode.Normal;
+        private static bool _cliMotionApplied;
         public static string? RunRoot { get; private set; }
         public static string CurrentCaseId { get; private set; } = "random";
         public static string CurrentStage { get; private set; } = "boot";
@@ -40,11 +43,31 @@ namespace Mahjong.Unity.UI
 
         public static void SetPublicError(string? error) => LastPublicError = error;
 
+        public static void ApplyCliMotionModeOnce(string[]? cliArgs)
+        {
+            if (_cliMotionApplied) return;
+            _cliMotionApplied = true;
+            if (cliArgs == null) return;
+            if (Array.IndexOf(cliArgs, "--v3-motion-off") >= 0)
+            {
+                MotionMode = V3MotionMode.Off;
+            }
+            else if (Array.IndexOf(cliArgs, "--v3-motion-reduced") >= 0)
+            {
+                MotionMode = V3MotionMode.Reduced;
+            }
+        }
+
+        public static void MarkMotionModeOverridden() => _cliMotionApplied = true;
+
         public static void ResetForTest()
         {
             Application.logMessageReceived -= CapturePublicDiagnostic;
             Enabled = false;
             UseLegacyTableUi = false;
+            MotionMode = V3MotionMode.Normal;
+            _cliMotionApplied = false;
+            LocalLiteFrameDiagnostics.ResetForTest();
             RunRoot = null;
             CurrentCaseId = "random";
             CurrentStage = "boot";
@@ -116,6 +139,7 @@ namespace Mahjong.Unity.UI
                 File.AppendAllText(Path.Combine(root, "logs", "cases.jsonl"), line);
                 File.WriteAllText(Path.Combine(root, "current-case.json"), line);
                 LastFailure = null;
+                if (LocalLiteFrameDiagnostics.Enabled) LocalLiteFrameDiagnostics.Flush(isFinal: false);
                 return true;
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
