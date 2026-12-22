@@ -88,14 +88,14 @@ namespace Mahjong.Domain
                 throw new ArgumentException("Tile mark group id cannot be blank.", nameof(groupId));
             }
 
-            if (tiles == null || tiles.Count != 4)
+            if (tiles == null || tiles.Count != TileMarkGroup.Size)
             {
-                throw new ArgumentException("Tile mark requires exactly four physical tiles.", nameof(tiles));
+                throw new ArgumentException("Tile mark requires exactly three physical tiles.", nameof(tiles));
             }
 
             var seen = new bool[TileId.Count];
-            var copy = new TileId[4];
-            for (int i = 0; i < 4; i++)
+            var copy = new TileId[TileMarkGroup.Size];
+            for (int i = 0; i < TileMarkGroup.Size; i++)
             {
                 TileId tile = tiles[i];
                 if (seen[tile.Value])
@@ -199,7 +199,7 @@ namespace Mahjong.Domain
             switch (action)
             {
                 case RoundCheatAction.SubmitTileMark:
-                    if (GroupId == null || Tiles.Count != 4 || OfferId != null || Keep.HasValue ||
+                    if (GroupId == null || Tiles.Count != TileMarkGroup.Size || OfferId != null || Keep.HasValue ||
                         WindowId != null || Action.HasValue || HandTile.HasValue || TargetSlot.HasValue)
                     {
                         throw new ArgumentException("The payload does not match SubmitTileMark.");

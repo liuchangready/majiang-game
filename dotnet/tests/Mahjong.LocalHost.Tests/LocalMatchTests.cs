@@ -379,9 +379,62 @@ namespace Mahjong.LocalHost.Tests
                 Directory.Delete(root, true);
             }
         }
+        [Fact]
+        public async Task TileMarksTrackTheSameCopiesThroughTwoMoreRoundsAndColdReopens()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            var options = new LocalMatchHostOptions
+            {
+                SaveDirectory = Path.Combine(harness.Root, "marks"),
+                MatchId = "match-marks",
+                OwnerInstanceId = "owner-marks",
+                LeaseDuration = TimeSpan.FromMinutes(5),
+                Environment = harness.Options.Environment,
+                Rules = new MatchRuleConfig(MatchLength.Tonpuusen, handsPerWind: 4, allowWestExtension: false)
+            };
+
+            uint[] ids = Array.Empty<uint>();
+            for (int index = 0; index < 4; index++)
+            {
+                await using var match = await LocalMatchCoordinator.OpenAsync(options, ct);
+                LocalMatchRound round = await match.OpenRoundAsync(ct);
+                var played = await PlayRoundAsync(round, ct, async (session, token) =>
+                {
+                    PlayerSnapshot snapshot = session.PlayerSnapshot!;
+                    if (index == 0)
+                    {
+                        ids = snapshot.PrivateView.ClosedTiles.Take(2).Append(snapshot.PrivateView.DrawnTileId).ToArray();
+                        snapshot = await LocalHostCheatTests.SendCheatAsync(session, CommandKind.SubmitTileMark,
+                            CommandPayloadFactory.SubmitTileMark(snapshot.RoundId, "local-direct", 0UL, ids),
+                            "mark-start", token);
+                        Assert.Equal(110, snapshot.PrivateView.Cheat.CheatPoints);
+                    }
+                    var marks = snapshot.PrivateView.Cheat.TileMark;
+                    if (index == 3)
+                    {
+                        Assert.True(marks == null || marks.Groups.Count == 0);
+                        return;
+                    }
+
+                    var group = Assert.Single(marks!.Groups);
+                    Assert.Equal(2 - index, group.FutureRoundsRemaining);
+                    Assert.Equal(ids.OrderBy(x => x), group.Tiles.Select(t => t.TileId).OrderBy(x => x));
+                    Assert.All(group.Tiles, tile => Assert.NotEmpty(tile.Area));
+                    Assert.DoesNotContain(marks.SelectableTileIds, id => ids.Contains(id));
+                });
+                if (index == 0)
+                    Assert.Contains(played.Final.PrivateView.Cheat.TileMark.Groups[0].Tiles,
+                        tile => tile.TileId == ids[2] && (tile.Area == "DISCARD" || tile.Area == "MELD"));
+                await match.CompleteRoundAsync(ct);
+                await played.Session.CloseAsync("TEST_DONE", CancellationToken.None);
+            }
+        }
+
         private static async Task<(TableSession Session, PlayerSnapshot Final)> PlayRoundAsync(
             LocalMatchRound round,
-            CancellationToken ct)
+            CancellationToken ct,
+            Func<TableSession, CancellationToken, Task>? onReady = null)
         {
             var session = new TableSession(round.Channel, new InMemoryOutboxStore());
             using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -412,6 +465,7 @@ namespace Mahjong.LocalHost.Tests
                 }
 
                 Assert.Equal(TableConnectionState.Ready, session.State);
+                if (onReady != null) await onReady(session, pumpCts.Token);
                 for (int step = 0; step < 400; step++)
                 {
                     PlayerSnapshot? snapshot = session.PlayerSnapshot;

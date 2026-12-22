@@ -316,6 +316,14 @@ namespace Mahjong.TableRuntime
         /// </summary>
         public TableFuritenSnapshot FuritenForHost => _furiten;
 
+        /// <summary>Immutable owner marks for the host's match handoff after settlement.</summary>
+        public TileMarkState GetTerminalMarksForHost()
+        {
+            if (GetRoundResult() == null || _cheat == null)
+                throw new InvalidOperationException("A terminal round with cheats is required.");
+            return _cheat.TileMarks;
+        }
+
         /// <summary>
         /// Host-only read of one seat's physical hand for local AI candidate construction. The
         /// returned tile map is immutable; the AI still reasons outside the actor and its result
@@ -6913,9 +6921,9 @@ namespace Mahjong.TableRuntime
                     noSleeveOffer &&
                     noBeamOffer &&
                     _cheatEconomy.TryGetCost(CheatEconomyConfig.TileMarkCostKey, out int markCost) &&
-                    markCost > 0 &&
+                    markCost == TileMarkGroup.Cost &&
                     points >= markCost &&
-                    cheat.TileMarks.GroupsForSeat(seat).Count < 3)
+                    cheat.TileMarks.GroupsForSeat(seat).Count < TileMarkGroup.MaxGroups)
                 {
                     var marked = new HashSet<int>();
                     IReadOnlyList<TileId> markedTiles = cheat.TileMarks.MarkedTilesForSeat(seat);
@@ -6924,11 +6932,11 @@ namespace Mahjong.TableRuntime
                         marked.Add(markedTiles[i].Value);
                     }
 
-                    if (marked.Count <= 8)
+                    if (marked.Count + TileMarkGroup.Size <= TileMarkGroup.MaxTiles)
                     {
                         IReadOnlyList<TileId> hand = _round.Tiles.TilesInZone(TileZone.Hand, seat);
-                        var markTiles = new List<TileId>(4);
-                        for (int i = 0; i < hand.Count && markTiles.Count < 4; i++)
+                        var markTiles = new List<TileId>(TileMarkGroup.Size);
+                        for (int i = 0; i < hand.Count && markTiles.Count < TileMarkGroup.Size; i++)
                         {
                             if (!marked.Contains(hand[i].Value))
                             {
@@ -6936,7 +6944,7 @@ namespace Mahjong.TableRuntime
                             }
                         }
 
-                        if (markTiles.Count == 4)
+                        if (markTiles.Count == TileMarkGroup.Size)
                         {
                             plans.Add(AiCheatPlan(
                                 seat,

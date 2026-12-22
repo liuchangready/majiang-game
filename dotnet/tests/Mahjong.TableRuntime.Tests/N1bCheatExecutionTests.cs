@@ -29,7 +29,7 @@ namespace Mahjong.TableRuntime.Tests
             await using ActorHarness harness = CreateHarness();
             RoundStateMachine round = harness.InitialRound;
             IReadOnlyList<TileId> hand = round.Tiles.TilesInZone(TileZone.Hand, 0);
-            TileId[] tiles = hand.Take(4).ToArray();
+            TileId[] tiles = hand.Take(3).ToArray();
 
             TableOperationResult result = await harness.Actor.SubmitCheatAsync(
                 Cheat(
@@ -48,8 +48,8 @@ namespace Mahjong.TableRuntime.Tests
             Assert.Equal(RoundEventType.CheatApplied, result.Events[0].Type);
             Assert.False(result.Events[0].IsCheatEvent);
             Assert.Equal(CheatEventKind.CheatPointsChanged, result.Events[1].Cheat!.Event.Kind);
-            Assert.Equal(-5, result.Events[1].Cheat!.Event.Amount);
-            Assert.Equal(995, result.Events[1].Cheat!.Event.NewBalance);
+            Assert.Equal(-10, result.Events[1].Cheat!.Event.Amount);
+            Assert.Equal(990, result.Events[1].Cheat!.Event.NewBalance);
             Assert.Equal(CheatEventKind.TileMarkApplied, result.Events[2].Cheat!.Event.Kind);
             Assert.Equal("g1", result.Events[2].Cheat!.Event.GroupId);
 
@@ -76,7 +76,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using ActorHarness harness = CreateHarness();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
 
             TableOperationResult first = await harness.Actor.SubmitCheatAsync(
                 Cheat(
@@ -111,7 +111,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using ActorHarness harness = CreateHarness();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
 
             (string Name, TableCheatCommandEnvelope Envelope)[] cases =
             {
@@ -574,7 +574,7 @@ namespace Mahjong.TableRuntime.Tests
                     0,
                     RoundCheatAction.SubmitTileMark,
                     "mark-fail",
-                    RoundCheatPayload.TileMark("g1", round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray()),
+                    RoundCheatPayload.TileMark("g1", round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray()),
                     0,
                     "mark-fail"),
                 TestContext.Current.CancellationToken);
@@ -588,13 +588,13 @@ namespace Mahjong.TableRuntime.Tests
                     0,
                     RoundCheatAction.SubmitTileMark,
                     "mark-retry",
-                    RoundCheatPayload.TileMark("g1", round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray()),
+                    RoundCheatPayload.TileMark("g1", round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray()),
                     0,
                     "mark-retry"),
                 TestContext.Current.CancellationToken);
             Assert.Equal(TableOperationStatus.Accepted, retry.Status);
             Assert.Equal(1UL, retry.CommandVersion!.Value.Value);
-            Assert.Equal(995, retry.Events.Single(e => e.Cheat?.Event.Kind == CheatEventKind.CheatPointsChanged).Cheat!.Event.NewBalance);
+            Assert.Equal(990, retry.Events.Single(e => e.Cheat?.Event.Kind == CheatEventKind.CheatPointsChanged).Cheat!.Event.NewBalance);
         }
 
         [Fact]
@@ -625,7 +625,7 @@ namespace Mahjong.TableRuntime.Tests
                     0,
                     RoundCheatAction.SubmitTileMark,
                     "mark-terminal",
-                    RoundCheatPayload.TileMark("g1", round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray()),
+                    RoundCheatPayload.TileMark("g1", round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray()),
                     1,
                     "mark-terminal"),
                 TestContext.Current.CancellationToken);
@@ -755,7 +755,7 @@ namespace Mahjong.TableRuntime.Tests
                 null,
                 durable);
 
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
             TableCheatCommandEnvelope envelope = DurableCheat(
                 round.RoundId,
                 0,
@@ -992,7 +992,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using ActorHarness harness = CreateHarness();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(3).ToArray();
             TableOperationResult rejected = await harness.Actor.SubmitCheatAsync(
                 Cheat(round.RoundId, 1, RoundCheatAction.SubmitTileMark, "mark-wrong-seat",
                     RoundCheatPayload.TileMark("g1", tiles), 0, "mark-wrong-seat"),
@@ -1014,7 +1014,7 @@ namespace Mahjong.TableRuntime.Tests
                 0L,
                 new[] { new LegalActionOption(LegalActionKind.Tsumo, 0, null) });
             Assert.Equal(TableOperationStatus.Configured, (await harness.OpenDecisionAsync(pending)).Status);
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
 
             TableOperationResult wrongDecision = await harness.Actor.SubmitCheatAsync(
                 Cheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "mark-wrong",
@@ -1046,7 +1046,7 @@ namespace Mahjong.TableRuntime.Tests
                 0L,
                 new[] { new LegalActionOption(LegalActionKind.Tsumo, 0, null) });
             Assert.Equal(TableOperationStatus.Configured, (await harness.OpenDecisionAsync(pending)).Status);
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
 
             TableOperationResult accepted = await harness.Actor.SubmitCheatAsync(
                 Cheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "mark-1",
@@ -1104,7 +1104,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using DurableHarness harness = await CreateDurableCheatHarnessAsync();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
             TableOperationResult first = await harness.Actor.SubmitCheatAsync(
                 DurableCheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "mark-1",
                     RoundCheatPayload.TileMark("g1", tiles), 0, harness.Scope),
@@ -1339,15 +1339,15 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using ActorHarness harness = CreateHarness();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(8).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(6).ToArray();
             Assert.Equal(TableOperationStatus.Accepted, (await harness.Actor.SubmitCheatAsync(
                 Cheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "r1",
-                    RoundCheatPayload.TileMark("g1", tiles.Take(4).ToArray()), 0, "first"),
+                    RoundCheatPayload.TileMark("g1", tiles.Take(3).ToArray()), 0, "first"),
                 TestContext.Current.CancellationToken)).Status);
 
             var mismatched = new TableCheatCommandEnvelope(
                 new RoundCheatCommand(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "r1",
-                    RoundCheatPayload.TileMark("g2", tiles.Skip(4).ToArray())),
+                    RoundCheatPayload.TileMark("g2", tiles.Skip(3).ToArray())),
                 new RequestId("r2"), new StateVersion(1), new OwnerEpoch(1), new ControlEpoch(0),
                 null, 0, new RequestScopeId("scope-1"), "CHEAT", TablePayloadSha256.Compute(new byte[] { 2 }));
             TableOperationResult result = await harness.Actor.SubmitCheatAsync(
@@ -1355,7 +1355,7 @@ namespace Mahjong.TableRuntime.Tests
             Assert.Equal(TableOperationStatus.Rejected, result.Status);
             Assert.Empty(result.Events);
             Assert.Single(GetCheat(harness.Actor)!.TileMarks.Groups);
-            Assert.Equal(995, GetCheat(harness.Actor)!.Ledger.BalanceOf(0));
+            Assert.Equal(990, GetCheat(harness.Actor)!.Ledger.BalanceOf(0));
         }
 
         [Fact]
@@ -1363,7 +1363,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using ActorHarness harness = CreateHarness();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] seat1Tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(4).ToArray();
+            TileId[] seat1Tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(3).ToArray();
             TableOperationResult first = await harness.Actor.SubmitCheatAsync(
                 Cheat(round.RoundId, 1, RoundCheatAction.SubmitTileMark, "reject-once",
                     RoundCheatPayload.TileMark("g", seat1Tiles), 0, "same"),
@@ -1379,7 +1379,7 @@ namespace Mahjong.TableRuntime.Tests
             Assert.Equal(first.ReasonCode, replay.ReasonCode);
             Assert.Empty(replay.Events);
 
-            TileId[] seat0Tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(4).ToArray();
+            TileId[] seat0Tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(3).ToArray();
             TableCheatCommandEnvelope accepted = Cheat(
                 round.RoundId, 1, RoundCheatAction.SubmitTileMark, "scope-request",
                 RoundCheatPayload.TileMark("g0", seat0Tiles), 1, "scope-request");
@@ -1484,7 +1484,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using DurableHarness harness = await CreateDurableCheatHarnessAsync();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
             Assert.Equal(TableOperationStatus.Accepted, (await harness.Actor.SubmitCheatAsync(
                 DurableCheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "bind",
                     RoundCheatPayload.TileMark("bind", tiles), 0, harness.Scope),
@@ -1509,7 +1509,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using DurableHarness harness = await CreateDurableCheatHarnessAsync();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
             harness.Store.ArmedFaultPoint = TableStoreFaultPoint.BeforeApply;
             TableOperationResult failed = await harness.Actor.SubmitCheatAsync(
                 DurableCheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "fault",
@@ -1824,7 +1824,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using DurableHarness harness = await CreateDurableCheatHarnessAsync();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
             Assert.Equal(TableOperationStatus.Accepted, (await harness.Actor.SubmitCheatAsync(
                 DurableCheat(round.RoundId, 0, RoundCheatAction.SubmitTileMark, "old-owner-first",
                     RoundCheatPayload.TileMark("g1", tiles), 0, harness.Scope),
@@ -1846,14 +1846,14 @@ namespace Mahjong.TableRuntime.Tests
 
             await using ActorHarness concurrent = CreateHarness();
             TileId[] concurrentTiles = concurrent.InitialRound.Tiles
-                .TilesInZone(TileZone.Hand, 0).Take(8).ToArray();
+                .TilesInZone(TileZone.Hand, 0).Take(6).ToArray();
             Task<TableOperationResult> first = concurrent.Actor.SubmitCheatAsync(
                 Cheat("round-1", 0, RoundCheatAction.SubmitTileMark, "parallel-1",
-                    RoundCheatPayload.TileMark("p1", concurrentTiles.Take(4).ToArray()), 0, "parallel-1"),
+                    RoundCheatPayload.TileMark("p1", concurrentTiles.Take(3).ToArray()), 0, "parallel-1"),
                 TestContext.Current.CancellationToken).AsTask();
             Task<TableOperationResult> second = concurrent.Actor.SubmitCheatAsync(
                 Cheat("round-1", 0, RoundCheatAction.SubmitTileMark, "parallel-2",
-                    RoundCheatPayload.TileMark("p2", concurrentTiles.Skip(4).ToArray()), 0, "parallel-2"),
+                    RoundCheatPayload.TileMark("p2", concurrentTiles.Skip(3).ToArray()), 0, "parallel-2"),
                 TestContext.Current.CancellationToken).AsTask();
             TableOperationResult[] results = await Task.WhenAll(first, second);
             Assert.Equal(1, results.Count(r => r.Status == TableOperationStatus.Accepted));
@@ -1907,7 +1907,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using ActorHarness harness = CreateHarness(cheatRequestBindingCapacity: 2);
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(4).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 1).Take(3).ToArray();
             TableOperationResult first = await harness.Actor.SubmitCheatAsync(
                 Cheat(round.RoundId, 1, RoundCheatAction.SubmitTileMark, "bound-1",
                     RoundCheatPayload.TileMark("g1", tiles), 0, "bound-1"),
@@ -1940,13 +1940,13 @@ namespace Mahjong.TableRuntime.Tests
         {
             await using DurableHarness harness = await CreateDurableCheatHarnessAsync();
             RoundStateMachine round = harness.InitialRound;
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(8).ToArray();
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(6).ToArray();
             TableCheatCommandEnvelope first = DurableCheat(
                 round.RoundId, 0, RoundCheatAction.SubmitTileMark, "cold-first",
-                RoundCheatPayload.TileMark("g1", tiles.Take(4).ToArray()), 0, harness.Scope);
+                RoundCheatPayload.TileMark("g1", tiles.Take(3).ToArray()), 0, harness.Scope);
             TableCheatCommandEnvelope second = DurableCheat(
                 round.RoundId, 0, RoundCheatAction.SubmitTileMark, "cold-second",
-                RoundCheatPayload.TileMark("g2", tiles.Skip(4).ToArray()), 1, harness.Scope);
+                RoundCheatPayload.TileMark("g2", tiles.Skip(3).ToArray()), 1, harness.Scope);
             Assert.Equal(TableOperationStatus.Accepted, (await harness.Actor.SubmitCheatAsync(
                 first, TestContext.Current.CancellationToken)).Status);
             TableOperationResult original = await harness.Actor.SubmitCheatAsync(

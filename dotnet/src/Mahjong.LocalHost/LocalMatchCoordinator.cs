@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Domain;
+using Mahjong.Domain.Cheat;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -31,6 +32,9 @@ namespace Mahjong.LocalHost
         public ILocalAiDecisionObserver? AiDecisionObserver { get; set; }
 
         public bool DeclareAgariYameAtFinalRound { get; set; }
+
+        /// <summary>Trusted opening result keyed by round id. Only applied on a fresh deal.</summary>
+        public Func<string, IReadOnlyCollection<int>>? ConfirmedSeeThroughSeats { get; set; }
 
         /// <summary>
         /// Test-only deterministic round seam. Production leaves this null and uses the trusted
@@ -472,6 +476,8 @@ namespace Mahjong.LocalHost
             }
 
             roundOptions.InitialRound = initialRound;
+            roundOptions.ConfirmedSeeThroughSeats = _options.ConfirmedSeeThroughSeats;
+            roundOptions.MatchCheatState = LocalSnapshotFacts.InitialCheatState.WithTileMarks(state.Marks);
             var channel = (LocalTableChannel)await LocalTableHost.CreateChannelAsync(roundOptions, cancellationToken);
             string ticket = LocalTableHost.IssueTicket(roundOptions);
             lock (_gate)
@@ -541,6 +547,13 @@ namespace Mahjong.LocalHost
                 }
 
                 next = _state.ApplyResult(result, _options.MatchId, _options.Rules, _options.DeclareAgariYameAtFinalRound);
+                if (!next.Finished)
+                {
+                    TileMarkTransition settled = runtime.TerminalMarks.CompleteRound(result.RoundId);
+                    if (!settled.Success)
+                        throw new InvalidOperationException("Cannot settle tile marks: " + settled.Error);
+                    next.Marks = settled.State;
+                }
                 LocalMatchStateCodec.Save(_statePath, next, _state.Version);
                 _state = next;
                 _ticket = null;
@@ -609,6 +622,7 @@ namespace Mahjong.LocalHost
 
     internal sealed class LocalMatchState
     {
+        public TileMarkState Marks { get; set; } = new TileMarkState();
         public string MatchId { get; private set; } = string.Empty;
         public int Version { get; private set; }
         public int Ordinal { get; private set; }
@@ -1009,6 +1023,12 @@ namespace Mahjong.LocalHost
                     writer.Write(record.RemainingRiichiSticks);
                 }
 
+                // Reuse the validated checkpoint format. Only marks survive the round.
+                var carry = LocalSnapshotFacts.InitialCheatState.WithTileMarks(state.Marks);
+                byte[] marks = TableCheatLedgerCheckpointCodec.Encode(TableCheatLedgerCheckpoint.FromCheatState(carry));
+                writer.Write(marks.Length);
+                writer.Write(marks);
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -1109,6 +1129,15 @@ namespace Mahjong.LocalHost
                     }
 
                     var state = new LocalMatchState();
+                    // Earlier match saves ended immediately after the results list.
+                    if (body.Position < body.Length)
+                    {
+                        int size = bodyReader.ReadInt32();
+                        if (size <= 0 || size != body.Length - body.Position)
+                            throw new InvalidDataException("Invalid match tile-mark checkpoint length.");
+                        state.Marks = TableCheatLedgerCheckpointCodec.Decode(bodyReader.ReadBytes(size))
+                            .RestoreCheatState().TileMarks;
+                    }
                     state.Restore(
                         matchId,
                         version,

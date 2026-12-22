@@ -54,27 +54,29 @@ namespace Mahjong.Domain.Tests
             var state = new TileMarkState();
             state = state.RegisterDealtRound(CheatTestBench.RoundId).State;
 
-            TileMarkTransition added = state.AddGroup(Group("g1", 0, 0, 1, 2, 3));
+            TileMarkTransition added = state.AddGroup(Group("g1", 0, 0, 1, 2));
             Assert.True(added.Success);
             Assert.Single(added.State.Groups);
 
-            Assert.True(ReferenceEquals(added.State, added.State.AddGroup(Group("g1", 0, 0, 1, 2, 3)).State), "identical content replays");
+            Assert.True(ReferenceEquals(added.State, added.State.AddGroup(Group("g1", 0, 0, 1, 2)).State), "identical content replays");
 
-            Assert.False(added.State.AddGroup(Group("g1", 0, 4, 5, 6, 7)).Success);
-            Assert.Equal(TileMarkError.GroupIdConflict, added.State.AddGroup(Group("g1", 0, 4, 5, 6, 7)).Error);
+            Assert.False(added.State.AddGroup(Group("g1", 0, 4, 5, 6)).Success);
+            Assert.Equal(TileMarkError.GroupIdConflict, added.State.AddGroup(Group("g1", 0, 4, 5, 6)).Error);
 
             TileMarkState three = added.State
-                .AddGroup(Group("g2", 0, 4, 5, 6, 7)).State
-                .AddGroup(Group("g3", 0, 8, 9, 10, 11)).State;
+                .AddGroup(Group("g2", 0, 4, 5, 6)).State
+                .AddGroup(Group("g3", 0, 8, 9, 10)).State;
             Assert.Equal(3, three.Groups.Count);
 
-            Assert.False(three.AddGroup(Group("g4", 0, 12, 13, 14, 15)).Success);
-            Assert.Equal(TileMarkError.GroupLimitExceeded, three.AddGroup(Group("g4", 0, 12, 13, 14, 15)).Error);
+            var four = three.AddGroup(Group("four", 0, 3, 7, 11)).State;
+            Assert.Equal(12, four.MarkedTilesForSeat(0).Count);
+            Assert.False(four.AddGroup(Group("g4", 0, 12, 13, 14)).Success);
+            Assert.Equal(TileMarkError.GroupLimitExceeded, four.AddGroup(Group("g4", 0, 12, 13, 14)).Error);
 
-            Assert.False(added.State.AddGroup(Group("g2", 0, 0, 4, 5, 6)).Success);
-            Assert.Equal(TileMarkError.TileOverlap, added.State.AddGroup(Group("g2", 0, 0, 4, 5, 6)).Error);
+            Assert.False(added.State.AddGroup(Group("g2", 0, 0, 4, 5)).Success);
+            Assert.Equal(TileMarkError.TileOverlap, added.State.AddGroup(Group("g2", 0, 0, 4, 5)).Error);
 
-            TileMarkTransition crossSeat = added.State.AddGroup(Group("other", 1, 0, 1, 2, 3));
+            TileMarkTransition crossSeat = added.State.AddGroup(Group("other", 1, 0, 1, 2));
             Assert.True(crossSeat.Success, "different seats may mark the same tiles");
         }
 
@@ -82,30 +84,48 @@ namespace Mahjong.Domain.Tests
         public void AddGroup_RequiresCurrentUnsettledRound()
         {
             var state = new TileMarkState();
-            Assert.False(state.AddGroup(Group("g1", 0, 0, 1, 2, 3)).Success);
+            Assert.False(state.AddGroup(Group("g1", 0, 0, 1, 2)).Success);
 
             TileMarkState registered = state.RegisterDealtRound("r1").State;
             TileMarkState settled = registered.CompleteRound("r1").State;
-            Assert.False(settled.AddGroup(Group("g1", 0, 0, 1, 2, 3)).Success);
-            Assert.Equal(TileMarkError.RoundAlreadySettled, settled.AddGroup(Group("g1", 0, 0, 1, 2, 3)).Error);
+            Assert.False(settled.AddGroup(Group("g1", 0, 0, 1, 2)).Success);
+            Assert.Equal(TileMarkError.RoundAlreadySettled, settled.AddGroup(Group("g1", 0, 0, 1, 2)).Error);
         }
 
         [Fact]
-        public void GroupsExpireThreeDealtRoundsAfterCreation()
+        public void GroupsExpireTwoDealtRoundsAfterCreation()
         {
             var state = new TileMarkState();
             state = state.RegisterDealtRound("r1").State;
-            state = state.AddGroup(Group("g1", 0, "r1", 1, 0, 1, 2, 3)).State;
+            state = state.AddGroup(Group("g1", 0, "r1", 1, 0, 1, 2)).State;
             Assert.Single(state.Groups);
-            Assert.Equal(4, state.Groups[0].ExpiresAfterRoundOrdinal);
+            Assert.Equal(3, state.Groups[0].ExpiresAfterRoundOrdinal);
 
             state = CompleteAndRegister(state, "r1", "r2");
             state = CompleteAndRegister(state, "r2", "r3");
-            Assert.Single(state.CompleteRound("r3").State.Groups); // expires at ordinal 4, still live through round 3
+            Assert.Single(state.Groups);
+            Assert.Empty(state.CompleteRound("r3").State.Groups);
 
             TileMarkState final = CompleteAndRegister(state, "r3", "r4").CompleteRound("r4").State;
             Assert.Empty(final.Groups);
             Assert.Equal(4, final.SettledRoundIds.Count);
+        }
+
+        [Fact]
+        public void LaterGroupsDoNotRefreshTheFirstGroupOrDelayCapacityRelease()
+        {
+            TileMarkState state = new TileMarkState().RegisterDealtRound("r1").State;
+            state = state.AddGroup(Group("a", 0, "r1", 1, 0, 1, 2)).State;
+            state = CompleteAndRegister(state, "r1", "r2");
+            state = state.AddGroup(Group("b", 0, "r2", 2, 3, 4, 5)).State;
+            state = CompleteAndRegister(state, "r2", "r3");
+            Assert.Equal(2, state.Groups.Count);
+            Assert.Equal(0, state.Groups[0].ExpiresAfterRoundOrdinal - state.DealtRoundOrdinal);
+            Assert.Equal(1, state.Groups[1].ExpiresAfterRoundOrdinal - state.DealtRoundOrdinal);
+
+            state = CompleteAndRegister(state, "r3", "r4");
+            Assert.Equal("b", Assert.Single(state.Groups).GroupId);
+            Assert.True(state.AddGroup(Group("c", 0, "r4", 4, 0, 1, 2)).Success);
         }
 
         private static TileMarkState CompleteAndRegister(TileMarkState state, string completeId, string nextId)
@@ -122,8 +142,13 @@ namespace Mahjong.Domain.Tests
         {
             var state = new TileMarkState();
             state = state.RegisterDealtRound(CheatTestBench.RoundId).State;
-            state = state.AddGroup(Group("g1", 0, 0, 1, 2, 3)).State;
-            state = state.AddGroup(Group("g2", 1, 4, 5, 6, 7)).State;
+            state = state.AddGroup(Group("g1", 0, 0, 1, 2)).State;
+            state = state.AddGroup(Group("g2", 1, 4, 5, 6)).State;
+
+            Assert.Same(state, state.ApplySeeThrough(Array.Empty<int>()).State);
+            Assert.Equal(0, Assert.Single(state.ApplySeeThrough(new[] { 0 }).State.Groups).OwnerSeat);
+            Assert.Empty(state.ApplySeeThrough(new[] { 0, 1 }).State.Groups);
+            Assert.False(state.ApplySeeThrough(new[] { 5 }).Success);
 
             TileMarkState cleared = state.ClearSeat(0).State;
             Assert.Single(cleared.Groups);
@@ -167,7 +192,7 @@ namespace Mahjong.Domain.Tests
             TilePositionMap map = CheatTestBench.CraftedOpening();
             CheatState state = CheatTestBench.InitialState();
             CheatTurnContext context = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
-            IReadOnlyList<TileId> tiles = HandTiles(map, 0, 0, 1, 2, 3);
+            IReadOnlyList<TileId> tiles = HandTiles(map, 0, 0, 1, 2);
 
             CheatTransition result = CheatSubmission.ApplyTileMark(state, map, context, CheatTestBench.Economy(), 0, "req-1", "g1", tiles);
 
@@ -196,7 +221,7 @@ namespace Mahjong.Domain.Tests
             CheatTurnContext context = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
 
             CheatTransition result = CheatSubmission.ApplyTileMark(
-                state, map, context, CheatTestBench.Economy(), 0, "req-1", "g1", HandTiles(map, 0, 0, 1, 2, 3));
+                state, map, context, CheatTestBench.Economy(), 0, "req-1", "g1", HandTiles(map, 0, 0, 1, 2));
             CheatState next = result.State!;
 
             CheatPrivateView owner = next.ViewFor(0);
@@ -229,64 +254,74 @@ namespace Mahjong.Domain.Tests
             CheatTurnContext actors = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
 
             Reject("not your turn",
-                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 1, "r", "g", HandTiles(map, 1, 0, 1, 2, 3)),
+                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 1, "r", "g", HandTiles(map, 1, 0, 1, 2)),
                 CheatErrorCode.NotYourTurn);
 
             Reject("wrong phase",
                 CheatSubmission.ApplyTileMark(
                     fresh, map,
                     CheatTestBench.Context(0, RoundPhase.ResponseWindow, SleeveBloomDrawKind.DealExtra),
-                    economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.WrongPhase);
 
             Reject("response window open",
                 CheatSubmission.ApplyTileMark(
                     fresh, map,
                     CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra, responseWindow: true),
-                    economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.ResponseWindowOpen);
 
             Reject("riichi locked",
                 CheatSubmission.ApplyTileMark(
                     fresh, map,
                     CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra, riichi: new[] { true, false, false, false }),
-                    economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.RiichiLocked);
 
             Reject("foreign hand tile",
-                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 1, 0, 1, 2, 3)),
+                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 1, 0, 1, 2)),
                 CheatErrorCode.TileNotOwned);
 
             Reject("duplicate tile",
-                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 0, 1, 2)),
+                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 0, 1)),
                 CheatErrorCode.InvalidSelection);
 
             Reject("wrong tile count",
-                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
+                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1)),
                 CheatErrorCode.InvalidSelection);
+
+            Reject("four tiles are no longer a legal group",
+                CheatSubmission.ApplyTileMark(fresh, map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                CheatErrorCode.InvalidSelection);
+
+            Reject("old one-point fee",
+                CheatSubmission.ApplyTileMark(fresh, map, actors,
+                    new CheatEconomyConfig(true, 40, new Dictionary<string, int> { { CheatEconomyConfig.TileMarkCostKey, 1 } }),
+                    0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
+                CheatErrorCode.CostNotConfigured);
 
             Reject("insufficient funds",
                 CheatSubmission.ApplyTileMark(
-                    CheatTestBench.InitialState(5), map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    CheatTestBench.InitialState(9), map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.InsufficientFunds);
 
             Reject("round not registered",
                 CheatSubmission.ApplyTileMark(
-                    CheatState.Initialize(economy), map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    CheatState.Initialize(economy), map, actors, economy, 0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.MarkRoundMismatch);
 
             Reject("disabled",
                 CheatSubmission.ApplyTileMark(
                     fresh, map, actors,
                     new CheatEconomyConfig(false, 40, new Dictionary<string, int> { { CheatEconomyConfig.TileMarkCostKey, 10 } }),
-                    0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.Disabled);
 
             Reject("cost not configured",
                 CheatSubmission.ApplyTileMark(
                     fresh, map, actors,
                     new CheatEconomyConfig(true, 40, new Dictionary<string, int> { { CheatEconomyConfig.SleeveBloomCostKey, 10 } }),
-                    0, "r", "g", HandTiles(map, 0, 0, 1, 2, 3)),
+                    0, "r", "g", HandTiles(map, 0, 0, 1, 2)),
                 CheatErrorCode.CostNotConfigured);
 
             Assert.Equal(40, fresh.Ledger.BalanceOf(0));
@@ -299,7 +334,7 @@ namespace Mahjong.Domain.Tests
             TilePositionMap map = CheatTestBench.CraftedOpening();
             CheatState state = CheatTestBench.InitialState();
             CheatTurnContext context = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
-            IReadOnlyList<TileId> tiles = HandTiles(map, 0, 0, 1, 2, 3);
+            IReadOnlyList<TileId> tiles = HandTiles(map, 0, 0, 1, 2);
 
             CheatTransition first = CheatSubmission.ApplyTileMark(state, map, context, CheatTestBench.Economy(), 0, "req-1", "g1", tiles);
             Assert.True(first.Success);
@@ -324,12 +359,12 @@ namespace Mahjong.Domain.Tests
             CheatEconomyConfig economy = CheatTestBench.Economy();
 
             CheatTransition first = CheatSubmission.ApplyTileMark(
-                state, map, context, economy, 0, "req-1", "g1", HandTiles(map, 0, 0, 1, 2, 3));
+                state, map, context, economy, 0, "req-1", "g1", HandTiles(map, 0, 0, 1, 2));
             Assert.True(first.Success);
             CheatState once = first.State!;
 
             CheatTransition conflict = CheatSubmission.ApplyTileMark(
-                once, map, context, economy, 0, "req-1", "g1", HandTiles(map, 0, 4, 5, 6, 7));
+                once, map, context, economy, 0, "req-1", "g1", HandTiles(map, 0, 4, 5, 6));
 
             Assert.False(conflict.Success);
             Assert.Equal(CheatErrorCode.GroupIdConflict, conflict.Error);
@@ -341,28 +376,32 @@ namespace Mahjong.Domain.Tests
         }
 
         [Fact]
-        public void SeatCapacity_ThreeGroupsTwelveTiles_ThenRejected()
+        public void SeatCapacity_FourGroupsTwelveTiles_ThenRejected()
         {
             TilePositionMap map = CheatTestBench.CraftedOpening();
-            CheatState state = CheatTestBench.InitialState();
+            CheatState state = CheatTestBench.InitialState(50);
             CheatTurnContext context = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
             CheatEconomyConfig economy = CheatTestBench.Economy();
 
-            CheatTransition g1 = CheatSubmission.ApplyTileMark(state, map, context, economy, 0, "r1", "g1", HandTiles(map, 0, 0, 1, 2, 3));
+            CheatTransition g1 = CheatSubmission.ApplyTileMark(state, map, context, economy, 0, "r1", "g1", HandTiles(map, 0, 0, 1, 2));
             Assert.True(g1.Success, g1.Message);
-            CheatTransition g2 = CheatSubmission.ApplyTileMark(g1.State!, map, context, economy, 0, "r2", "g2", HandTiles(map, 0, 4, 5, 6, 7));
+            CheatTransition g2 = CheatSubmission.ApplyTileMark(g1.State!, map, context, economy, 0, "r2", "g2", HandTiles(map, 0, 4, 5, 6));
             Assert.True(g2.Success, g2.Message);
-            CheatTransition g3 = CheatSubmission.ApplyTileMark(g2.State!, map, context, economy, 0, "r3", "g3", HandTiles(map, 0, 8, 9, 10, 11));
+            CheatTransition g3 = CheatSubmission.ApplyTileMark(g2.State!, map, context, economy, 0, "r3", "g3", HandTiles(map, 0, 8, 9, 10));
             Assert.True(g3.Success, g3.Message);
-            Assert.Equal(10, g3.State!.Ledger.BalanceOf(0));
+            Assert.Equal(20, g3.State!.Ledger.BalanceOf(0));
+            CheatTransition fourth = CheatSubmission.ApplyTileMark(
+                g3.State, map, context, economy, 0, "four", "four", HandTiles(map, 0, 3, 7, 11));
+            Assert.True(fourth.Success, fourth.Message);
+            Assert.Equal(12, fourth.State!.TileMarks.MarkedTilesForSeat(0).Count);
 
-            CheatTransition g4 = CheatSubmission.ApplyTileMark(
-                g3.State!, map, context, economy, 0, "r4", "g4", HandTiles(map, 0, 12, 13, 4, 5));
-            Assert.False(g4.Success);
-            Assert.Equal(CheatErrorCode.MarkCapacityExceeded, g4.Error);
-            Assert.Null(g4.State);
-            Assert.Equal(10, g3.State.Ledger.BalanceOf(0));
-            Assert.Equal(3, g3.State.TileMarks.Groups.Count);
+            CheatTransition fifth = CheatSubmission.ApplyTileMark(
+                fourth.State!, map, context, economy, 0, "r4", "fifth", HandTiles(map, 0, 12, 13, 4));
+            Assert.False(fifth.Success);
+            Assert.Equal(CheatErrorCode.MarkCapacityExceeded, fifth.Error);
+            Assert.Null(fifth.State);
+            Assert.Equal(10, fourth.State.Ledger.BalanceOf(0));
+            Assert.Equal(4, fourth.State.TileMarks.Groups.Count);
         }
 
         [Fact]
@@ -373,11 +412,11 @@ namespace Mahjong.Domain.Tests
             CheatTurnContext context = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
             CheatEconomyConfig economy = CheatTestBench.Economy();
 
-            CheatTransition g1 = CheatSubmission.ApplyTileMark(state, map, context, economy, 0, "r1", "g1", HandTiles(map, 0, 0, 1, 2, 3));
+            CheatTransition g1 = CheatSubmission.ApplyTileMark(state, map, context, economy, 0, "r1", "g1", HandTiles(map, 0, 0, 1, 2));
             Assert.True(g1.Success);
 
             CheatTransition g2 = CheatSubmission.ApplyTileMark(
-                g1.State!, map, context, economy, 0, "r2", "g2", HandTiles(map, 0, 3, 4, 5, 6));
+                g1.State!, map, context, economy, 0, "r2", "g2", HandTiles(map, 0, 2, 4, 5));
 
             Assert.False(g2.Success);
             Assert.Equal(CheatErrorCode.AlreadyMarked, g2.Error);

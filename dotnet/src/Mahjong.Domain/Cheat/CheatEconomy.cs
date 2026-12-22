@@ -7,9 +7,7 @@ namespace Mahjong.Domain.Cheat
     /// <summary>
     /// Caller-supplied cheat economy configuration (V4 <c>CheatEconomyConfig</c>).
     ///
-    /// Costs are keyed by the frozen rule constants. Sleeve bloom and beam swap costs are
-    /// pinned to exactly 10 points at the transition layer (RULE-CONTRACT §7, D-08); the
-    /// tile mark cost is configurable but must be positive. An unconfigured cost makes the
+    /// All three tricks cost exactly 10 points at the transition layer. An unconfigured cost makes the
     /// corresponding trick unavailable rather than free.
     /// </summary>
     public sealed class CheatEconomyConfig

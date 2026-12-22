@@ -19,7 +19,7 @@ namespace Mahjong.LocalHost
             120,
             new Dictionary<string, int>(StringComparer.Ordinal)
             {
-                { CheatEconomyConfig.TileMarkCostKey, 1 },
+                { CheatEconomyConfig.TileMarkCostKey, TileMarkGroup.Cost },
                 { CheatEconomyConfig.SleeveBloomCostKey, 10 },
                 { CheatEconomyConfig.BeamSwapCostKey, 10 }
             });
@@ -130,7 +130,7 @@ namespace Mahjong.LocalHost
                 utc,
                 boot);
 
-            CheatState cheat = InitialCheatState;
+            CheatState cheat = options.MatchCheatState ?? InitialCheatState;
             TileMarkTransition registration = cheat.TileMarks.RegisterDealtRound(round.RoundId);
             if (!registration.Success)
             {

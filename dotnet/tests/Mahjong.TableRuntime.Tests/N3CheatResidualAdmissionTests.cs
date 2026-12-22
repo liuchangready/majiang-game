@@ -25,7 +25,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             TileId[] tiles =
             {
-                new TileId(0), new TileId(4), new TileId(8), new TileId(12)
+                new TileId(0), new TileId(4), new TileId(8)
             };
             var payload = RoundCheatPayload.TileMark("g-null-round", tiles);
 
@@ -76,7 +76,7 @@ namespace Mahjong.TableRuntime.Tests
                 Assert.Equal(0UL, before.StateVersion.Value);
                 Assert.Empty(before.RecentEvents);
 
-                TileId[] hand = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+                TileId[] hand = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
                 string requestId = "req-no-open-decision";
                 byte[] payload = Encoding.UTF8.GetBytes(
                     "TM|" + requestId + "|" + round.RoundId + "|" + string.Join(",", hand.Select(t => t.Value)));

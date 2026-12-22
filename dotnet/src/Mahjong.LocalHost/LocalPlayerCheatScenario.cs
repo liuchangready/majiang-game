@@ -99,7 +99,7 @@ namespace Mahjong.LocalHost
         public const string InitialRoundId = "c04-g3-r1";
         public const int DealerSeat = 0;
         public const int InitialCheatPoints = 120;
-        public const int TileMarkCost = 1;
+        public const int TileMarkCost = Mahjong.Domain.Cheat.TileMarkGroup.Cost;
         public const int SleeveBloomCost = 10;
         public const int BeamSwapCost = 10;
 
@@ -149,7 +149,7 @@ namespace Mahjong.LocalHost
 
             DealerHandEntityIds = Array.AsReadOnly(hand);
             DrawnTileId = unchecked((uint)DealerHand[DealerHand.Length - 1]);
-            var mark = new uint[4];
+            var mark = new uint[Mahjong.Domain.Cheat.TileMarkGroup.Size];
             for (int i = 0; i < mark.Length; i++)
             {
                 mark[i] = unchecked((uint)DealerHand[i]);
@@ -167,7 +167,7 @@ namespace Mahjong.LocalHost
         /// <summary>First eight live-wall entities in physical wall-slot order (53..60).</summary>
         public static IReadOnlyList<uint> LiveWallHeadEntityIds { get; }
 
-        /// <summary>The four dealer hand entities the authorized scenario proposes to mark.</summary>
+        /// <summary>The three dealer hand entities the authorized scenario proposes to mark.</summary>
         public static IReadOnlyList<uint> ProposedTileMarkTileIds { get; }
 
         /// <summary>

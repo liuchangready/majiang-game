@@ -1879,14 +1879,14 @@ namespace Mahjong.LocalHost.Tests
 
                 // --- 2. Three Cheats: TileMark, SleeveBloom, BeamSwap with real domain changes ---
 
-                // 2A. Cheat 1: TileMark (落汗) with real 4-tile group and 10 pt ledger deduction
+                // 2A. Cheat 1: TileMark (落汗) with real 3-tile group and 10 pt ledger deduction
                 var markReqId = new RequestId("cheat-mark-1");
-                BusinessPayload pMarks = CommandPayloadFactory.SubmitTileMark(initialSpec.RoundId, "dec-mark-1", 0UL, new uint[] { 10, 11, 12, 13 });
+                BusinessPayload pMarks = CommandPayloadFactory.SubmitTileMark(initialSpec.RoundId, "dec-mark-1", 0UL, new uint[] { 10, 11, 12 });
                 byte[] markPayloadA = pMarks.CopyBytes();
                 byte[] markPayloadB = (byte[])markPayloadA.Clone();
                 markPayloadB[^1] ^= 0xFF;
 
-                var group1 = new TileMarkGroup("group-1", 0, new[] { new TileId(10), new TileId(11), new TileId(12), new TileId(13) }, initialRound.Spec.RoundId, 1);
+                var group1 = new TileMarkGroup("group-1", 0, new[] { new TileId(10), new TileId(11), new TileId(12) }, initialRound.Spec.RoundId, 1);
                 var marks1 = TileMarkState.Restore(1L, 1, new[] { initialRound.Spec.RoundId }, Array.Empty<string>(), new[] { group1 });
                 CheatLedgerApplyResult ledgerRes1 = cheat0.Ledger.Apply("entry-mark-1", 0, -10, "cheat:tile-mark");
                 Assert.True(ledgerRes1.Success);
@@ -2013,7 +2013,7 @@ namespace Mahjong.LocalHost.Tests
                         Assert.Single(ac.TileMarks.Groups);
                         Assert.Equal("group-1", ac.TileMarks.Groups[0].GroupId);
                         Assert.Equal(0, ac.TileMarks.Groups[0].OwnerSeat);
-                        Assert.Equal(new[] { new TileId(10), new TileId(11), new TileId(12), new TileId(13) }, ac.TileMarks.Groups[0].TileIds);
+                        Assert.Equal(new[] { new TileId(10), new TileId(11), new TileId(12) }, ac.TileMarks.Groups[0].TileIds);
                     },
                     commitReq: markReq1,
                     conflictReq: markConflictReq,
@@ -2682,7 +2682,7 @@ namespace Mahjong.LocalHost.Tests
                     Assert.Equal(targetWallIndex, actorCheat.BeamSwap.Offer.Candidates[0].Slot.Index);
 
                     // 6c. Canonical byte verification of 3 tricks
-                    BusinessPayload pMarks = CommandPayloadFactory.SubmitTileMark(initialSpec!.RoundId, "dec-mark-1", 0UL, new uint[] { 10, 11, 12, 13 });
+                    BusinessPayload pMarks = CommandPayloadFactory.SubmitTileMark(initialSpec!.RoundId, "dec-mark-1", 0UL, new uint[] { 10, 11, 12 });
                     BusinessPayload pSleeve = CommandPayloadFactory.SubmitSleeveBloom(initialSpec.RoundId, "dec-sleeve-1", 0UL);
                     BusinessPayload pBeam = CommandPayloadFactory.SubmitBeamSwap(initialSpec.RoundId, "dec-beam-1", 0UL);
                     Assert.NotEmpty(pMarks.CopyBytes());

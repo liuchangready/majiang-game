@@ -1051,6 +1051,84 @@ namespace Mahjong.Unity.Table
             }
         }
 
+        private readonly List<(TextMeshProUGUI Label, GameObject Badge)> _trackedMarks = new List<(TextMeshProUGUI, GameObject)>();
+
+        private static void RenderMarkBadge(GameObject? badge, int? remaining)
+        {
+            if (badge == null) return;
+            badge.SetActive(remaining.HasValue);
+            var label = badge.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (label != null)
+            {
+                label.text = remaining?.ToString() ?? string.Empty;
+                label.fontSize = 13;
+                label.raycastTarget = false;
+            }
+            var rect = badge.GetComponent<RectTransform>();
+            rect.anchorMin = rect.anchorMax = rect.pivot = Vector2.zero;
+            rect.anchoredPosition = new Vector2(2, 2);
+        }
+
+        // A private strip keeps the physical tiles visible even after they leave the hand.
+        private void RenderTrackedMarks(PlayerTileMarkState? marks)
+        {
+            int index = 0;
+            if (marks != null && _ownHandPanelRoot != null && _handTileTexts.Length > 0 &&
+                _handTileTexts[0] != null && _handTileMarkBadges.Length > 0 && _handTileMarkBadges[0] != null)
+            {
+                foreach (var group in marks.Groups)
+                foreach (var tile in group.Tiles)
+                {
+                    if (index == _trackedMarks.Count)
+                    {
+                        var cell = new GameObject("TrackedMark", typeof(RectTransform), typeof(Image));
+                        cell.transform.SetParent(_ownHandPanelRoot.transform, false);
+                        var bg = cell.GetComponent<Image>();
+                        bg.raycastTarget = false;
+                        bg.color = new Color(0.08f, 0.16f, 0.16f, 0.96f);
+                        var rect = bg.rectTransform;
+                        rect.anchorMin = rect.anchorMax = new Vector2(0.5f, 1);
+                        rect.sizeDelta = new Vector2(62, 38);
+                        rect.anchoredPosition = new Vector2(-357.5f + index * 65, 165);
+                        var text = Instantiate(_handTileTexts[0], rect);
+                        text.rectTransform.anchorMin = Vector2.zero;
+                        text.rectTransform.anchorMax = Vector2.one;
+                        text.rectTransform.offsetMin = new Vector2(16, 0);
+                        text.rectTransform.offsetMax = Vector2.zero;
+                        text.raycastTarget = false;
+                        text.fontSize = 11;
+                        text.color = Color.white;
+                        text.alignment = TextAlignmentOptions.Center;
+                        var badge = Instantiate(_handTileMarkBadges[0], rect);
+                        _trackedMarks.Add((text, badge));
+                    }
+
+                    var tracked = _trackedMarks[index++];
+                    var label = tracked.Label;
+                    label.transform.parent.gameObject.SetActive(true);
+                    string area = tile.Area switch
+                    {
+                        "HAND" => $"座{tile.Seat + 1}手",
+                        "DISCARD" => $"{tile.Seat + 1}河{tile.RiverPosition + 1}",
+                        "MELD" => $"座{tile.Seat + 1}副露",
+                        "SLEEVE" => "袖中",
+                        "WALL" => "牌山",
+                        "DEADWALL" or "DEADWALLREPLACEMENT" => "王牌",
+                        _ => ""
+                    };
+                    label.text = TileTextHelper.FormatTile(tile.TileId) + "\n" + area;
+                    RenderMarkBadge(tracked.Badge, group.FutureRoundsRemaining);
+                }
+            }
+            for (; index < _trackedMarks.Count; index++)
+            {
+                var label = _trackedMarks[index].Label;
+                label.text = string.Empty;
+                RenderMarkBadge(_trackedMarks[index].Badge, null);
+                label.transform.parent.gameObject.SetActive(false);
+            }
+        }
+
         private void RenderOwnHand(PlayerTableViewState view)
         {
             bool hasPrivateHand = view.Identity.IsPrivateAuthorized && view.Own != null;
@@ -1067,6 +1145,7 @@ namespace Mahjong.Unity.Table
             }
 
             var own = view.Own!;
+            RenderTrackedMarks(own.Cheat?.TileMark);
             var closed = own.ClosedTiles;
             uint? selectedTileId = SelectedHandEntity();
 
@@ -1089,7 +1168,7 @@ namespace Mahjong.Unity.Table
                     }
                     if (badge != null)
                     {
-                        badge.SetActive(own.Cheat != null && TileTextHelper.IsTileMarked(own.Cheat.TileMark, tileId));
+                        RenderMarkBadge(badge, TileTextHelper.FutureRounds(own.Cheat?.TileMark, tileId));
                     }
                 }
                 else
@@ -1116,14 +1195,14 @@ namespace Mahjong.Unity.Table
                     }
                     if (_drawnTileMarkBadge != null)
                     {
-                        _drawnTileMarkBadge.SetActive(isMarked);
+                        RenderMarkBadge(_drawnTileMarkBadge, TileTextHelper.FutureRounds(own.Cheat?.TileMark, tileId));
                     }
                 }
                 else
                 {
                     _drawnTileButton.gameObject.SetActive(false);
                     if (_drawnTileText != null) _drawnTileText.text = string.Empty;
-                    if (_drawnTileMarkBadge != null) _drawnTileMarkBadge.SetActive(false);
+                    RenderMarkBadge(_drawnTileMarkBadge, null);
                 }
             }
         }
@@ -1257,6 +1336,8 @@ namespace Mahjong.Unity.Table
             bool hasDecision = view.Own.Decision != null;
             var sleeveState = cheat.ImmediateSleeveBloom ?? cheat.OffTurnSleeveBloom;
             SetButtonActive(_tileMarkButton, cheat.TileMark != null && hasDecision);
+            if (_tileMarkButton != null && cheat.TileMark != null)
+                _tileMarkButton.interactable = cheat.CheatPoints >= 10 && cheat.TileMark.SelectableTileIds.Count >= 3;
             SetButtonActive(_sleeveBloomButton, sleeveState != null || hasDecision || !string.IsNullOrEmpty(cheat.WindowId));
             SetButtonActive(_beamSwapButton, cheat.BeamSwap != null || hasDecision);
             SetButtonActive(_preparationButton, cheat.Preparation != null);
@@ -1868,7 +1949,8 @@ namespace Mahjong.Unity.Table
             {
                 _tileMarkSelectedTiles.Remove(tileId);
             }
-            else if (_tileMarkSelectedTiles.Count < 4)
+            else if (_tileMarkSelectedTiles.Count < 3 &&
+                     !TileTextHelper.IsTileMarked(_latestView?.Own?.Cheat?.TileMark, tileId))
             {
                 _tileMarkSelectedTiles.Add(tileId);
             }
@@ -1880,7 +1962,7 @@ namespace Mahjong.Unity.Table
             if (_tileMarkStatusText != null)
             {
                 var sb = new StringBuilder();
-                sb.Append($"已选牌 ({_tileMarkSelectedTiles.Count}/4): ");
+                sb.Append($"10 点 · 后续 2 局可见 · 已选 {_tileMarkSelectedTiles.Count}/3  ");
                 for (int i = 0; i < _tileMarkSelectedTiles.Count; i++)
                 {
                     sb.Append($"{TileTextHelper.FormatTile(_tileMarkSelectedTiles[i])} ");
@@ -1890,14 +1972,14 @@ namespace Mahjong.Unity.Table
 
             if (_confirmTileMarkButton != null)
             {
-                _confirmTileMarkButton.interactable = _tileMarkSelectedTiles.Count == 4;
+                _confirmTileMarkButton.interactable = _tileMarkSelectedTiles.Count == 3;
             }
         }
 
         public void OnConfirmTileMarkClicked()
         {
             if (!ConsumeInputLifecycle(_confirmTileMarkButton?.gameObject)) return;
-            if (_tileMarkSelectedTiles.Count != 4 || _latestView == null) return;
+            if (_tileMarkSelectedTiles.Count != 3 || _latestView == null) return;
 
             ulong? currentEpoch = _latestView?.Own?.Decision?.ControlEpoch;
             string? currentDecisionId = _latestView?.Own?.Decision?.DecisionId;
@@ -2774,20 +2856,21 @@ namespace Mahjong.Unity.Table
 
         public void ScrubPrivateDisplay()
         {
+            RenderTrackedMarks(null);
             if (_handTileButtons != null)
             {
                 for (int i = 0; i < _handTileButtons.Length; i++)
                 {
                     if (_handTileButtons[i] != null) _handTileButtons[i].gameObject.SetActive(false);
                     if (_handTileMarkBadges != null && i < _handTileMarkBadges.Length && _handTileMarkBadges[i] != null)
-                        _handTileMarkBadges[i].SetActive(false);
+                        RenderMarkBadge(_handTileMarkBadges[i], null);
                     if (_handTileTexts != null && i < _handTileTexts.Length && _handTileTexts[i] != null)
                         _handTileTexts[i].text = string.Empty;
                 }
             }
             if (_drawnTileButton != null) _drawnTileButton.gameObject.SetActive(false);
             if (_drawnTileText != null) _drawnTileText.text = string.Empty;
-            if (_drawnTileMarkBadge != null) _drawnTileMarkBadge.SetActive(false);
+            RenderMarkBadge(_drawnTileMarkBadge, null);
 
             if (_tileMarkStatusText != null) _tileMarkStatusText.text = string.Empty;
             if (_sleeveBloomStatusText != null) _sleeveBloomStatusText.text = string.Empty;
@@ -3159,19 +3242,22 @@ namespace Mahjong.Unity.Table
             return $"★{FormatTile(tileId)}(余{remainingRounds}局)";
         }
 
-        public static bool IsTileMarked(PlayerTileMarkState? markState, uint tileId)
+        public static bool IsTileMarked(PlayerTileMarkState? markState, uint tileId) =>
+            FutureRounds(markState, tileId).HasValue;
+
+        public static int? FutureRounds(PlayerTileMarkState? markState, uint tileId)
         {
-            if (markState == null || markState.Groups == null) return false;
+            if (markState == null || markState.Groups == null) return null;
             for (int g = 0; g < markState.Groups.Count; g++)
             {
                 var group = markState.Groups[g];
                 if (group.Tiles == null) continue;
                 for (int t = 0; t < group.Tiles.Count; t++)
                 {
-                    if (group.Tiles[t].TileId == tileId) return true;
+                    if (group.Tiles[t].TileId == tileId) return group.FutureRoundsRemaining;
                 }
             }
-            return false;
+            return null;
         }
 
         public static string FormatWind(int wind)

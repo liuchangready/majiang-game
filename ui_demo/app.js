@@ -150,9 +150,9 @@
     },
     {
       id: 'magpie', name: '喜鹊', en: 'MAGPIE', trait: '第一滴汗',
-      desc: '每局第一次使用落汗时，出千点费用减少 4 点。',
-      affects: '落汗 · 每局首次施术 10 → 6 点',
-      notes: ['每局仅一次，第二次起恢复 10 点', '不改变落汗的标记张数与效果']
+      desc: '落汗每次固定消耗 10 点，首招也按此计费。',
+      affects: '落汗 · 固定 10 点',
+      notes: ['当前规则下不启用首次减免']
     },
     {
       id: 'fox', name: '狐狸', en: 'FOX', trait: '偷看一眼',
@@ -163,7 +163,7 @@
     {
       id: 'monkey', name: '猴子', en: 'MONKEY', trait: '换手',
       desc: '同一局中第一次使用「与上一招不同」的绝技时，出千点费用减少 3 点。',
-      affects: '落汗 / 袖里藏花 / 偷梁换柱 · 同局第二种不同绝技 -3 点',
+      affects: '袖里藏花 / 偷梁换柱 · 同局第二种不同绝技 -3 点',
       notes: ['同一种绝技重复施术不再减免', '每局最多触发一次']
     },
     {
@@ -180,9 +180,9 @@
     },
     {
       id: 'tiger', name: '老虎', en: 'TIGER', trait: '额外一组',
-      desc: '落汗每局可维持的标记上限增加一组（4 张）。',
-      affects: '落汗 · 标记上限 12 → 16 张',
-      notes: ['只提高标记张数上限', '每张仍消耗 1 个标记位，不影响费用']
+      desc: '落汗最多同时标记 12 张牌。',
+      affects: '落汗 · 最多 4 组',
+      notes: ['当前规则下不启用额外一组']
     },
     {
       id: 'crow', name: '乌鸦', en: 'CROW', trait: '折价',
@@ -216,8 +216,8 @@
   const CHEATS = [
     {
       id: 'tileMark', name: '落汗', en: 'TILE_MARK', glyph: '汗', baseCost: 10,
-      desc: '在手牌中选择 4 张实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。',
-      notes: ['每局最多同时维持 12 张标记牌', '标记在对手手中仍可辨认牌面', '当局立即生效，另持续后续 3 局'],
+      desc: '在手牌中选择 3 张实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。',
+      notes: ['每局最多同时维持 12 张标记牌', '标记在对手手中仍可辨认牌面', '当局立即生效，另持续后续 2 局'],
       warn: '思考超时仅禁止新施术，已施费用不退。'
     },
     {
@@ -308,7 +308,21 @@
         }
         if (data.mode) state.mode = data.mode;
         if (data.room) state.room = data.room;
-        if (data.round) state.round = data.round;
+        if (data.round) {
+          state.round = data.round;
+          if (!state.round.remaining) {
+            // Older saves numbered the shuffled slots. Re-identify each copy by face.
+            const r = state.round;
+            const ids = {};
+            const pool = buildWall();
+            const all = r.hand.concat(r.drawn || [], r.wall, r.discards.map(d => d.inst), ...r.seats.slice(1).map(s => s.hand));
+            all.forEach(t => { const n = pool.indexOf(t.c); pool[n] = null; ids[t.u] = n + 1; t.u = n + 1; });
+            r.selected = ids[r.selected] || null;
+            r.marks = r.marks.map(id => ids[id]).filter(Boolean).slice(0, maxMarks());
+            r.remaining = {};
+            r.marks.forEach(id => { r.remaining[id] = 0; });
+          }
+        }
         if (Array.isArray(data.ledger)) state.ledger = data.ledger;
       }
     } catch (err) { /* 忽略损坏的存档 */ }
@@ -423,7 +437,8 @@
     const info = tileInfo(code);
     const cls = ['tile'];
     if (opts.cls) cls.push(opts.cls);
-    if (opts.marked) cls.push('is-marked');
+    const remaining = state.round && state.round.remaining && state.round.remaining[opts.uid];
+    if (remaining != null) cls.push('is-marked');
     if (opts.selected) cls.push('is-selected');
     if (opts.revealed) cls.push('is-revealed');
     if (opts.fresh) cls.push('is-fresh');
@@ -436,7 +451,8 @@
         + (opts.disabled ? ' disabled' : '')
       : '';
     return '<' + tag + ' class="' + cls.join(' ') + '"' + attrs +
-      ' aria-label="' + esc(info.name) + '"' + (opts.title ? ' title="' + esc(opts.title) + '"' : '') +
+      (remaining != null ? ' data-remaining="' + remaining + '"' : '') +
+      ' aria-label="' + esc(info.name + (remaining != null ? "，落汗，后续可见 " + remaining + " 局" : "")) + '"' + (opts.title ? ' title="' + esc(opts.title) + '"' : '') +
       '>' + tileFaceHTML(code) + '</' + tag + '>';
   }
 
@@ -552,6 +568,7 @@
     const round = state.round;
     const char = currentChar();
     const base = CHEAT_BY_ID[techId].baseCost;
+    if (techId === 'tileMark') return { cost: base, base: base, notes: [] };
     let cost = base;
     const notes = [];
 
@@ -572,10 +589,6 @@
         notes.push('熊猫 · 当局第二招 +3 点（' + base + ' → ' + cost + '）');
       }
     }
-    if (char.id === 'magpie' && techId === 'tileMark' && round && round.markCount === 0) {
-      cost -= 4;
-      notes.push('喜鹊 · 每局首次落汗 -4 点（' + base + ' → ' + cost + '）');
-    }
     if (char.id === 'monkey' && isNewDistinct && !monkeyAlreadyUsed) {
       cost -= 3;
       notes.push('猴子 · 同局第二种不同绝技 -3 点（' + base + ' → ' + cost + '）');
@@ -589,7 +602,7 @@
   }
 
   function maxMarks() {
-    return currentChar().id === 'tiger' ? 16 : 12;
+    return 12;
   }
 
   /* ==========================================================
@@ -613,10 +626,15 @@
     return shuffled.slice(0, 3);
   }
 
-  function createRound(seed) {
-    const raw = shuffle(buildWall(), seed || (Date.now() & 0x7fffffff));
-    let uid = 1;
-    const wall = raw.map(function (c) { return { c: c, u: uid++ }; });
+  function createRound(seed, previous) {
+    // Give each physical copy its identity before shuffling it into a new position.
+    const wall = shuffle(buildWall().map(function (c, i) { return { c: c, u: i + 1 }; }), seed || (Date.now() & 0x7fffffff));
+    const remaining = {};
+    if (previous && previous.remaining) {
+      previous.marks.forEach(function (id) {
+        if (previous.remaining[id] > 0) remaining[id] = previous.remaining[id] - 1;
+      });
+    }
     const oppChars = pickOpponentCharacters();
     const seats = [];
     for (let i = 0; i < 4; i++) {
@@ -630,18 +648,18 @@
       });
     }
     const round = {
-      index: 1,
+      index: previous ? previous.index + 1 : 1,
       phase: 'playing',
       hand: [],
       drawn: null,
       wall: [],
       discards: [],
-      marks: [],
+      marks: Object.keys(remaining).map(Number),
+      remaining: remaining,
       melds: [],
       points: 100,
       usedCheats: [],
       monkeyDiscountUsed: false,
-      markCount: 0,
       selected: null,
       trust: false,
       seats: seats,
@@ -975,10 +993,12 @@
       '</dl>';
   }
 
-  function opponentBacks(count) {
-    let backs = '';
-    for (let i = 0; i < count; i++) backs += backTileHTML();
-    return backs;
+  function opponentBacks(hand) {
+    return hand.map(function (t) {
+      return state.round.remaining[t.u] != null
+        ? tileHTML(t.c, { uid: t.u, cls: 'tile--xs', revealed: true })
+        : backTileHTML();
+    }).join('');
   }
 
   // 左席：紧凑信息卡（含牌背）
@@ -991,7 +1011,7 @@
       (round.turnSeat === s.seat ? ' <span class="tag tag--gold">思考中</span>' : '') + '</div>' +
       '<div class="seat-mini__meta"><span>手牌 ' + s.hand.length + '</span>' +
       '<span class="seat-mini__points">出千点 ' + s.points + '</span></div>' +
-      '<div class="seat-mini__hand" aria-hidden="true">' + opponentBacks(s.hand.length) + '</div>' +
+      '<div class="seat-mini__hand" aria-hidden="true">' + opponentBacks(s.hand) + '</div>' +
       (last ? '<div class="seat-mini__meta"><span>打出 ' + esc(tileInfo(last.inst.c).name) + '</span></div>' : '') +
       '</div></div>';
   }
@@ -1007,7 +1027,7 @@
       '<span class="seat-plaque__meta"><span>手牌 ' + s.hand.length + '</span>' +
       '<span class="seat-plaque__points">出千点 ' + s.points + '</span>' +
       (last ? '<span>打出 ' + esc(tileInfo(last.inst.c).name) + '</span>' : '') + '</span>' +
-      '<span class="seat-plaque__hand" aria-hidden="true">' + opponentBacks(Math.min(s.hand.length, 14)) + '</span>' +
+      '<span class="seat-plaque__hand" aria-hidden="true">' + opponentBacks(s.hand) + '</span>' +
       '</span>';
   }
 
@@ -1052,11 +1072,10 @@
       return;
     }
     box.innerHTML = d.map(function (item) {
-      const cls = ['tile', 'tile--sm'];
-      if (item.marked) cls.push('is-revealed');
-      return '<span class="' + cls.join(' ') + '" title="' +
-        esc(seatName(item.seat) + ' 打出 ' + tileInfo(item.inst.c).name) + '" aria-label="' +
-        esc(tileInfo(item.inst.c).name) + '">' + tileFaceHTML(item.inst.c) + '</span>';
+      return tileHTML(item.inst.c, {
+        uid: item.inst.u, cls: 'tile--sm', revealed: state.round.remaining[item.inst.u] != null,
+        title: seatName(item.seat) + ' 打出 ' + tileInfo(item.inst.c).name
+      });
     }).join('');
   }
 
@@ -1102,7 +1121,7 @@
       const marked = round.marks.indexOf(inst.u) >= 0;
       const pulsing = round.markPulse && round.markPulse.indexOf(inst.u) >= 0;
       return '<li>' + tileHTML(inst.c, {
-        button: true, action: 'select-tile', uid: inst.u, marked: marked, cast: pulsing,
+        button: true, action: 'select-tile', uid: inst.u, cast: pulsing,
         selected: round.selected === inst.u,
         title: marked ? tileInfo(inst.c).name + '（已落汗标记）' : tileInfo(inst.c).name
       }) + '</li>';
@@ -1128,7 +1147,7 @@
     if (foot) {
       const marks = round.marks.map(function (u) {
         const t = findTileByUid(round, u);
-        return t ? tileInfo(t.c).name : '?';
+        return t ? tileInfo(t.c).name + " (" + round.remaining[u] + ")" : "?";
       }).join('、');
       foot.innerHTML = round.marks.length
         ? '<span class="hand-foot__hint">落汗追踪（' + round.marks.length + ' / ' + maxMarks() + '）：<strong>' +
@@ -1144,6 +1163,7 @@
     round.hand.forEach(function (t) { if (t.u === uid) found = t; });
     if (round.drawn && round.drawn.u === uid) found = round.drawn;
     round.wall.forEach(function (t) { if (t.u === uid) found = t; });
+    round.seats.slice(1).forEach(s => s.hand.forEach(t => { if (t.u === uid) found = t; }));
     round.discards.forEach(function (d) { if (d.inst.u === uid) found = d.inst; });
     return found;
   }
@@ -1192,8 +1212,8 @@
       return { ok: false, why: '出千点不足（需要 ' + priced.cost + ' 点，现有 ' + round.points + ' 点）。', priced: priced };
     }
     if (techId === 'tileMark') {
-      if (round.hand.length < 4) return { ok: false, why: '手牌不足 4 张，无法标记。', priced: priced };
-      if (round.marks.length >= maxMarks()) {
+      if (round.hand.concat(round.drawn || []).filter(t => round.remaining[t.u] == null).length < 3) return { ok: false, why: '手牌不足 3 张，无法标记。', priced: priced };
+      if (round.marks.length + 3 > maxMarks()) {
         return { ok: false, why: '标记已达上限（' + maxMarks() + ' 张）。', priced: priced };
       }
     }
@@ -1513,37 +1533,37 @@
     const foot = document.createElement('div');
     foot.innerHTML =
       '<button type="button" class="btn btn--ghost" data-action="close-modal">取消</button>' +
-      '<button type="button" class="btn btn--primary" data-action="confirm-tile-mark" disabled>确认落汗（4 张）</button>';
+      '<button type="button" class="btn btn--primary" data-action="confirm-tile-mark" disabled>确认落汗（3 张）</button>';
 
     function renderBody() {
       const priced = resolveCost('tileMark');
-      const picks = round.hand.map(function (inst) {
+      const picks = round.hand.concat(round.drawn || []).map(function (inst) {
         const on = selected.indexOf(inst.u) >= 0;
         const already = round.marks.indexOf(inst.u) >= 0;
         return '<button type="button" class="pick" role="radio" aria-checked="' + (on ? 'true' : 'false') + '"' +
           ' data-action="toggle-mark-pick" data-uid="' + inst.u + '"' +
           (already ? ' disabled title="该牌已被标记"' : '') + '>' +
-          tileHTML(inst.c, { selected: on, marked: already }) +
+          tileHTML(inst.c, { selected: on, uid: inst.u }) +
           '<span class="pick__label">' + esc(tileInfo(inst.c).name) +
           (already ? '（已标记）' : '') + '</span></button>';
       }).join('');
 
       body.innerHTML =
         '<div class="cast-legend"><span class="cast-legend__glyph" aria-hidden="true">汗</span>' +
-        '<span>落汗 · 从手牌中选 <strong>4 张</strong>实体牌留下微痕标记；标记上限 ' + maxMarks() +
+        '<span>落汗 · 从手牌中选 <strong>3 张</strong>实体牌留下微痕标记；标记上限 ' + maxMarks() +
         ' 张（当前 ' + round.marks.length + ' 张）。</span></div>' +
-        costPreviewHTML(priced, { extra: '已选 ' + selected.length + ' / 4' }) +
-        '<p class="note">从手牌中选择 <strong>4 张</strong>实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。' +
+        costPreviewHTML(priced, { extra: '已选 ' + selected.length + ' / 3' }) +
+        '<p class="note">从手牌中选择 <strong>3 张</strong>实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。' +
         '标记上限 <strong>' + maxMarks() + '</strong> 张（当前 ' + round.marks.length + ' 张）。</p>' +
         '<div class="pick-grid pick-grid--mark">' + picks + '</div>' +
-        '<p class="note note--warn">演示提示：真实游戏中标记在当局立即生效并持续后续 3 局；思考超时仅禁止新施术，费用不退。</p>';
+        '<p class="note note--warn">左下角数字代表之后还能看几局。显示 0 时本局仍可见，结算后清除。</p>';
       const confirmBtn = $('[data-action="confirm-tile-mark"]', foot);
-      if (confirmBtn) confirmBtn.disabled = selected.length !== 4;
+      if (confirmBtn) confirmBtn.disabled = selected.length !== 3;
     }
 
     const overlay = openModal({
       title: '落汗 · TILE_MARK',
-      sub: '选择 4 张手牌留下微痕标记（演示模拟）',
+      sub: '选择 3 张手牌留下微痕标记（演示模拟）',
       body: '<div id="tm-body"></div>',
       foot: ''
     });
@@ -1559,8 +1579,8 @@
       const uid = parseInt(btn.getAttribute('data-uid'), 10);
       const idx = selected.indexOf(uid);
       if (idx >= 0) selected.splice(idx, 1);
-      else if (selected.length < 4) selected.push(uid);
-      else { toast('最多只能选择 4 张牌。', 'warn'); return; }
+      else if (selected.length < 3) selected.push(uid);
+      else { toast('最多只能选择 3 张牌。', 'warn'); return; }
       renderBody();
     });
 
@@ -1572,19 +1592,20 @@
     if (!round) return;
     const selected = $$('[data-action="toggle-mark-pick"][aria-checked="true"]', modalEl || document)
       .map(function (b) { return parseInt(b.getAttribute('data-uid'), 10); });
-    if (selected.length !== 4) { toast('请选择恰好 4 张牌。', 'warn'); return; }
+    if (selected.length !== 3) { toast('请选择恰好 3 张牌。', 'warn'); return; }
 
-    // ---- 有效性检查（只读，不提交任何折扣标记）----
+    if (new Set(selected).size !== 3 || round.marks.length + 3 > maxMarks() ||
+        selected.some(id => round.remaining[id] != null || !round.hand.concat(round.drawn || []).some(t => t.u === id))) {
+      toast('请选择三张尚未标记的手牌。', 'warn'); return;
+    }
     const preview = resolveCost('tileMark');
     if (round.points < preview.cost) { toast('出千点不足。', 'warn'); return; }
 
-    // ---- 全部检查通过后才提交：此时才消费猴子的一次性折扣 ----
-    const priced = resolveCost('tileMark', true);
+    const priced = preview;
 
     round.points -= priced.cost;
     round.usedCheats.push('tileMark');
-    round.markCount += 1;
-    selected.forEach(function (uid) { if (round.marks.indexOf(uid) < 0) round.marks.push(uid); });
+    selected.forEach(function (uid) { round.marks.push(uid); round.remaining[uid] = 2; });
     // 落汗落点动画：水滴落在刚标记的实体牌上（降低动态效果时自动退化为静态标记）
     round.markPulse = selected.slice();
     round.ledger = round.ledger || [];
@@ -1610,7 +1631,7 @@
     later(function () { if (state.round) { state.round.markPulse = null; } }, 720);
     saveSession();
     announce('落汗成功，消耗 ' + priced.cost + ' 出千点，剩余 ' + round.points + ' 点。');
-    toast('落汗成功：已标记 4 张牌（-' + priced.cost + ' 点）。', 'cheat');
+    toast('落汗成功：已标记 3 张牌（-' + priced.cost + ' 点）。', 'cheat');
     const btn = $('[data-action="open-cheat"][data-cheat="tileMark"]');
     if (btn) { btn.classList.remove('is-casting'); void btn.offsetWidth; btn.classList.add('is-casting'); }
   }
@@ -2026,13 +2047,12 @@
       }
     }
 
-    const marked = round.marks.indexOf(inst.u) >= 0;
-    round.discards.push({ inst: inst, seat: 0, marked: marked });
+    round.discards.push({ inst: inst, seat: 0 });
     round.selected = null;
     round.phase = 'opponents';
     round.turnSeat = 1;
 
-    logLine((isAuto ? '托管自动打出 ' : '你打出 ') + tileInfo(inst.c).name + (marked ? '（落汗标记牌）' : ''), '');
+    logLine((isAuto ? '托管自动打出 ' : '你打出 ') + tileInfo(inst.c).name + (round.remaining[inst.u] != null ? '（落汗标记牌）' : ''), '');
     renderTable();
     announce('已打出 ' + tileInfo(inst.c).name + '。');
     playOpponentTurns();
@@ -2055,7 +2075,7 @@
         const draw = r.wall.shift();
         s.hand.push(draw);
         const discard = s.hand.splice(Math.floor(Math.random() * s.hand.length), 1)[0];
-        r.discards.push({ inst: discard, seat: seat, marked: false });
+        r.discards.push({ inst: discard, seat: seat });
         r.turnSeat = seat;
         logLine(s.name + ' 打出 ' + tileInfo(discard.c).name + '。', '');
         renderTable();
@@ -2315,13 +2335,13 @@
         break;
       }
       case 'replay-round': {
-        state.round = createRound(Date.now() & 0x7fffffff);
+        state.round = createRound(Date.now() & 0x7fffffff, round);
         state.round.ledger = [];
         state.round.traitLog = [];
         state.round.phase = 'myTurn';
         saveSession();
         navigate('table', { push: false });
-        toast('已重新开局（角色与设置保持）。', 'cheat');
+        toast('已进入下一局，落汗标记已更新。', 'cheat');
         break;
       }
       case 'resume-table':

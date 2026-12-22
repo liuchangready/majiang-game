@@ -568,6 +568,7 @@ message TileMarkGroupView {
   string created_round_id = 8;
   int32 created_round_ordinal = 9;
   int32 expires_after_round_ordinal = 10;
+  int32 future_rounds_remaining = 11;
   reserved 3 to 7;
 }
 

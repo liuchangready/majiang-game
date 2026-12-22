@@ -328,7 +328,8 @@ namespace Mahjong.Contracts
             IReadOnlyList<MarkedTileView>? tiles,
             string createdRoundId,
             int createdRoundOrdinal,
-            int expiresAfterRoundOrdinal)
+            int expiresAfterRoundOrdinal,
+            int futureRoundsRemaining)
         {
             GroupId = ProtocolText.RequireId(groupId, nameof(groupId));
             _tiles = ProjectionPayloadValidation.Items(tiles, nameof(tiles), 12);
@@ -343,6 +344,7 @@ namespace Mahjong.Contracts
             CreatedRoundId = ProtocolText.RequireId(createdRoundId, nameof(createdRoundId));
             CreatedRoundOrdinal = createdRoundOrdinal;
             ExpiresAfterRoundOrdinal = expiresAfterRoundOrdinal;
+            FutureRoundsRemaining = futureRoundsRemaining;
         }
 
         public string GroupId { get; }
@@ -354,6 +356,8 @@ namespace Mahjong.Contracts
         public int CreatedRoundOrdinal { get; }
 
         public int ExpiresAfterRoundOrdinal { get; }
+
+        public int FutureRoundsRemaining { get; }
     }
 
     public sealed class TileMarkView

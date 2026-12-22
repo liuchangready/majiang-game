@@ -790,13 +790,13 @@ namespace Mahjong.TableRuntime
                 settled[i] = reader.ReadString();
             }
 
-            int groupCount = ReadCount(reader, 12, "tile mark group");
+            int groupCount = ReadCount(reader, 4 * TileMarkGroup.MaxGroups, "tile mark group");
             var groups = new TileMarkGroup[groupCount];
             for (int i = 0; i < groupCount; i++)
             {
                 string groupId = reader.ReadString();
                 int owner = reader.ReadInt32();
-                int tileCount = ReadCount(reader, 4, "tile mark tile");
+                int tileCount = ReadCount(reader, TileMarkGroup.Size, "tile mark tile");
                 var tiles = new TileId[tileCount];
                 for (int t = 0; t < tileCount; t++)
                 {
@@ -1234,7 +1234,7 @@ namespace Mahjong.TableRuntime
             switch (action)
             {
                 case RoundCheatAction.SubmitTileMark:
-                    if (groupId == null || tileCount != 4)
+                    if (groupId == null || tileCount != TileMarkGroup.Size)
                     {
                         throw new InvalidDataException("Tile mark journal payload is incomplete.");
                     }

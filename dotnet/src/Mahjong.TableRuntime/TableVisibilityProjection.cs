@@ -165,7 +165,7 @@ namespace Mahjong.TableRuntime
             }
 
             _ledger = TableProjectionCopy.Items(ledger, nameof(ledger), 4096);
-            _markGroups = TableProjectionCopy.Items(markGroups, nameof(markGroups), 12);
+            _markGroups = TableProjectionCopy.Items(markGroups, nameof(markGroups), TileMarkGroup.MaxGroups);
             for (int i = 0; i < _ledger.Count; i++)
             {
                 if (_ledger[i] == null)
@@ -232,16 +232,19 @@ namespace Mahjong.TableRuntime
 
         public TableOwnerMarkGroupView(
             string groupId,
-            IReadOnlyList<uint>? tileIds,
             string createdRoundId,
             int createdRoundOrdinal,
-            int expiresAfterRoundOrdinal)
+            int expiresAfterRoundOrdinal,
+            int futureRoundsRemaining,
+            IReadOnlyList<MarkedTileView> markedTiles)
         {
             GroupId = ProtocolText.RequireId(groupId, nameof(groupId));
-            _tileIds = TableProjectionCopy.Tiles(tileIds, nameof(tileIds), 12);
+            _tileIds = TableProjectionCopy.Tiles(markedTiles.Select(tile => tile.TileId).ToArray(), nameof(markedTiles), TileMarkGroup.Size);
             CreatedRoundId = ProtocolText.RequireId(createdRoundId, nameof(createdRoundId));
             CreatedRoundOrdinal = createdRoundOrdinal;
             ExpiresAfterRoundOrdinal = expiresAfterRoundOrdinal;
+            FutureRoundsRemaining = futureRoundsRemaining;
+            MarkedTiles = TableProjectionCopy.Items(markedTiles, nameof(markedTiles), TileMarkGroup.Size);
         }
 
         public string GroupId { get; }
@@ -253,6 +256,10 @@ namespace Mahjong.TableRuntime
         public int CreatedRoundOrdinal { get; }
 
         public int ExpiresAfterRoundOrdinal { get; }
+
+        public int FutureRoundsRemaining { get; }
+
+        public IReadOnlyList<MarkedTileView> MarkedTiles { get; }
     }
 
     public sealed class TableOwnerSleeveBloomOfferView
@@ -807,7 +814,7 @@ namespace Mahjong.TableRuntime
             }
 
             CheatPrivateView cheatView = RequireCheat(cheat).ViewFor(seat);
-            TableOwnerCheatView ownerCheat = BuildOwnerCheat(cheatView, seat);
+            TableOwnerCheatView ownerCheat = BuildOwnerCheat(cheatView, seat, cheat.TileMarks.DealtRoundOrdinal, round.Tiles);
             return new TableOwnerPrivateView(
                 seat,
                 closed,
@@ -1330,7 +1337,7 @@ namespace Mahjong.TableRuntime
                 hasPreparation);
         }
 
-        private static TableOwnerCheatView BuildOwnerCheat(CheatPrivateView view, int seat)
+        private static TableOwnerCheatView BuildOwnerCheat(CheatPrivateView view, int seat, int roundOrdinal, TilePositionMap map)
         {
             if (view.Seat != seat)
             {
@@ -1364,18 +1371,24 @@ namespace Mahjong.TableRuntime
                         "Owner mark groups contain another seat's group.");
                 }
 
-                var tiles = new List<uint>(group.TileIds.Count);
+                var marked = new List<MarkedTileView>(group.TileIds.Count);
                 for (int t = 0; t < group.TileIds.Count; t++)
                 {
-                    tiles.Add(unchecked((uint)group.TileIds[t].Value));
+                    uint id = (uint)group.TileIds[t].Value;
+                    TilePosition position = map.PositionOf(group.TileIds[t]);
+                    // Expose only the zone, never the wall slot or hidden neighbours.
+                    marked.Add(new MarkedTileView(id, position.Zone.ToString().ToUpperInvariant(),
+                        TileZoneRules.RequiresSeat(position.Zone) ? position.Seat : ProtocolConstants.NoSeat,
+                        position.Zone == TileZone.Discard ? (uint)position.Index : 0));
                 }
 
                 marks.Add(new TableOwnerMarkGroupView(
                     group.GroupId,
-                    tiles,
                     group.CreatedRoundId,
                     group.CreatedRoundOrdinal,
-                    group.ExpiresAfterRoundOrdinal));
+                    group.ExpiresAfterRoundOrdinal,
+                    group.ExpiresAfterRoundOrdinal - roundOrdinal,
+                    marked));
             }
 
             return new TableOwnerCheatView(

@@ -37,7 +37,7 @@ namespace Mahjong.TableService
     {
         /// <summary>
         /// The service-level cheat economy, shaped like the accepted TableRuntime fixtures
-        /// (tile mark 5, sleeve bloom 10, beam swap 10). The actor owns this economy and
+        /// (tile mark 10, sleeve bloom 10, beam swap 10). The actor owns this economy and
         /// overlays its own trusted cheat aggregate onto every capture, so the aggregate
         /// built here is only a validly shaped placeholder for the seat-stream guard.
         /// </summary>
@@ -47,7 +47,7 @@ namespace Mahjong.TableService
         {
             var costs = new Dictionary<string, int>(StringComparer.Ordinal)
             {
-                [CheatEconomyConfig.TileMarkCostKey] = 5,
+                [CheatEconomyConfig.TileMarkCostKey] = TileMarkGroup.Cost,
                 [CheatEconomyConfig.SleeveBloomCostKey] = 10,
                 [CheatEconomyConfig.BeamSwapCostKey] = 10
             };

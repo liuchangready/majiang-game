@@ -1066,7 +1066,7 @@ namespace Mahjong.Protocol.Tests
                 "round-1",
                 "decision-1",
                 2,
-                new uint[] { 1, 2, 3, 4 });
+                new uint[] { 1, 2, 3 });
             Envelope envelope = TestWire.Envelope(MessageType.Command, e => e.Command = TestWire.Command(payload, CommandType.SubmitTileMark));
 
             byte[] bytes = WireCodec.Encode(envelope);

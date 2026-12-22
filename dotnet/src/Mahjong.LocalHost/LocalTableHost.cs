@@ -67,6 +67,9 @@ namespace Mahjong.LocalHost
 
         public bool AllowSpectators { get; set; } = true;
 
+        internal System.Func<string, System.Collections.Generic.IReadOnlyCollection<int>>? ConfirmedSeeThroughSeats { get; set; }
+        internal Mahjong.Domain.Cheat.CheatState? MatchCheatState { get; set; }
+
         /// <summary>Optional pre-built initial round (match coordination).</summary>
         internal Mahjong.Domain.RoundStateMachine? InitialRound { get; set; }
 

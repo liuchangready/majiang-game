@@ -123,7 +123,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert136(_snapshot.audit);
             C04PhysicalSnapshot rawBefore = _snapshot;
 
-            // G3-01 TileMark: 1 point, exactly one private ledger entry, 120 -> 119.
+            // G3-01 TileMark: 10 points, exactly one private ledger entry, 120 -> 110.
             uint[] markTiles = C04PlayerCheatChannelFactory
                 .ProposedTileMarkTiles(C04PlayerCheatScenario.AuthorizedThreeCheats);
             _receiptMark = _receipts.Count;
@@ -217,16 +217,16 @@ namespace Mahjong.Unity.Tests.PlayMode
                     out _),
                 "wrong command version fails closed");
             yield return WaitView(
-                v => v.Own?.Cheat?.CheatPoints == 119 &&
+                v => v.Own?.Cheat?.CheatPoints == 110 &&
                      v.Own.Cheat.Ledger.Count == 1 &&
                      v.Own.Cheat.TileMark != null,
                 15f);
             Assert.IsTrue(_waitOk, "TileMark projection");
-            Assert.AreEqual(-1, _presenter.LatestView!.Own!.Cheat!.Ledger[0].Amount);
-            Assert.AreEqual(119, _presenter.LatestView.Own.Cheat.Ledger[0].BalanceAfter);
+            Assert.AreEqual(-10, _presenter.LatestView!.Own!.Cheat!.Ledger[0].Amount);
+            Assert.AreEqual(110, _presenter.LatestView.Own.Cheat.Ledger[0].BalanceAfter);
             yield return CaptureSnapshot();
             Assert.IsTrue(_waitOk, "TileMark authority snapshot");
-            Assert.AreEqual(119, _snapshot!.balance);
+            Assert.AreEqual(110, _snapshot!.balance);
             Assert.AreEqual(1, _snapshot.ledgerEntryCount);
             Assert136(_snapshot.audit);
             AddRawAction("tile-mark", _lastReceipt, rawBefore, _snapshot, true);
@@ -250,7 +250,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.AreEqual("APPLIED", _lastReceipt!.Status, _lastReceipt.Reason);
             AssertRawAssociation("sleeve-bloom", _lastReceipt, true);
             yield return WaitView(
-                v => v.Own?.Cheat?.CheatPoints == 109 &&
+                v => v.Own?.Cheat?.CheatPoints == 100 &&
                      v.Own.Cheat.Ledger.Count == 2 &&
                      v.Own.Cheat.ImmediateSleeveBloom != null,
                 15f);
@@ -260,10 +260,10 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.AreEqual(drawnBefore, offer.FirstTileId);
             Assert.AreNotEqual(drawnBefore, second);
             Assert.AreEqual(-10, _presenter.LatestView.Own.Cheat.Ledger[1].Amount);
-            Assert.AreEqual(109, _presenter.LatestView.Own.Cheat.Ledger[1].BalanceAfter);
+            Assert.AreEqual(100, _presenter.LatestView.Own.Cheat.Ledger[1].BalanceAfter);
             yield return CaptureSnapshot();
             Assert.IsTrue(_waitOk, "SleeveBloom offer authority snapshot");
-            Assert.AreEqual(109, _snapshot!.balance);
+            Assert.AreEqual(100, _snapshot!.balance);
             Assert.AreEqual(2, _snapshot.ledgerEntryCount);
             Assert136(_snapshot.audit);
             AddRawAction("sleeve-bloom", _lastReceipt, rawBefore, _snapshot, true);
@@ -285,11 +285,11 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.IsTrue(_waitOk, "SleeveBloom resolved");
             PlayerTableViewState bloomed = _presenter.LatestView!;
             Assert.AreEqual(second, bloomed.Own!.DrawnTileId);
-            Assert.AreEqual(109, bloomed.Own.Cheat!.CheatPoints);
+            Assert.AreEqual(100, bloomed.Own.Cheat!.CheatPoints);
             Assert.AreEqual(2, bloomed.Own.Cheat.Ledger.Count, "choice must not charge again");
             yield return CaptureSnapshot();
             Assert.IsTrue(_waitOk, "SECOND authority snapshot");
-            Assert.AreEqual(109, _snapshot!.balance);
+            Assert.AreEqual(100, _snapshot!.balance);
             Assert.AreEqual(2, _snapshot.ledgerEntryCount);
             Assert136(_snapshot.audit);
             AddRawAction("sleeve-second", _lastReceipt, rawBefore, _snapshot, true);
@@ -319,7 +319,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.AreEqual("APPLIED", _lastReceipt!.Status, _lastReceipt.Reason);
             AssertRawAssociation("beam-swap", _lastReceipt, true);
             yield return WaitView(
-                v => v.Own?.Cheat?.CheatPoints == 99 &&
+                v => v.Own?.Cheat?.CheatPoints == 90 &&
                      v.Own.Cheat.Ledger.Count == 3 &&
                      v.Own.Cheat.BeamSwap != null,
                 15f);
@@ -328,7 +328,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.Greater(beam.Candidates.Count, 0);
             Assert.Greater(beam.SelectableHandTileIds.Count, 0);
             Assert.AreEqual(-10, _presenter.LatestView.Own.Cheat.Ledger[2].Amount);
-            Assert.AreEqual(99, _presenter.LatestView.Own.Cheat.Ledger[2].BalanceAfter);
+            Assert.AreEqual(90, _presenter.LatestView.Own.Cheat.Ledger[2].BalanceAfter);
 
             PlayerBeamSwapCandidateState targetCandidate = beam.Candidates.First(c => c.TileId.HasValue);
             uint targetIndex = 0;
@@ -346,7 +346,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.AreNotEqual(handTile, targetTile);
             yield return CaptureSnapshot();
             Assert.IsTrue(_waitOk, "BeamSwap offer authority snapshot");
-            Assert.AreEqual(99, _snapshot!.balance);
+            Assert.AreEqual(90, _snapshot!.balance);
             Assert.AreEqual(3, _snapshot.ledgerEntryCount);
             Assert136(_snapshot.audit);
             AddRawAction("beam-swap", _lastReceipt, rawBefore, _snapshot, true);
@@ -371,13 +371,13 @@ namespace Mahjong.Unity.Tests.PlayMode
             yield return WaitView(v => v.Own?.Cheat?.BeamSwap == null, 15f);
             Assert.IsTrue(_waitOk, "BeamSwap resolved");
             PlayerTableViewState final = _presenter.LatestView!;
-            Assert.AreEqual(99, final.Own!.Cheat!.CheatPoints);
+            Assert.AreEqual(90, final.Own!.Cheat!.CheatPoints);
             Assert.AreEqual(3, final.Own.Cheat.Ledger.Count);
-            Assert.AreEqual(99, final.Own.Cheat.Ledger[2].BalanceAfter);
+            Assert.AreEqual(90, final.Own.Cheat.Ledger[2].BalanceAfter);
 
             yield return CaptureSnapshot();
             Assert.IsTrue(_waitOk, "SWAP final authority snapshot");
-            Assert.AreEqual(99, _snapshot!.balance);
+            Assert.AreEqual(90, _snapshot!.balance);
             Assert.AreEqual(3, _snapshot.ledgerEntryCount);
             Assert136(_snapshot.audit);
             AddRawAction("beam-swap-choice", _lastReceipt, rawBefore, _snapshot, true);

@@ -307,28 +307,29 @@ namespace Mahjong.Domain.Tests
             int[] versionTrail = Ints(addSpec, "versionTrail");
             Assert.Equal(versionTrail[0], new TileMarkState().Version);
             Assert.Equal(versionTrail[1], registered.State!.Version);
-            TileMarkGroup g1 = new TileMarkGroup("g1", 0, new[] { T0, T1, T2, T3 }, "r1", 1);
+            TileMarkGroup g1 = new TileMarkGroup("g1", 0, new[] { T0, T1, T2 }, "r1", 1);
             TileMarkTransition added = registered.State.AddGroup(g1);
             Assert.True(added.Success);
-            Assert.Equal(Int(addSpec, "expiresAfterRoundOrdinal"), added.State!.Groups[0].ExpiresAfterRoundOrdinal);
+            Assert.Equal(4, Int(addSpec, "expiresAfterRoundOrdinal")); // Frozen V4
+            Assert.Equal(3, added.State!.Groups[0].ExpiresAfterRoundOrdinal);
             Assert.Equal(versionTrail[2], added.State.Version);
             Assert.Equal(versionTrail[3], added.State.CompleteRound("r1").State!.Version);
             Assert.Equal(Int(spec.GetProperty("expiry"), "versionAfterFirstAdd"), added.State.Version);
 
             Assert.Equal(Bool(addSpec, "sameIdSameContentReplays"),
                 ReferenceEquals(added.State, added.State.AddGroup(
-                    new TileMarkGroup("g1", 0, new[] { T0, T1, T2, T3 }, "r1", 1)).State));
+                    new TileMarkGroup("g1", 0, new[] { T0, T1, T2 }, "r1", 1)).State));
             Assert.False(added.State.AddGroup(
-                new TileMarkGroup("g1", 0, new[] { T0, T1, T2, T4 }, "r1", 1)).Success);
+                new TileMarkGroup("g1", 0, new[] { T0, T1, T4 }, "r1", 1)).Success);
 
             // 跨座位同实体允许
             Assert.Equal(Bool(addSpec, "crossSeatSameTilesAllowed"), added.State
-                .AddGroup(new TileMarkGroup("g1b", 1, new[] { T0, T1, T2, T3 }, "r1", 1)).Success);
+                .AddGroup(new TileMarkGroup("g1b", 1, new[] { T0, T1, T2 }, "r1", 1)).Success);
             TileMarkState crossSeat = added.State
-                .AddGroup(new TileMarkGroup("g1b", 1, new[] { T0, T1, T2, T3 }, "r1", 1)).State!;
+                .AddGroup(new TileMarkGroup("g1b", 1, new[] { T0, T1, T2 }, "r1", 1)).State!;
             Assert.Equal(Int(addSpec, "crossSeatGroupCount"), crossSeat.Groups.Count);
 
-            // 到期序列：g1 于 ordinal 1 创建 → expiry 4；完成 r3 仍在，完成 r4 移除
+            // V5 expires at settlement of r3.
             TileMarkState rolling = added.State;
             foreach (string roundId in new[] { "r1", "r2", "r3" })
             {
@@ -339,7 +340,8 @@ namespace Mahjong.Domain.Tests
                 }
             }
 
-            Assert.Equal(Int(spec.GetProperty("expiry"), "groupsAfterCompletingRound3"), rolling.Groups.Count);
+            Assert.Equal(1, Int(spec.GetProperty("expiry"), "groupsAfterCompletingRound3")); // V4
+            Assert.Empty(rolling.Groups);
             Assert.Equal(Int(spec.GetProperty("expiry"), "versionAfterCompletingRound3"), rolling.Version);
             TileMarkState final = rolling.RegisterDealtRound("r4").State!.CompleteRound("r4").State!;
             Assert.Equal(Int(spec.GetProperty("expiry"), "groupsAfterCompletingRound4"), final.Groups.Count);
@@ -415,7 +417,7 @@ namespace Mahjong.Domain.Tests
             CheatState state = CheatTestBench.InitialState();
             CheatEconomyConfig economy = CheatTestBench.Economy();
             CheatTurnContext ctx = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.Normal);
-            TileId[] owned = map.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
+            TileId[] owned = map.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
 
             // tm-not-your-turn
             CheatTransition notYours = CheatSubmission.ApplyTileMark(
@@ -440,11 +442,11 @@ namespace Mahjong.Domain.Tests
 
             // tm-invalid-selection-three
             CheatTransition three = CheatSubmission.ApplyTileMark(
-                state, map, ctx, economy, 0, "req-d", "g", owned.Take(3).ToArray());
+                state, map, ctx, economy, 0, "req-d", "g", owned.Take(2).ToArray());
             AssertGoldenRejection(root, "tileMarkHandler", "tm-invalid-selection-three", three, CheatErrorCode.InvalidSelection);
 
             // tm-tile-not-owned
-            TileId[] foreign = map.TilesInZone(TileZone.Hand, 1).Take(4).ToArray();
+            TileId[] foreign = map.TilesInZone(TileZone.Hand, 1).Take(3).ToArray();
             AssertGoldenRejection(root, "tileMarkHandler", "tm-tile-not-owned",
                 CheatSubmission.ApplyTileMark(state, map, ctx, economy, 0, "req-e", "g", foreign),
                 CheatErrorCode.TileNotOwned);

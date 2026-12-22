@@ -747,6 +747,7 @@ namespace Mahjong.Protocol.Tests
                             new[] { new Contracts.MarkedTileView(10, string.Empty, -1, 0) },
                             "round-1",
                             1,
+                            3,
                             2)
                     }),
                 new Contracts.SleeveBloomView(

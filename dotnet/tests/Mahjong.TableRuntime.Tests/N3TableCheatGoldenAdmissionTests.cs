@@ -228,7 +228,7 @@ namespace Mahjong.TableRuntime.Tests
             Assert.Equal(InitialPoints - TileMarkCost, after.Balance);
             Assert.Equal(1, after.LedgerEntryCount);
             Assert.Equal(1, after.MarkGroupCount);
-            Assert.Equal(4, after.MarkedTileCount);
+            Assert.Equal(3, after.MarkedTileCount);
             Assert.Equal(before.Placements, after.Placements);
             // The table command version above is the authoritative one-step version. The private
             // cheat aggregate advances its own internal counter per sub-transition, so assert it
@@ -954,11 +954,11 @@ namespace Mahjong.TableRuntime.Tests
         private static TileId[] HandTiles(RoundStateMachine round)
         {
             // The exact V4 entity ids belong to the V4 deal. The source input class is "four owned,
-            // unmarked closed-hand tiles", so take four distinct tiles from the live C# hand.
-            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(4).ToArray();
-            if (tiles.Length != 4)
+            // unmarked closed-hand tiles", so take three distinct tiles from the live C# hand.
+            TileId[] tiles = round.Tiles.TilesInZone(TileZone.Hand, 0).Take(3).ToArray();
+            if (tiles.Length != 3)
             {
-                throw new XunitException("The live round hand does not expose four tiles for seat 0.");
+                throw new XunitException("The live round hand does not expose three tiles for seat 0.");
             }
 
             return tiles;

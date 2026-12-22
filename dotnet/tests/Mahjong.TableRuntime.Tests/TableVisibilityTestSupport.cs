@@ -18,7 +18,7 @@ namespace Mahjong.TableRuntime.Tests
         {
             var costs = new Dictionary<string, int>(StringComparer.Ordinal)
             {
-                [CheatEconomyConfig.TileMarkCostKey] = 5,
+                [CheatEconomyConfig.TileMarkCostKey] = 10,
                 [CheatEconomyConfig.SleeveBloomCostKey] = 10,
                 [CheatEconomyConfig.BeamSwapCostKey] = 10
             };

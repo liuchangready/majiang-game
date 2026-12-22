@@ -246,8 +246,8 @@ namespace Mahjong.LocalHost.Tests
             try
             {
                 PlayerSnapshot baseline = session.PlayerSnapshot!;
-                Assert.True(baseline.PrivateView.ClosedTiles.Count >= 4);
-                uint[] tiles = baseline.PrivateView.ClosedTiles.Take(4).ToArray();
+                Assert.True(baseline.PrivateView.ClosedTiles.Count >= 3);
+                uint[] tiles = baseline.PrivateView.ClosedTiles.Take(3).ToArray();
                 BusinessPayload payload = CommandPayloadFactory.SubmitTileMark(
                     baseline.RoundId,
                     "local-direct",

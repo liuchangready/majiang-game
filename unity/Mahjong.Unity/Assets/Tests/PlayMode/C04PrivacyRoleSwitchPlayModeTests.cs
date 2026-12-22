@@ -1294,9 +1294,9 @@ namespace Mahjong.Unity.Tests.PlayMode
         {
             PlayerSnapshot baseline = session.PlayerSnapshot
                 ?? throw new InvalidOperationException("No target baseline.");
-            if (baseline.PrivateView.ClosedTiles.Count < 4) throw new InvalidOperationException("Target has fewer than four closed tiles.");
-            uint[] markTiles = new uint[4];
-            for (int i = 0; i < 4; i++) markTiles[i] = baseline.PrivateView.ClosedTiles[i];
+            if (baseline.PrivateView.ClosedTiles.Count < 3) throw new InvalidOperationException("Target has fewer than three closed tiles.");
+            uint[] markTiles = new uint[3];
+            for (int i = 0; i < markTiles.Length; i++) markTiles[i] = baseline.PrivateView.ClosedTiles[i];
             PlayerSnapshot marked = await SubmitCheatAndWaitAsync(
                 session,
                 CommandKind.SubmitTileMark,

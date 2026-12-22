@@ -147,18 +147,17 @@ namespace Mahjong.Ai.Tests
             {
                 new AiMarkedTileFacts(10, AiTileMarkArea.OwnHand, 1),
                 new AiMarkedTileFacts(11, AiTileMarkArea.OwnHand, 1),
-                new AiMarkedTileFacts(12, AiTileMarkArea.OwnHand, 1),
-                new AiMarkedTileFacts(13, AiTileMarkArea.OwnHand, 1)
+                new AiMarkedTileFacts(12, AiTileMarkArea.OwnHand, 1)
             };
             var groups = new List<AiTileMarkGroupFacts>
             {
-                new AiTileMarkGroupFacts("g1", "r1", 1, 4, 2, false, groupTiles)
+                new AiTileMarkGroupFacts("g1", "r1", 1, 3, 2, false, groupTiles)
             };
             var mark = new AiTileMarkFacts(
                 true,
                 null,
                 10,
-                4,
+                3,
                 12,
                 selectable,
                 "d1",
@@ -173,7 +172,7 @@ namespace Mahjong.Ai.Tests
 
             Assert.Equal(new[] { 1, 2 }, mark.SelectableTileIds);
             Assert.Single(mark.ActiveGroups);
-            Assert.Equal(4, mark.ActiveGroups[0].Tiles.Count);
+            Assert.Equal(3, mark.ActiveGroups[0].Tiles.Count);
             Assert.Equal(10, mark.ActiveGroups[0].Tiles[0].TileId);
             Assert.NotSame(groupTiles, mark.ActiveGroups[0].Tiles);
         }
@@ -205,19 +204,18 @@ namespace Mahjong.Ai.Tests
             Assert.Throws<ArgumentOutOfRangeException>(() => new AiTileMarkFacts(
                 true, null, 10, 0, 12, Array.Empty<int>(), "d1", -1, 0, Array.Empty<AiTileMarkGroupFacts>()));
 
-            var oneGroup = new AiTileMarkGroupFacts("g", "r", 1, 4, 0, false, new[]
+            var oneGroup = new AiTileMarkGroupFacts("g", "r", 1, 3, 0, false, new[]
             {
                 new AiMarkedTileFacts(10, AiTileMarkArea.OwnHand, 0),
                 new AiMarkedTileFacts(11, AiTileMarkArea.OwnHand, 0),
-                new AiMarkedTileFacts(12, AiTileMarkArea.OwnHand, 0),
-                new AiMarkedTileFacts(13, AiTileMarkArea.OwnHand, 0)
+                new AiMarkedTileFacts(12, AiTileMarkArea.OwnHand, 0)
             });
             Assert.Throws<ArgumentException>(() => new AiTileMarkFacts(
                 true, null, 10, 0, 12, Array.Empty<int>(), "d1", 0, 0, new[] { oneGroup }));
             Assert.Throws<ArgumentException>(() => new AiTileMarkFacts(
-                true, null, 10, 4, 12, new[] { 10 }, "d1", 0, 0, new[] { oneGroup }));
+                true, null, 10, 3, 12, new[] { 10 }, "d1", 0, 0, new[] { oneGroup }));
             Assert.Throws<ArgumentException>(() => new AiTileMarkFacts(
-                true, null, 10, 8, 12, Array.Empty<int>(), "d1", 0, 0,
+                true, null, 10, 6, 12, Array.Empty<int>(), "d1", 0, 0,
                 new[] { oneGroup, oneGroup }));
 
             Assert.Throws<ArgumentOutOfRangeException>(() => new AiTileMarkGroupFacts(
@@ -229,19 +227,19 @@ namespace Mahjong.Ai.Tests
                     new AiMarkedTileFacts(3, AiTileMarkArea.OwnHand, 0)
                 }));
             Assert.Throws<ArgumentException>(() => new AiTileMarkGroupFacts(
-                "g", "r", 1, 4, 0, false, new[]
+                "g", "r", 1, 3, 0, false, new[]
                 {
                     new AiMarkedTileFacts(0, AiTileMarkArea.OwnHand, 0),
                     new AiMarkedTileFacts(1, AiTileMarkArea.OwnHand, 0),
-                    new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0)
+                    new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0),
+                    new AiMarkedTileFacts(3, AiTileMarkArea.OwnHand, 0)
                 }));
             Assert.Throws<ArgumentException>(() => new AiTileMarkGroupFacts(
-                "g", "r", 1, 4, 0, false, new[]
+                "g", "r", 1, 3, 0, false, new[]
                 {
                     new AiMarkedTileFacts(0, AiTileMarkArea.OwnHand, 0),
                     new AiMarkedTileFacts(0, AiTileMarkArea.OwnHand, 0),
-                    new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0),
-                    new AiMarkedTileFacts(3, AiTileMarkArea.OwnHand, 0)
+                    new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0)
                 }));
         }
 
@@ -727,7 +725,7 @@ namespace Mahjong.Ai.Tests
                 true,
                 null,
                 10,
-                groups.Count * 4,
+                groups.Count * 3,
                 12,
                 selectableTileIds ?? (groups.Count == 0 ? new[] { 1, 2 } : Array.Empty<int>()),
                 decisionId,
@@ -741,18 +739,18 @@ namespace Mahjong.Ai.Tests
             int ownerSeat = Seat,
             params int[] tileIds)
         {
-            if (tileIds.Length != 4)
+            if (tileIds.Length != 3)
             {
-                throw new ArgumentException("A mark group fixture needs four tiles.", nameof(tileIds));
+                throw new ArgumentException("A mark group fixture needs three tiles.", nameof(tileIds));
             }
 
-            var marked = new AiMarkedTileFacts[4];
-            for (int i = 0; i < 4; i++)
+            var marked = new AiMarkedTileFacts[3];
+            for (int i = 0; i < marked.Length; i++)
             {
                 marked[i] = new AiMarkedTileFacts(tileIds[i], AiTileMarkArea.OwnHand, ownerSeat);
             }
 
-            return new AiTileMarkGroupFacts("g1", createdRoundId, 1, 4, 2, false, marked);
+            return new AiTileMarkGroupFacts("g1", createdRoundId, 1, 3, 2, false, marked);
         }
 
         internal static AiSleeveBloomOfferFacts BloomOffer(
@@ -1397,7 +1395,7 @@ namespace Mahjong.Ai.Tests
         public void PrivateFactsWithoutScopeAreRejected()
         {
             AiTileMarkFacts mark = FrozenFixtures.TileMark(
-                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12, 13) });
+                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12) });
             var cheat = new AiCheatView(23, tileMark: mark);
 
             Assert.Throws<ArgumentException>(() => FrozenFixtures.Snapshot(
@@ -1409,7 +1407,7 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void OwnHandMarkMustBelongToTheViewingSeat()
         {
-            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r1", 0, 10, 11, 12, 13);
+            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r1", 0, 10, 11, 12);
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
 
             Assert.Throws<ArgumentException>(() => FrozenFixtures.Snapshot(
@@ -1421,12 +1419,11 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void OpponentHandMarkCannotPointAtTheViewingSeat()
         {
-            var group = new AiTileMarkGroupFacts("g1", "r1", 1, 4, 2, false, new[]
+            var group = new AiTileMarkGroupFacts("g1", "r1", 1, 3, 2, false, new[]
             {
                 new AiMarkedTileFacts(10, AiTileMarkArea.OpponentHand, 1),
                 new AiMarkedTileFacts(11, AiTileMarkArea.OpponentHand, 2),
-                new AiMarkedTileFacts(12, AiTileMarkArea.OpponentHand, 2),
-                new AiMarkedTileFacts(13, AiTileMarkArea.OpponentHand, 2)
+                new AiMarkedTileFacts(12, AiTileMarkArea.OpponentHand, 2)
             });
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
 
@@ -1440,7 +1437,7 @@ namespace Mahjong.Ai.Tests
         public void ReusedPrivateViewAtAnotherSeatIsRejected()
         {
             AiTileMarkFacts mark = FrozenFixtures.TileMark(
-                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", 0, 10, 11, 12, 13) });
+                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", 0, 10, 11, 12) });
             AiSeatSnapshot owner0 = FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(seat: 0),
                 options: new[] { FrozenFixtures.Option("opt", seat: 0) },
@@ -1458,7 +1455,7 @@ namespace Mahjong.Ai.Tests
         public void ReusedPrivateViewAtAnotherSessionOrRoundIsRejected()
         {
             AiTileMarkFacts mark = FrozenFixtures.TileMark(
-                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", 0, 10, 11, 12, 13) });
+                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", 0, 10, 11, 12) });
             AiSeatSnapshot owner = FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(seat: 0, sessionId: "s1", roundId: "r1"),
                 options: new[] { FrozenFixtures.Option("opt", seat: 0) },
@@ -1476,7 +1473,7 @@ namespace Mahjong.Ai.Tests
         public void PrivateScopeSeatSessionAndRoundMismatchesAreRejected()
         {
             AiTileMarkFacts mark = FrozenFixtures.TileMark(
-                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12, 13) });
+                activeGroups: new[] { FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12) });
 
             Assert.Throws<ArgumentException>(() => FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(seat: 1),
@@ -1520,7 +1517,7 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void HistoricalMarkGroupIsAllowedUnderTheCurrentScope()
         {
-            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r0", FrozenFixtures.Seat, 10, 11, 12, 13);
+            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r0", FrozenFixtures.Seat, 10, 11, 12);
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
             AiSeatSnapshot snapshot = FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(),
@@ -1536,10 +1533,10 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void CurrentRoundOwnHandMarkMustBeInTheFrozenHand()
         {
-            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12, 13);
+            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12);
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
             AiSeatFacts seatFacts = FrozenFixtures.SeatFacts(
-                FrozenFixtures.Tiles(10, 11, 12, 14));
+                FrozenFixtures.Tiles(10, 11, 13, 14));
 
             Assert.Throws<ArgumentException>(() => FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(),
@@ -1551,12 +1548,11 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void DiscardMarkRiverMustUseTheCurrentRound()
         {
-            var group = new AiTileMarkGroupFacts("g1", "r1", 1, 4, 2, false, new[]
+            var group = new AiTileMarkGroupFacts("g1", "r1", 1, 3, 2, false, new[]
             {
                 new AiMarkedTileFacts(10, AiTileMarkArea.Discard, 1, new AiRiverPositionFacts("r0", 1, 0)),
                 new AiMarkedTileFacts(11, AiTileMarkArea.Discard, 1, new AiRiverPositionFacts("r0", 1, 1)),
-                new AiMarkedTileFacts(12, AiTileMarkArea.Discard, 1, new AiRiverPositionFacts("r0", 1, 2)),
-                new AiMarkedTileFacts(13, AiTileMarkArea.Discard, 1, new AiRiverPositionFacts("r0", 1, 3))
+                new AiMarkedTileFacts(12, AiTileMarkArea.Discard, 1, new AiRiverPositionFacts("r0", 1, 2))
             });
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
 
@@ -1685,14 +1681,14 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void HistoricalOwnHandMarkMustMatchKnownCurrentHand()
         {
-            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r0", FrozenFixtures.Seat, 10, 11, 12, 13);
+            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r0", FrozenFixtures.Seat, 10, 11, 12);
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
 
             Assert.Throws<ArgumentException>(() => FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(),
                 options: new[] { FrozenFixtures.Option("opt") },
                 cheat: FrozenFixtures.CheatView(tileMark: mark),
-                seatFacts: FrozenFixtures.SeatFacts(FrozenFixtures.Tiles(10, 11, 12, 14))));
+                seatFacts: FrozenFixtures.SeatFacts(FrozenFixtures.Tiles(10, 11, 13, 14))));
 
             AiSeatSnapshot positive = FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(),
@@ -1712,7 +1708,7 @@ namespace Mahjong.Ai.Tests
                 9,
                 5000,
                 actions);
-            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r0", FrozenFixtures.Seat, 10, 11, 12, 13);
+            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r0", FrozenFixtures.Seat, 10, 11, 12);
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
 
             Assert.Throws<ArgumentException>(() => FrozenFixtures.Snapshot(
@@ -1759,12 +1755,11 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void HistoricalNotVisibleGroupIsAllowed()
         {
-            var group = new AiTileMarkGroupFacts("g1", "r0", 1, 4, 2, false, new[]
+            var group = new AiTileMarkGroupFacts("g1", "r0", 1, 3, 2, false, new[]
             {
                 new AiMarkedTileFacts(10, AiTileMarkArea.NotVisible),
                 new AiMarkedTileFacts(11, AiTileMarkArea.NotVisible),
-                new AiMarkedTileFacts(12, AiTileMarkArea.NotVisible),
-                new AiMarkedTileFacts(13, AiTileMarkArea.NotVisible)
+                new AiMarkedTileFacts(12, AiTileMarkArea.NotVisible)
             });
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
             AiSeatSnapshot snapshot = FrozenFixtures.Snapshot(
@@ -1778,7 +1773,7 @@ namespace Mahjong.Ai.Tests
         [Fact]
         public void DrawnTileCountsAsPartOfKnownOwnHand()
         {
-            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12, 13);
+            AiTileMarkGroupFacts group = FrozenFixtures.MarkGroup("r1", FrozenFixtures.Seat, 10, 11, 12);
             AiTileMarkFacts mark = FrozenFixtures.TileMark(activeGroups: new[] { group });
             AiSeatSnapshot snapshot = FrozenFixtures.Snapshot(
                 FrozenFixtures.Stamp(),

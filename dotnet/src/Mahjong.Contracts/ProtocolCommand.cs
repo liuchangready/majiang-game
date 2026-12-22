@@ -331,7 +331,7 @@ namespace Mahjong.Contracts
                     RequireString(document, CommandPayloadFields.RoundIdField, "roundId");
                     RequireString(document, CommandPayloadFields.DecisionIdField, "decisionId");
                     RequireUInt64(document, CommandPayloadFields.ControlEpochField, "controlEpoch");
-                    RequireTileIds(document, CommandPayloadFields.TileMarkTileIds, "tileIds", 4, 4);
+                    RequireTileIds(document, CommandPayloadFields.TileMarkTileIds, "tileIds", 3, 3);
                     break;
                 case CommandKind.SubmitSleeveBloom:
                 case CommandKind.SubmitBeamSwap:

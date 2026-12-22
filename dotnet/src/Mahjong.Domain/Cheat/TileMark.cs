@@ -46,12 +46,18 @@ namespace Mahjong.Domain.Cheat
     }
 
     /// <summary>
-    /// One immutable cross-round tile-mark group: exactly four distinct physical tiles owned
-    /// by one seat, created in a registered round and expiring after three further dealt
-    /// rounds (V4 <c>TileMarkGroup</c>, RULE-CONTRACT §7.1).
+    /// One immutable cross-round tile-mark group: exactly three distinct physical tiles owned
+    /// by one seat, created in a registered round and expiring after two further dealt
+    /// rounds (V4 <c>TileMarkGroup</c>, RULE-CONTRACT §7.2).
     /// </summary>
     public sealed class TileMarkGroup : IEquatable<TileMarkGroup>
     {
+        public const int Size = 3;
+        public const int MaxTiles = 12;
+        public const int MaxGroups = MaxTiles / Size;
+        public const int FutureRounds = 2;
+        public const int Cost = 10;
+
         private readonly ReadOnlyCollection<TileId> _tileIds;
 
         public TileMarkGroup(string groupId, int ownerSeat, IReadOnlyList<TileId> tileIds, string createdRoundId, int createdRoundOrdinal)
@@ -66,14 +72,14 @@ namespace Mahjong.Domain.Cheat
                 throw new ArgumentOutOfRangeException(nameof(ownerSeat), ownerSeat, "Owner seat must be 0..3.");
             }
 
-            if (tileIds == null || tileIds.Count != 4)
+            if (tileIds == null || tileIds.Count != Size)
             {
-                throw new ArgumentException("A tile mark group holds exactly four tiles.", nameof(tileIds));
+                throw new ArgumentException("A tile mark group holds exactly three tiles.", nameof(tileIds));
             }
 
             var seen = new bool[TileId.Count];
-            var copy = new TileId[4];
-            for (int i = 0; i < 4; i++)
+            var copy = new TileId[Size];
+            for (int i = 0; i < Size; i++)
             {
                 TileId tile = tileIds[i];
                 if (seen[tile.Value])
@@ -90,7 +96,7 @@ namespace Mahjong.Domain.Cheat
                 throw new ArgumentException("Created round id cannot be blank.", nameof(createdRoundId));
             }
 
-            const int maxOrdinal = int.MaxValue - 3;
+            const int maxOrdinal = int.MaxValue - FutureRounds;
             if (createdRoundOrdinal < 1 || createdRoundOrdinal > maxOrdinal)
             {
                 throw new ArgumentOutOfRangeException(
@@ -104,7 +110,7 @@ namespace Mahjong.Domain.Cheat
             _tileIds = new ReadOnlyCollection<TileId>(copy);
             CreatedRoundId = createdRoundId;
             CreatedRoundOrdinal = createdRoundOrdinal;
-            ExpiresAfterRoundOrdinal = createdRoundOrdinal + 3;
+            ExpiresAfterRoundOrdinal = createdRoundOrdinal + FutureRounds;
         }
 
         public string GroupId { get; }
@@ -117,7 +123,7 @@ namespace Mahjong.Domain.Cheat
 
         public int CreatedRoundOrdinal { get; }
 
-        /// <summary>The group survives only while the dealt round ordinal is strictly below this value.</summary>
+        /// <summary>Last visible dealt round, inclusive. Removed when that round settles.</summary>
         public int ExpiresAfterRoundOrdinal { get; }
 
         public bool Equals(TileMarkGroup? other) =>
@@ -163,7 +169,7 @@ namespace Mahjong.Domain.Cheat
         }
 
         public override string ToString() =>
-            GroupId + "[seat" + OwnerSeat + " n=" + _tileIds.Count + " exp<" + ExpiresAfterRoundOrdinal + "]";
+            GroupId + "[seat" + OwnerSeat + " n=" + _tileIds.Count + " exp<=" + ExpiresAfterRoundOrdinal + "]";
     }
 
     /// <summary>
@@ -271,20 +277,23 @@ namespace Mahjong.Domain.Cheat
                     throw new ArgumentException("Mark group owner seat is invalid.", nameof(groups));
                 }
 
-                if (++perSeatGroups[group.OwnerSeat] > 3)
+                if (++perSeatGroups[group.OwnerSeat] > TileMarkGroup.MaxGroups)
                 {
-                    throw new ArgumentException("A seat cannot own more than three mark groups.", nameof(groups));
+                    throw new ArgumentException("A seat cannot own more than four mark groups.", nameof(groups));
                 }
 
                 perSeatTiles[group.OwnerSeat] += group.TileIds.Count;
-                if (perSeatTiles[group.OwnerSeat] > 12)
+                if (perSeatTiles[group.OwnerSeat] > TileMarkGroup.MaxTiles)
                 {
                     throw new ArgumentException("A seat cannot mark more than twelve tiles.", nameof(groups));
                 }
 
-                if (!seenRounds.Contains(group.CreatedRoundId))
+                if (group.CreatedRoundOrdinal > dealt.Length ||
+                    dealt[group.CreatedRoundOrdinal - 1] != group.CreatedRoundId ||
+                    group.ExpiresAfterRoundOrdinal < dealtRoundOrdinal ||
+                    (group.ExpiresAfterRoundOrdinal == dealtRoundOrdinal && settled.Length == dealtRoundOrdinal))
                 {
-                    throw new ArgumentException("A mark group refers to an unknown dealt round.", nameof(groups));
+                    throw new ArgumentException("A mark group refers to an invalid or expired dealt round.", nameof(groups));
                 }
 
                 for (int t = 0; t < group.TileIds.Count; t++)
@@ -411,7 +420,7 @@ namespace Mahjong.Domain.Cheat
         /// <summary>
         /// Adds a mark group for the current unsettled round. The same group id with identical
         /// content replays as the unchanged instance; a conflicting definition is rejected.
-        /// Per seat at most three groups and twelve tiles, and no tile overlap within a seat;
+        /// Per seat at most four groups and twelve tiles, and no tile overlap within a seat;
         /// different seats may mark the same physical tile.
         /// </summary>
         public TileMarkTransition AddGroup(TileMarkGroup group)
@@ -469,12 +478,12 @@ namespace Mahjong.Domain.Cheat
                 }
             }
 
-            if (seatGroups >= 3)
+            if (seatGroups >= TileMarkGroup.MaxGroups)
             {
                 return TileMarkTransition.Failed(this, TileMarkError.GroupLimitExceeded);
             }
 
-            if (seatTiles + group.TileIds.Count > 12)
+            if (seatTiles + group.TileIds.Count > TileMarkGroup.MaxTiles)
             {
                 return TileMarkTransition.Failed(this, TileMarkError.TileLimitExceeded);
             }
@@ -570,6 +579,20 @@ namespace Mahjong.Domain.Cheat
         public TileMarkTransition ClearExcept(IReadOnlyCollection<int> keepSeats)
         {
             return ClearExcept(keepSeats, invert: false);
+        }
+
+        /// <summary>Apply only confirmed see-through declarations before exposing the new deal.</summary>
+        public TileMarkTransition ApplySeeThrough(IReadOnlyCollection<int> seats)
+        {
+            if (seats == null) throw new ArgumentNullException(nameof(seats));
+            var distinct = new HashSet<int>();
+            foreach (int seat in seats)
+            {
+                if (seat < 0 || seat > 3) return TileMarkTransition.Failed(this, TileMarkError.InvalidKeepSeats);
+                distinct.Add(seat);
+            }
+            if (distinct.Count == 0) return TileMarkTransition.Applied(this);
+            return distinct.Count == 1 ? ClearExcept(distinct) : ClearAll();
         }
 
         public TileMarkTransition ClearAll()

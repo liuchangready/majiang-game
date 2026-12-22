@@ -748,14 +748,14 @@ namespace Mahjong.Unity.Table
 
         private static uint[] ValidateTileMarkSelection(PlayerTileMarkState mark, IReadOnlyList<uint> tileIds)
         {
-            if (tileIds == null || tileIds.Count != 4)
+            if (tileIds == null || tileIds.Count != 3)
             {
-                throw Unavailable("TILE_MARK_REQUIRES_FOUR", "Tile mark requires exactly four distinct selected tiles.");
+                throw Unavailable("TILE_MARK_REQUIRES_THREE", "Tile mark requires exactly three distinct selected tiles.");
             }
 
-            var result = new uint[4];
+            var result = new uint[3];
             var seen = new HashSet<uint>();
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < result.Length; i++)
             {
                 uint tile = tileIds[i];
                 if (!seen.Add(tile))

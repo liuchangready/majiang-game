@@ -188,6 +188,14 @@ namespace Mahjong.LocalHost
                 else
                 {
                     RoundStateMachine round = options.InitialRound ?? facts.CreateInitialRound(options);
+                    if (options.MatchCheatState != null && options.ConfirmedSeeThroughSeats != null)
+                    {
+                        var result = options.MatchCheatState.TileMarks.ApplySeeThrough(
+                            options.ConfirmedSeeThroughSeats(round.RoundId));
+                        if (!result.Success)
+                            throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Invalid see-through seats.");
+                        options.MatchCheatState = options.MatchCheatState.WithTileMarks(result.State);
+                    }
                     TableCheckpoint checkpoint = facts.CreateInitialCheckpoint(options, round);
                     SeatControllerKind[] controllers = ControllersFromSeatPlan(options);
                     room?.InitializeControl(controllers, alreadyStarted: false);
@@ -381,6 +389,7 @@ namespace Mahjong.LocalHost
         {
             var controllers = new Dictionary<int, SeatControllerKind>(4);
             for (int seat = 0; seat < 4; seat++) controllers[seat] = initialControllers[seat];
+            var initialCheat = options.MatchCheatState ?? LocalSnapshotFacts.InitialCheatState;
             var actorOptions = new TableActorOptions
             {
                 RoomId = options.RoomId,
@@ -394,7 +403,7 @@ namespace Mahjong.LocalHost
                 DecisionClockConfig = new DecisionClockConfig(20_000L, 3_000L, ReserveScope.Round),
                 CheatEconomy = LocalSnapshotFacts.CheatEconomy,
                 SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
-                InitialCheatState = LocalSnapshotFacts.InitialCheatState,
+                InitialCheatState = initialCheat,
                 FuritenCommitted = snapshot =>
                 {
                     for (int seat = 0; seat < 4; seat++)
@@ -416,8 +425,8 @@ namespace Mahjong.LocalHost
                 environment.ResolveId(),
                 options.RulesetVersion,
                 options.RoomId);
-            durable.CheatStateProvider = () => LocalSnapshotFacts.InitialCheatState;
-            durable.CheatLedgerProvider = () => LocalSnapshotFacts.InitialCheatState.Ledger;
+            durable.CheatStateProvider = () => initialCheat;
+            durable.CheatLedgerProvider = () => initialCheat.Ledger;
             durable.ProjectionFactsProvider = facts.Capture;
             durable.RecoveryStateSink = new LocalRecoverySink(options.RoomId);
             durable.RequireCommittedFacts = true;
@@ -451,6 +460,7 @@ namespace Mahjong.LocalHost
         }
 
         internal Mahjong.Domain.RoundResult? CurrentRoundResult => _actor.GetRoundResult();
+        internal TileMarkState TerminalMarks => _actor.GetTerminalMarksForHost();
         internal TableActor ActorForTest => _actor;
 
         internal async Task<LocalRoundSummary> GetRoundSummaryAsync(CancellationToken cancellationToken)

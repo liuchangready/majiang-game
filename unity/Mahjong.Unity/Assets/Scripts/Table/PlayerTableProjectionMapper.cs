@@ -516,7 +516,8 @@ namespace Mahjong.Unity.Table
                         tiles,
                         group.CreatedRoundId,
                         group.CreatedRoundOrdinal,
-                        group.ExpiresAfterRoundOrdinal));
+                        group.ExpiresAfterRoundOrdinal,
+                        group.FutureRoundsRemaining));
                 }
 
                 tileMark = new PlayerTileMarkState(roundId, selectable, groups);

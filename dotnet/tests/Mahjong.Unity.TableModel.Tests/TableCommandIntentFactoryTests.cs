@@ -200,28 +200,28 @@ namespace Mahjong.Unity.TableModel.Tests
         }
 
         [Fact]
-        public void TileMarkRequiresExactlyFourSelectableDistinctTiles()
+        public void TileMarkRequiresExactlyThreeSelectableDistinctTiles()
         {
             var clock = new ManualTableClock();
             PlayerTableViewState view = View(clock);
             var factory = new TableCommandIntentFactory(clock);
 
-            TableCommandIntent intent = factory.CreateSubmitTileMark(view, new uint[] { 4, 1, 3, 2 }, Owner());
+            TableCommandIntent intent = factory.CreateSubmitTileMark(view, new uint[] { 4, 1, 3 }, Owner());
             TestPayload document = Payload(intent);
-            Assert.Equal(new uint[] { 1, 2, 3, 4 }, document.RequireRepeatedUInt32(CommandPayloadFields.TileMarkTileIds, "tileIds"));
+            Assert.Equal(new uint[] { 1, 3, 4 }, document.RequireRepeatedUInt32(CommandPayloadFields.TileMarkTileIds, "tileIds"));
 
             Assert.Equal(
-                "TILE_MARK_REQUIRES_FOUR",
+                "TILE_MARK_REQUIRES_THREE",
                 Assert.Throws<TableIntentUnavailableException>(() =>
-                    factory.CreateSubmitTileMark(view, new uint[] { 1, 2, 3 }, Owner())).Code);
+                    factory.CreateSubmitTileMark(view, new uint[] { 1, 2 }, Owner())).Code);
             Assert.Equal(
                 "TILE_MARK_DUPLICATE",
                 Assert.Throws<TableIntentUnavailableException>(() =>
-                    factory.CreateSubmitTileMark(view, new uint[] { 1, 2, 3, 3 }, Owner())).Code);
+                    factory.CreateSubmitTileMark(view, new uint[] { 1, 3, 3 }, Owner())).Code);
             Assert.Equal(
                 "TILE_MARK_NOT_SELECTABLE",
                 Assert.Throws<TableIntentUnavailableException>(() =>
-                    factory.CreateSubmitTileMark(view, new uint[] { 1, 2, 3, 99 }, Owner())).Code);
+                    factory.CreateSubmitTileMark(view, new uint[] { 1, 2, 99 }, Owner())).Code);
         }
 
         [Fact]

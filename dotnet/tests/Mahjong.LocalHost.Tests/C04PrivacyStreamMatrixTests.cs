@@ -609,8 +609,8 @@ namespace Mahjong.LocalHost.Tests
                 Assert.True(facts.SleeveLedgerEntryCount > facts.TileMarkLedgerEntryCount);
                 Assert.True(facts.TileMarkCheatPoints < facts.BaselineCheatPoints);
                 Assert.True(facts.SleeveCheatPoints < facts.TileMarkCheatPoints);
-                Assert.Equal(4, facts.MarkedTiles.Count);
-                Assert.True(facts.MarkedTileCount >= 4);
+                Assert.Equal(3, facts.MarkedTiles.Count);
+                Assert.Equal(3, facts.MarkedTileCount);
                 Assert.False(string.IsNullOrWhiteSpace(facts.SleeveOfferId));
                 Assert.NotEmpty(facts.SleeveOfferTiles);
                 Assert.True(facts.SleeveOfferTiles.Count >= 2);

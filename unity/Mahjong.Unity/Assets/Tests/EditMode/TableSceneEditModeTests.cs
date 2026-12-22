@@ -430,10 +430,10 @@ namespace Mahjong.Unity.Tests.EditMode
             tmBg.color = new Color(0.15f, 0.15f, 0.25f, 0.95f);
 
             CreateText("TMTitle", tileMarkDlg.transform, font, 16f, TextAlignmentOptions.Top,
-                new Vector2(0, 60), new Vector2(360, 30), "落汗绝技 (选择4张牌进行标记)", Color.white, FontStyles.Bold);
+                new Vector2(0, 60), new Vector2(360, 30), "落汗绝技 (选择3张牌进行标记)", Color.white, FontStyles.Bold);
 
             var tmStatus = CreateText("TMStatus", tileMarkDlg.transform, font, 13f, TextAlignmentOptions.Center,
-                new Vector2(0, 15), new Vector2(360, 30), "已选牌 (0/4): 无", new Color(1f, 0.85f, 0.4f));
+                new Vector2(0, 15), new Vector2(360, 30), "已选牌 (0/3): 无", new Color(1f, 0.85f, 0.4f));
 
             var tmConfirm = CreateButton("ConfirmTileMarkButton", tileMarkDlg.transform, font, 13f,
                 new Vector2(-80, -45), new Vector2(120, 36), "确认落汗");

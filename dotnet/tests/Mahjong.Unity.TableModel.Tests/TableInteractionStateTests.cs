@@ -257,7 +257,7 @@ namespace Mahjong.Unity.TableModel.Tests
             TableInteractionState state = State(clock, out _);
             PlayerTableViewState view = View(clock);
             state.ApplyConfirmedView(view);
-            Assert.True(state.SelectTileMark(new uint[] { 0, 1, 2, 3 }).Accepted);
+            Assert.True(state.SelectTileMark(new uint[] { 0, 1, 2 }).Accepted);
             Assert.Equal(TableSelectionKind.TileMark, state.Selection.Kind);
 
             PlayerSnapshot next = P43TestData.PlayerSnapshot(stateVersion: 6, eventSeq: 106);

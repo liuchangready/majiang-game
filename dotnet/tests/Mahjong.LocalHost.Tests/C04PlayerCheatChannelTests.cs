@@ -28,11 +28,11 @@ namespace Mahjong.LocalHost.Tests
             Assert.Equal(14, facts.DealerHandEntityIds.Count);
             Assert.Equal(facts.DealerHandEntityIds[facts.DealerHandEntityIds.Count - 1], facts.DrawnTileId);
             Assert.Equal(120, facts.InitialCheatPoints);
-            Assert.Equal(1, facts.TileMarkCost);
+            Assert.Equal(10, facts.TileMarkCost);
             Assert.Equal(10, facts.SleeveBloomCost);
             Assert.Equal(10, facts.BeamSwapCost);
             Assert.Equal(8, facts.LiveWallHeadEntityIds.Count);
-            Assert.Equal(4, facts.ProposedTileMarkTileIds.Count);
+            Assert.Equal(3, facts.ProposedTileMarkTileIds.Count);
 
             LocalTableHostOptions options = LocalPlayerCheatScenario.CreateOptions(
                 System.IO.Path.Combine(
@@ -89,17 +89,17 @@ namespace Mahjong.LocalHost.Tests
                     "c04-g3-tilemark",
                     pumpCts.Token);
                 AssertApplied(mark);
-                PlayerSnapshot afterMark = await WaitForCheatPointsAsync(session, 119, pumpCts.Token);
+                PlayerSnapshot afterMark = await WaitForCheatPointsAsync(session, 110, pumpCts.Token);
                 Assert.Single(afterMark.PrivateView.Cheat.LedgerEntries);
-                Assert.Equal(-1, afterMark.PrivateView.Cheat.LedgerEntries[0].Amount);
-                Assert.Equal(119, afterMark.PrivateView.Cheat.LedgerEntries[0].BalanceAfter);
+                Assert.Equal(-10, afterMark.PrivateView.Cheat.LedgerEntries[0].Amount);
+                Assert.Equal(110, afterMark.PrivateView.Cheat.LedgerEntries[0].BalanceAfter);
                 Assert.Equal("TILE_MARK", afterMark.PrivateView.Cheat.LedgerEntries[0].ReasonCode);
                 Assert.Contains(afterMark.PrivateView.Cheat.TileMark!.Groups, g => g.Tiles.Select(t => t.TileId).SequenceEqual(markTiles));
 
                 LocalTableRecoveryFacts afterMarkFacts = await CaptureFactsAsync(harness, pumpCts.Token);
                 AssertPhysical(afterMarkFacts);
                 Assert.Equal(1, afterMarkFacts.Ledger.EntryCount);
-                Assert.Equal(119, afterMarkFacts.Ledger.Balances[0]);
+                Assert.Equal(110, afterMarkFacts.Ledger.Balances[0]);
                 Assert.Equal(before.Physical.TilesSha256, afterMarkFacts.Physical.TilesSha256);
                 Assert.True(ParseULong(afterMarkFacts.StateVersion) > ParseULong(before.StateVersion));
                 Assert.True(ParseULong(afterMarkFacts.EventSeq) > ParseULong(before.EventSeq));
@@ -129,10 +129,10 @@ namespace Mahjong.LocalHost.Tests
                     "c04-g3-sleeve",
                     pumpCts.Token);
                 AssertApplied(bloom);
-                PlayerSnapshot afterBloomActivation = await WaitForCheatPointsAsync(session, 109, pumpCts.Token);
+                PlayerSnapshot afterBloomActivation = await WaitForCheatPointsAsync(session, 100, pumpCts.Token);
                 Assert.Equal(2, afterBloomActivation.PrivateView.Cheat.LedgerEntries.Count);
                 Assert.Equal(-10, afterBloomActivation.PrivateView.Cheat.LedgerEntries[1].Amount);
-                Assert.Equal(109, afterBloomActivation.PrivateView.Cheat.LedgerEntries[1].BalanceAfter);
+                Assert.Equal(100, afterBloomActivation.PrivateView.Cheat.LedgerEntries[1].BalanceAfter);
                 Assert.Equal("SLEEVE_BLOOM", afterBloomActivation.PrivateView.Cheat.LedgerEntries[1].ReasonCode);
                 var offer = afterBloomActivation.PrivateView.Cheat.SleeveBloom!;
                 Assert.Equal(drawnBefore, offer.FirstTileId);
@@ -148,7 +148,7 @@ namespace Mahjong.LocalHost.Tests
                     pumpCts.Token);
                 AssertApplied(bloomChoice);
                 PlayerSnapshot afterBloomChoice = await WaitForNoSleeveOfferAsync(session, pumpCts.Token);
-                Assert.Equal(109, afterBloomChoice.PrivateView.Cheat.CheatPoints);
+                Assert.Equal(100, afterBloomChoice.PrivateView.Cheat.CheatPoints);
                 Assert.Equal(2, afterBloomChoice.PrivateView.Cheat.LedgerEntries.Count);
                 Assert.Equal(second, afterBloomChoice.PrivateView.DrawnTileId);
                 Assert.NotEqual(drawnBefore, afterBloomChoice.PrivateView.DrawnTileId);
@@ -156,7 +156,7 @@ namespace Mahjong.LocalHost.Tests
                 LocalTableRecoveryFacts afterBloomFacts = await CaptureFactsAsync(harness, pumpCts.Token);
                 AssertPhysical(afterBloomFacts);
                 Assert.Equal(2, afterBloomFacts.Ledger.EntryCount);
-                Assert.Equal(109, afterBloomFacts.Ledger.Balances[0]);
+                Assert.Equal(100, afterBloomFacts.Ledger.Balances[0]);
                 Assert.NotEqual(afterMarkFacts.Physical.TilesSha256, afterBloomFacts.Physical.TilesSha256);
                 AssertRequestApplied(afterBloomFacts, bloom.RequestId, bloom.RawPayloadSha256);
                 AssertRequestApplied(afterBloomFacts, bloomChoice.RequestId, bloomChoice.RawPayloadSha256);
@@ -192,10 +192,10 @@ namespace Mahjong.LocalHost.Tests
                     "c04-g3-beam",
                     pumpCts.Token);
                 AssertApplied(beam);
-                PlayerSnapshot afterBeamActivation = await WaitForCheatPointsAsync(session, 99, pumpCts.Token);
+                PlayerSnapshot afterBeamActivation = await WaitForCheatPointsAsync(session, 90, pumpCts.Token);
                 Assert.Equal(3, afterBeamActivation.PrivateView.Cheat.LedgerEntries.Count);
                 Assert.Equal(-10, afterBeamActivation.PrivateView.Cheat.LedgerEntries[2].Amount);
-                Assert.Equal(99, afterBeamActivation.PrivateView.Cheat.LedgerEntries[2].BalanceAfter);
+                Assert.Equal(90, afterBeamActivation.PrivateView.Cheat.LedgerEntries[2].BalanceAfter);
                 Assert.Equal("BEAM_SWAP", afterBeamActivation.PrivateView.Cheat.LedgerEntries[2].ReasonCode);
                 var beamOffer = afterBeamActivation.PrivateView.Cheat.BeamSwap!;
                 Assert.NotEmpty(beamOffer.Candidates);
@@ -216,14 +216,14 @@ namespace Mahjong.LocalHost.Tests
                     pumpCts.Token);
                 AssertApplied(beamChoice);
                 PlayerSnapshot afterBeamChoice = await WaitForNoBeamOfferAsync(session, pumpCts.Token);
-                Assert.Equal(99, afterBeamChoice.PrivateView.Cheat.CheatPoints);
+                Assert.Equal(90, afterBeamChoice.PrivateView.Cheat.CheatPoints);
                 Assert.Equal(3, afterBeamChoice.PrivateView.Cheat.LedgerEntries.Count);
 
                 LocalTableRecoveryFacts final = await CaptureFactsAsync(harness, pumpCts.Token);
                 AssertPhysical(final);
                 Assert.Equal(3, final.Ledger.EntryCount);
-                Assert.Equal(459, final.Ledger.Points);
-                Assert.Equal(new[] { 99, 120, 120, 120 }, final.Ledger.Balances.ToArray());
+                Assert.Equal(450, final.Ledger.Points);
+                Assert.Equal(new[] { 90, 120, 120, 120 }, final.Ledger.Balances.ToArray());
                 Assert.Equal(120, final.Ledger.InitialPoints);
                 AssertRequestApplied(final, beam.RequestId, beam.RawPayloadSha256);
                 AssertRequestApplied(final, beamChoice.RequestId, beamChoice.RawPayloadSha256);
@@ -309,7 +309,7 @@ namespace Mahjong.LocalHost.Tests
             LocalTableRecoveryFacts committed = await CaptureFactsAsync(harness, ct);
             AssertPhysical(committed);
             Assert.Equal(1, committed.Ledger.EntryCount);
-            Assert.Equal(119, committed.Ledger.Balances[0]);
+            Assert.Equal(110, committed.Ledger.Balances[0]);
             Assert.Equal(before.Physical.TilesSha256, committed.Physical.TilesSha256);
             AssertRequestApplied(committed, requestId, RawSha256(payload));
 
@@ -355,7 +355,7 @@ namespace Mahjong.LocalHost.Tests
             Assert.Equal(ReceiptStatus.Applied, resolution!.Resolution.ReceiptStatus);
             Assert.True(resolution.Resolution.FromReceiptLookup);
             Assert.Equal(requestId, resolution.Command.RequestId);
-            Assert.Equal(119, recoveredSession.PlayerSnapshot!.PrivateView.Cheat.CheatPoints);
+            Assert.Equal(110, recoveredSession.PlayerSnapshot!.PrivateView.Cheat.CheatPoints);
             Assert.Contains(
                 recoveredSession.PlayerSnapshot.PrivateView.Cheat.TileMark!.Groups,
                 group => group.Tiles.Select(tile => tile.TileId).SequenceEqual(markTiles));
@@ -457,7 +457,7 @@ namespace Mahjong.LocalHost.Tests
                     "c04-baseline-mark",
                     pumpCts.Token);
                 AssertApplied(mark);
-                snapshot = await WaitForCheatPointsAsync(session, 119, pumpCts.Token);
+                snapshot = await WaitForCheatPointsAsync(session, 110, pumpCts.Token);
                 LocalTableRecoveryFacts markPost = await CaptureFactsAsync(harness, pumpCts.Token);
 
                 await DiscardAsync(session, snapshot, 120u, pumpCts.Token);
@@ -469,7 +469,7 @@ namespace Mahjong.LocalHost.Tests
                 // beforeFacts.StateVersion == command.ExpectedStateVersion check.
                 Assert.NotEqual(markPost.StateVersion, commandBaseline.StateVersion);
                 Assert.Equal(snapshot.StateVersion.ToString(), commandBaseline.StateVersion);
-                Assert.Equal(119, commandBaseline.Ledger.Balances[0]);
+                Assert.Equal(110, commandBaseline.Ledger.Balances[0]);
                 Assert.Equal(1, commandBaseline.Ledger.EntryCount);
 
                 CheatReceipt bloom = await harness.SubmitCheatAsync(
@@ -483,7 +483,7 @@ namespace Mahjong.LocalHost.Tests
                     "c04-baseline-bloom",
                     pumpCts.Token);
                 AssertApplied(bloom);
-                PlayerSnapshot offered = await WaitForCheatPointsAsync(session, 109, pumpCts.Token);
+                PlayerSnapshot offered = await WaitForCheatPointsAsync(session, 100, pumpCts.Token);
                 Assert.NotNull(offered.PrivateView.Cheat.SleeveBloom);
                 LocalTableRecoveryFacts afterBloom = await CaptureFactsAsync(harness, pumpCts.Token);
                 Assert.True(ParseULong(afterBloom.StateVersion) > ParseULong(commandBaseline.StateVersion));
@@ -525,7 +525,7 @@ namespace Mahjong.LocalHost.Tests
                     "c04-g3-insufficient-mark",
                     pumpCts.Token);
                 AssertApplied(mark);
-                snapshot = await WaitForCheatPointsAsync(session, 119, pumpCts.Token);
+                snapshot = await WaitForCheatPointsAsync(session, 110, pumpCts.Token);
                 await DiscardAsync(session, snapshot, 120u, pumpCts.Token);
                 snapshot = await AdvanceToNextSeatZeroTurnAsync(session, snapshot.StateVersion, pumpCts.Token);
 
@@ -544,7 +544,7 @@ namespace Mahjong.LocalHost.Tests
                         "c04-g3-insufficient-bloom-" + turn,
                         pumpCts.Token);
                     AssertApplied(bloom);
-                    long expectedPoints = 119 - (10 * (turn + 1));
+                    long expectedPoints = 110 - (10 * (turn + 1));
                     snapshot = await WaitForCheatPointsAsync(session, expectedPoints, pumpCts.Token);
                     var offer = snapshot.PrivateView.Cheat.SleeveBloom!;
                     CheatReceipt choice = await harness.SubmitCheatAsync(
@@ -563,11 +563,11 @@ namespace Mahjong.LocalHost.Tests
                     snapshot = await AdvanceToNextSeatZeroTurnAsync(session, snapshot.StateVersion, pumpCts.Token);
                 }
 
-                Assert.Equal(9, snapshot.PrivateView.Cheat.CheatPoints);
+                Assert.Equal(0, snapshot.PrivateView.Cheat.CheatPoints);
                 LocalTableRecoveryFacts before = await CaptureFactsAsync(harness, pumpCts.Token);
                 AssertPhysical(before);
                 Assert.Equal(12, before.Ledger.EntryCount);
-                Assert.Equal(9, before.Ledger.Balances[0]);
+                Assert.Equal(0, before.Ledger.Balances[0]);
 
                 CheatReceipt rejected = await harness.SubmitCheatAsync(
                     session,
@@ -591,7 +591,7 @@ namespace Mahjong.LocalHost.Tests
                 Assert.Equal(before.CheatFingerprint, after.CheatFingerprint);
                 Assert.Equal(before.Physical.TilesSha256, after.Physical.TilesSha256);
                 Assert.Equal(12, after.Ledger.EntryCount);
-                Assert.Equal(9, after.Ledger.Balances[0]);
+                Assert.Equal(0, after.Ledger.Balances[0]);
                 Assert.Equal(before.Ledger.EntriesSha256, after.Ledger.EntriesSha256);
                 AssertRequestRejected(after, rejected.RequestId, rejected.RawPayloadSha256);
 

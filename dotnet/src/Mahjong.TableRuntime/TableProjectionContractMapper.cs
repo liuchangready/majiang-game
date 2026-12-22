@@ -820,24 +820,21 @@ namespace Mahjong.TableRuntime
             for (int i = 0; i < groups.Count; i++)
             {
                 TableOwnerMarkGroupView group = groups[i];
-                var tiles = new List<MarkedTileView>(group.TileIds.Count);
-                for (int t = 0; t < group.TileIds.Count; t++)
-                {
-                    // P3.2a carries identity and group generation only. Area/seat/river position
-                    // are not in the owner projection, so they are explicitly absent rather than
-                    // defaulted to a fabricated position.
-                    tiles.Add(new MarkedTileView(group.TileIds[t], string.Empty, ProtocolConstants.NoSeat, 0));
-                }
-
                 mapped.Add(new TileMarkGroupView(
                     group.GroupId,
-                    tiles,
+                    group.MarkedTiles,
                     group.CreatedRoundId,
                     group.CreatedRoundOrdinal,
-                    group.ExpiresAfterRoundOrdinal));
+                    group.ExpiresAfterRoundOrdinal,
+                    group.FutureRoundsRemaining));
             }
 
-            return new TileMarkView(selectableTileIds, mapped);
+            var selectable = new List<uint>(selectableTileIds);
+            foreach (var group in groups)
+                foreach (uint tile in group.TileIds)
+                    selectable.Remove(tile);
+            if (groups.Count >= Mahjong.Domain.Cheat.TileMarkGroup.MaxGroups) selectable.Clear();
+            return new TileMarkView(selectable, mapped);
         }
 
         private static SleeveBloomView MapSleeveBloom(

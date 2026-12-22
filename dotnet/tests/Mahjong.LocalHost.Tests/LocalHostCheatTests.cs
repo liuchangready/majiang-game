@@ -20,8 +20,8 @@ namespace Mahjong.LocalHost.Tests
             try
             {
                 PlayerSnapshot baseline = session.PlayerSnapshot!;
-                Assert.True(baseline.PrivateView.ClosedTiles.Count >= 4);
-                uint[] tiles = baseline.PrivateView.ClosedTiles.Take(4).ToArray();
+                Assert.True(baseline.PrivateView.ClosedTiles.Count >= 3);
+                uint[] tiles = baseline.PrivateView.ClosedTiles.Take(3).ToArray();
 
                 var resolved = new TaskCompletionSource<TableReceiptResolvedEventArgs>(
                     TaskCreationOptions.RunContinuationsAsynchronously);
@@ -126,7 +126,7 @@ namespace Mahjong.LocalHost.Tests
                         initial.RoundId,
                         "local-direct",
                         0UL,
-                        initial.PrivateView.ClosedTiles.Take(4).ToArray()),
+                        initial.PrivateView.ClosedTiles.Take(3).ToArray()),
                     "cheat-mark",
                     pumpCts.Token);
                 Assert.True(afterMark.PrivateView.Cheat.CheatPoints < initial.PrivateView.Cheat.CheatPoints);
@@ -264,7 +264,7 @@ namespace Mahjong.LocalHost.Tests
             return await SubmitAndWaitAsync(session, command, before, "action", ct);
         }
 
-        private static async Task<PlayerSnapshot> SendCheatAsync(
+        internal static async Task<PlayerSnapshot> SendCheatAsync(
             TableSession session,
             CommandKind kind,
             BusinessPayload payload,

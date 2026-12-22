@@ -515,7 +515,7 @@ namespace Mahjong.Unity.App
                                           v.Own.Cheat.BeamSwap != null, 15f);
                 if (!_waitOk)
                 {
-                    Check(evidence, "G3-03", false, "BeamSwap offer at 99 points", "timeout");
+                    Check(evidence, "G3-03", false, "BeamSwap offer at 110 points", "timeout");
                     yield break;
                 }
 
@@ -693,11 +693,11 @@ namespace Mahjong.Unity.App
 
                 evidence.requests.Add(mark.ToRecord(markVersion, 0));
                 Check(evidence, "G3-01-RECEIPT", mark.Status == "APPLIED", "Applied", mark.Status + "/" + mark.Reason);
-                yield return WaitView(v => v.Own?.Cheat?.CheatPoints == 119 && v.Own.Cheat.Ledger.Count == 1 &&
+                yield return WaitView(v => v.Own?.Cheat?.CheatPoints == 110 && v.Own.Cheat.Ledger.Count == 1 &&
                                           v.Own.Cheat.TileMark != null, 15f);
                 if (!_waitOk)
                 {
-                    Check(evidence, "G3-01", false, "119 points, one ledger entry and a private mark group", "timeout");
+                    Check(evidence, "G3-01", false, "110 points, one ledger entry and a private mark group", "timeout");
                     yield break;
                 }
 
@@ -707,10 +707,10 @@ namespace Mahjong.Unity.App
                     group => group.Tiles.Select(t => t.TileId).SequenceEqual(markTiles));
                 Check(evidence, "G3-01-LEDGER",
                     marked.Own.Cheat.Ledger.Count == 1 &&
-                    marked.Own.Cheat.Ledger[0].Amount == -1 &&
-                    marked.Own.Cheat.Ledger[0].BalanceAfter == 119 &&
+                    marked.Own.Cheat.Ledger[0].Amount == -10 &&
+                    marked.Own.Cheat.Ledger[0].BalanceAfter == 110 &&
                     string.Equals(marked.Own.Cheat.Ledger[0].ReasonCode, "TILE_MARK", StringComparison.Ordinal),
-                    "one -1 entry, balance 119, TILE_MARK",
+                    "one -10 entry, balance 110, TILE_MARK",
                     DescribeLedger(marked.Own.Cheat));
                 Check(evidence, "G3-01-MARK", markGroup,
                     "private mark group exactly " + string.Join(",", markTiles),
@@ -769,12 +769,12 @@ namespace Mahjong.Unity.App
 
                 evidence.requests.Add(bloom.ToRecord(bloomVersion, 0));
                 Check(evidence, "G3-02-RECEIPT", bloom.Status == "APPLIED", "Applied", bloom.Status + "/" + bloom.Reason);
-                yield return WaitView(v => v.Own?.Cheat?.CheatPoints == 109 &&
+                yield return WaitView(v => v.Own?.Cheat?.CheatPoints == 100 &&
                                           v.Own.Cheat.Ledger.Count == 2 &&
                                           v.Own.Cheat.ImmediateSleeveBloom != null, 15f);
                 if (!_waitOk)
                 {
-                    Check(evidence, "G3-02", false, "109 points and a SleeveBloom offer", "timeout");
+                    Check(evidence, "G3-02", false, "100 points and a SleeveBloom offer", "timeout");
                     yield break;
                 }
 
@@ -819,7 +819,7 @@ namespace Mahjong.Unity.App
                 PlayerTableViewState bloomed = _presenter.LatestView!;
                 evidence.requests[evidence.requests.Count - 1].stateVersionAfter = unchecked((long)bloomed.Identity.StateVersion);
                 Check(evidence, "G3-02-CHOICE-FEE",
-                    bloomed.Own!.Cheat.CheatPoints == 109 && bloomed.Own.Cheat.Ledger.Count == 2,
+                    bloomed.Own!.Cheat.CheatPoints == 100 && bloomed.Own.Cheat.Ledger.Count == 2,
                     "choice does not charge again",
                     "points=" + bloomed.Own.Cheat.CheatPoints + " entries=" + bloomed.Own.Cheat.Ledger.Count);
                 Check(evidence, "G3-02-SECOND-SWAP",
@@ -888,12 +888,12 @@ namespace Mahjong.Unity.App
 
                 evidence.requests.Add(beam.ToRecord(beamVersion, 0));
                 Check(evidence, "G3-03-RECEIPT", beam.Status == "APPLIED", "Applied", beam.Status + "/" + beam.Reason);
-                yield return WaitView(v => v.Own?.Cheat?.CheatPoints == 99 &&
+                yield return WaitView(v => v.Own?.Cheat?.CheatPoints == 90 &&
                                           v.Own.Cheat.Ledger.Count == 3 &&
                                           v.Own.Cheat.BeamSwap != null, 15f);
                 if (!_waitOk)
                 {
-                    Check(evidence, "G3-03", false, "99 points and a BeamSwap offer", "timeout");
+                    Check(evidence, "G3-03", false, "90 points and a BeamSwap offer", "timeout");
                     yield break;
                 }
 
@@ -942,7 +942,7 @@ namespace Mahjong.Unity.App
                 PlayerTableViewState afterBeam = _presenter.LatestView!;
                 evidence.requests[evidence.requests.Count - 1].stateVersionAfter = unchecked((long)afterBeam.Identity.StateVersion);
                 Check(evidence, "G3-03-CHOICE-FEE",
-                    afterBeam.Own!.Cheat.CheatPoints == 99 && afterBeam.Own.Cheat.Ledger.Count == 3,
+                    afterBeam.Own!.Cheat.CheatPoints == 90 && afterBeam.Own.Cheat.Ledger.Count == 3,
                     "choice does not charge again",
                     "points=" + afterBeam.Own.Cheat.CheatPoints + " entries=" + afterBeam.Own.Cheat.Ledger.Count);
 
@@ -969,12 +969,12 @@ namespace Mahjong.Unity.App
                     afterBloom.Physical.TilesSha256 + " vs " + final.Physical.TilesSha256);
                 Check(evidence, "G3-04-FINAL-LEDGER",
                     final.Ledger.EntryCount == 3 &&
-                    final.Ledger.Balances[0] == 99 &&
+                    final.Ledger.Balances[0] == 90 &&
                     final.Ledger.Balances[1] == 120 &&
                     final.Ledger.Balances[2] == 120 &&
                     final.Ledger.Balances[3] == 120 &&
-                    final.Ledger.Points == 459,
-                    "three entries; seat0=99; total=459",
+                    final.Ledger.Points == 450,
+                    "three entries; seat0=90; total=450",
                     "entries=" + final.Ledger.EntryCount + " balances=" + string.Join(",", final.Ledger.Balances));
 
                 CheckRequestApplied(evidence, "G3-01-REQUEST", final, mark);

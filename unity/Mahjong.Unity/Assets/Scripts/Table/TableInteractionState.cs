@@ -415,9 +415,9 @@ namespace Mahjong.Unity.Table
                 return Reject(TableInteractionCodes.SelectionRequired, "No confirmed tile-mark selection is available.");
             }
 
-            if (tileIds == null || tileIds.Count != 4)
+            if (tileIds == null || tileIds.Count != 3)
             {
-                return Reject(TableInteractionCodes.StaleSelection, "Tile mark requires exactly four selected tiles.");
+                return Reject(TableInteractionCodes.StaleSelection, "Tile mark requires exactly three selected tiles.");
             }
 
             var seen = new HashSet<uint>();
@@ -426,7 +426,7 @@ namespace Mahjong.Unity.Table
                 uint tile = tileIds[i];
                 if (!seen.Add(tile) || !Contains(mark.SelectableTileIds, tile))
                 {
-                    return Reject(TableInteractionCodes.StaleSelection, "Tile mark selection must be four distinct confirmed candidates.");
+                    return Reject(TableInteractionCodes.StaleSelection, "Tile mark selection must be three distinct confirmed candidates.");
                 }
             }
 

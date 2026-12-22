@@ -729,7 +729,8 @@ namespace Mahjong.Contracts.Wire
                     GroupId = RequireId(group.GroupId, "tile_mark.group_id"),
                     CreatedRoundId = RequireId(group.CreatedRoundId, "tile_mark.created_round_id"),
                     CreatedRoundOrdinal = group.CreatedRoundOrdinal,
-                    ExpiresAfterRoundOrdinal = group.ExpiresAfterRoundOrdinal
+                    ExpiresAfterRoundOrdinal = group.ExpiresAfterRoundOrdinal,
+                    FutureRoundsRemaining = group.FutureRoundsRemaining
                 };
                 for (int t = 0; t < group.Tiles.Count; t++)
                 {

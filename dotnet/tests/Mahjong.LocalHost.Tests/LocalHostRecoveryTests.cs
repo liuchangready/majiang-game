@@ -562,7 +562,7 @@ using PlayerSnapshot = Mahjong.Contracts.Wire.PlayerSnapshot;
                 Assert.Equal(expectedLedgerCount, restoredCheat.Ledger.Entries.Count);
 
                 // Canonical byte verification of 3 tricks
-                BusinessPayload pMarks = CommandPayloadFactory.SubmitTileMark(checkpoint.RoomId + "-r1", "dec-cw-1", 0UL, new uint[] { 10, 11, 12, 13 });
+                BusinessPayload pMarks = CommandPayloadFactory.SubmitTileMark(checkpoint.RoomId + "-r1", "dec-cw-1", 0UL, new uint[] { 10, 11, 12 });
                 BusinessPayload pSleeve = CommandPayloadFactory.SubmitSleeveBloom(checkpoint.RoomId + "-r1", "dec-cw-2", 0UL);
                 BusinessPayload pBeam = CommandPayloadFactory.SubmitBeamSwap(checkpoint.RoomId + "-r1", "dec-cw-3", 0UL);
                 Assert.Equal(expectedMarksHex, Convert.ToHexString(pMarks.CopyBytes()));

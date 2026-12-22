@@ -32,7 +32,7 @@ namespace Mahjong.Domain.Cheat
 
             if (riichiDeclared == null || riichiDeclared.Count != 4)
             {
-                throw new ArgumentException("Riichi flags must contain exactly four entries.", nameof(riichiDeclared));
+                throw new ArgumentException("Riichi flags must contain exactly three entries.", nameof(riichiDeclared));
             }
 
             if (turnNumber < 0)
@@ -105,7 +105,7 @@ namespace Mahjong.Domain.Cheat
         // === 落汗 TileMark ===
 
         /// <summary>
-        /// Applies a tile mark group: exactly four distinct tiles of the actor's own hand,
+        /// Applies a tile mark group: exactly three distinct tiles of the actor's own hand,
         /// during the actor's CHEAT_WINDOW or DISCARD turn without a response window or
         /// riichi, capacity three groups / twelve tiles per seat, no seat-local overlap.
         /// Cost is the configured TILE_MARK cost (must be positive); no tile moves.
@@ -153,9 +153,9 @@ namespace Mahjong.Domain.Cheat
             if (context.ResponseWindowOpen) return CheatTransition.Rejected(CheatErrorCode.ResponseWindowOpen, "A response window is open.");
             if (context.RiichiDeclared(seat)) return CheatTransition.Rejected(CheatErrorCode.RiichiLocked, "Tile mark is riichi locked.");
 
-            if (tiles == null || tiles.Count != 4)
+            if (tiles == null || tiles.Count != TileMarkGroup.Size)
             {
-                return CheatTransition.Rejected(CheatErrorCode.InvalidSelection, "Tile mark requires exactly four tiles.");
+                return CheatTransition.Rejected(CheatErrorCode.InvalidSelection, "Tile mark requires exactly three tiles.");
             }
 
             var seen = new bool[TileId.Count];
@@ -175,9 +175,9 @@ namespace Mahjong.Domain.Cheat
                 }
             }
 
-            if (!economy.TryGetCost(CheatEconomyConfig.TileMarkCostKey, out int cost) || cost <= 0)
+            if (!economy.TryGetCost(CheatEconomyConfig.TileMarkCostKey, out int cost) || cost != TileMarkGroup.Cost)
             {
-                return CheatTransition.Rejected(CheatErrorCode.CostNotConfigured, "TILE_MARK cost must be configured and positive.");
+                return CheatTransition.Rejected(CheatErrorCode.CostNotConfigured, "TILE_MARK cost must be configured as 10.");
             }
 
             CheatState? charged = Charge(state, economy, seat, EntryId("mark", seat, requestId), cost, "TILE_MARK", out CheatEvent chargeEvent, out CheatTransition? chargeFailure);

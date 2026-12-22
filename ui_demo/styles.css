@@ -2137,14 +2137,20 @@ button.tile:focus-visible { outline: 2px solid var(--gold-200); outline-offset: 
   box-shadow: 0 0 0 2px var(--gold-200), 0 12px 20px rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .7);
 }
 .tile.is-marked::after {
-  content: "";
+  content: attr(data-remaining);
   position: absolute;
-  top: 3px; right: 3px;
-  width: 9px; height: 9px;
-  border-radius: 50% 50% 50% 2px;
-  background: radial-gradient(circle at 34% 30%, #ffe9b8, #d6a75c 60%, #8d6529);
-  box-shadow: 0 0 8px rgba(245, 203, 120, .9);
+  bottom: 1px; left: 1px;
+  display: grid;
+  place-items: center;
+  width: 16px; height: 16px;
+  border-radius: 4px;
+  background: #743516;
+  color: #ffedb1;
+  font: bold 13px/1 Arial, sans-serif;
+  box-shadow: 0 0 0 1px #f4ca75;
+  pointer-events: none;
 }
+.tile--sm.is-marked::after, .tile--xs.is-marked::after { width: 10px; height: 11px; font-size: 10px; }
 .tile.is-revealed { box-shadow: 0 0 0 2px var(--jade-400), 0 4px 10px rgba(0, 0, 0, .5); }
 .tile.is-fresh { animation: tileDeal 420ms var(--ease-out); }
 .tile.is-cast { animation: tileCast 640ms var(--ease); }

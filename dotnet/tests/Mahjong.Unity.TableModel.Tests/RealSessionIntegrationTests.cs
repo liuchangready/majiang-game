@@ -121,7 +121,7 @@ namespace Mahjong.Unity.TableModel.Tests
 
             TableCommandIntent mark = factory.CreateSubmitTileMark(
                 view,
-                new uint[] { 0, 1, 2, 3 },
+                new uint[] { 0, 1, 2 },
                 new TableCommandOwnerContext(new RequestId("request-live-mark"), new RequestScopeId(P43TestData.ScopeId)));
             TableCommandIntent plan = factory.CreateSubmitShufflePlan(
                 view,

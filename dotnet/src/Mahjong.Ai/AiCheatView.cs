@@ -511,8 +511,8 @@ namespace Mahjong.Ai
     }
 
     /// <summary>
-    /// V4 <c>TileMarkGroupView</c> as immutable facts: exactly four marked physical tiles,
-    /// created at a dealt-round ordinal and effective through ordinal + 3. V5 additionally
+    /// V4 <c>TileMarkGroupView</c> as immutable facts: exactly three marked physical tiles,
+    /// created at a dealt-round ordinal and effective through ordinal + 2. V5 additionally
     /// rejects duplicate physical tiles inside the group (the authoritative group already
     /// guarantees this; accepting duplicates would only make a malformed projection look
     /// valid).
@@ -540,28 +540,29 @@ namespace Mahjong.Ai
                     "createdRoundOrdinal must be >= 1.");
             }
 
-            if (expiresAfterRoundOrdinal != createdRoundOrdinal + 3)
+            if (createdRoundOrdinal > int.MaxValue - 2 || expiresAfterRoundOrdinal != createdRoundOrdinal + 2)
             {
                 throw new ArgumentOutOfRangeException(
                     nameof(expiresAfterRoundOrdinal),
                     expiresAfterRoundOrdinal,
-                    "expiresAfterRoundOrdinal must equal createdRoundOrdinal + 3.");
+                    "expiresAfterRoundOrdinal must equal createdRoundOrdinal + 2.");
             }
 
-            AiFrozenGuard.CheckNonNegative(futureRoundsRemaining, nameof(futureRoundsRemaining));
+            if (futureRoundsRemaining < 0 || futureRoundsRemaining > 2)
+                throw new ArgumentOutOfRangeException(nameof(futureRoundsRemaining));
             if (tiles == null)
             {
                 throw new ArgumentNullException(nameof(tiles));
             }
 
-            if (tiles.Count != 4)
+            if (tiles.Count != 3)
             {
-                throw new ArgumentException("A tile-mark group must contain exactly four tiles.", nameof(tiles));
+                throw new ArgumentException("A tile-mark group must contain exactly three tiles.", nameof(tiles));
             }
 
-            var copy = new AiMarkedTileFacts[4];
+            var copy = new AiMarkedTileFacts[3];
             var seen = new HashSet<int>();
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 3; i++)
             {
                 AiMarkedTileFacts tile = tiles[i] ??
                     throw new ArgumentException("Tile-mark group cannot contain null.", nameof(tiles));
@@ -612,7 +613,7 @@ namespace Mahjong.Ai
     /// <summary>
     /// V4 <c>TileMarkView</c> as immutable facts. It carries the owner's current
     /// eligibility, cost, active-mark budget, selectable own-hand physical tiles, and the
-    /// (at most three) active groups. The decision/control/state identity fields are kept so
+    /// (at most four) active groups. The decision/control/state identity fields are kept so
     /// <see cref="AiSeatSnapshot"/> can reject a stale projection instead of trusting it.
     /// </summary>
     public sealed class AiTileMarkFacts
@@ -689,9 +690,9 @@ namespace Mahjong.Ai
                 throw new ArgumentNullException(nameof(activeGroups));
             }
 
-            if (activeGroups.Count > 3)
+            if (activeGroups.Count > 4)
             {
-                throw new ArgumentException("At most three tile-mark groups are active.", nameof(activeGroups));
+                throw new ArgumentException("At most four tile-mark groups are active.", nameof(activeGroups));
             }
 
             var groups = new AiTileMarkGroupFacts[activeGroups.Count];
@@ -713,10 +714,10 @@ namespace Mahjong.Ai
                 groups[i] = group;
             }
 
-            if (activeTileCount != groups.Length * 4)
+            if (activeTileCount != groups.Length * 3)
             {
                 throw new ArgumentException(
-                    "activeTileCount must equal four times the active group count.",
+                    "activeTileCount must equal three times the active group count.",
                     nameof(activeTileCount));
             }
 

@@ -17,13 +17,13 @@ namespace Mahjong.TableRuntime.Tests
             CheatState state = V32Fixtures.WithRegisteredRound(V32Fixtures.Cheat(), round.RoundId);
             state = V32Fixtures.WithLedger(
                 state,
-                new CheatLedgerEntry("mark-0-r1", 0, -5, 995, "TILE_MARK"),
+                new CheatLedgerEntry("mark-0-r1", 0, -10, 990, "TILE_MARK"),
                 new CheatLedgerEntry("beam-1-r1", 1, -10, 990, "BEAM_SWAP"));
 
             TileMarkTransition mark = state.TileMarks.AddGroup(new TileMarkGroup(
                 "g0",
                 0,
-                new[] { new TileId(0), new TileId(1), new TileId(2), new TileId(3) },
+                new[] { new TileId(0), new TileId(1), new TileId(2) },
                 round.RoundId,
                 1));
             Assert.True(mark.Success);
@@ -54,7 +54,7 @@ namespace Mahjong.TableRuntime.Tests
             PlayerSnapshotView seat1 = TableVisibilityProjection.ProjectPlayerSnapshot(round, state, 1, context);
             PublicSnapshotView publicSnapshot = TableVisibilityProjection.ProjectPublicSnapshot(round, context);
 
-            Assert.Equal(995L, seat0.Private.Cheat!.CheatPoints);
+            Assert.Equal(990L, seat0.Private.Cheat!.CheatPoints);
             Assert.True(seat0.Private.Cheat.HasTileMark);
             Assert.True(seat0.Private.Cheat.HasSleeveBloom);
             Assert.False(seat0.Private.Cheat.HasBeamSwap);
@@ -72,7 +72,7 @@ namespace Mahjong.TableRuntime.Tests
             TableOwnerPrivateView owner1 = TableVisibilityProjection.ProjectOwnerPrivate(round, state, 1, context);
 
             Assert.Single(owner0.Cheat.MarkGroups);
-            Assert.Equal(new uint[] { 0, 1, 2, 3 }, owner0.Cheat.MarkGroups[0].TileIds.ToArray());
+            Assert.Equal(new uint[] { 0, 1, 2 }, owner0.Cheat.MarkGroups[0].TileIds.ToArray());
             Assert.NotNull(owner0.Cheat.ImmediateOffer);
             Assert.Equal(4u, owner0.Cheat.ImmediateOffer!.FirstTileId);
             Assert.Equal(5u, owner0.Cheat.ImmediateOffer.SecondTileId);
@@ -105,7 +105,7 @@ namespace Mahjong.TableRuntime.Tests
             RoundStateMachine round = P31Fixtures.Dealt("round-1");
             CheatState state = V32Fixtures.WithRegisteredRound(V32Fixtures.Cheat(), round.RoundId);
             IReadOnlyList<TileId> hand = round.Tiles.TilesInZone(TileZone.Hand, 0);
-            TileId[] tiles = hand.Take(4).ToArray();
+            TileId[] tiles = hand.Take(3).ToArray();
             CheatTurnContext context = V32Fixtures.CheatContext(round);
 
             CheatTransition applied = CheatSubmission.ApplyTileMark(
@@ -130,7 +130,7 @@ namespace Mahjong.TableRuntime.Tests
                 0,
                 V32Fixtures.Context(round));
             Assert.Single(owner.Cheat.MarkGroups);
-            Assert.Equal(995L, owner.Cheat.Balance);
+            Assert.Equal(990L, owner.Cheat.Balance);
             Assert.Single(owner.Cheat.Ledger);
 
             CheatTurnContext wrongSeat = V32Fixtures.CheatContext(round, currentPlayer: 1);

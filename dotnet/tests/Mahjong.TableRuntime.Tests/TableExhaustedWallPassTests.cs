@@ -61,7 +61,7 @@ namespace Mahjong.TableRuntime.Tests
                 1000,
                 new System.Collections.Generic.Dictionary<string, int>
                 {
-                    [CheatEconomyConfig.TileMarkCostKey] = 5,
+                    [CheatEconomyConfig.TileMarkCostKey] = 10,
                     [CheatEconomyConfig.SleeveBloomCostKey] = 10,
                     [CheatEconomyConfig.BeamSwapCostKey] = 10
                 });

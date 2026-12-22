@@ -449,7 +449,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             yield return LoadAndBindTableSceneAsync();
             UiInputLifecycle.ResetForTest();
             _presenter!.OpenTileMarkDialog();
-            for (int i = 0; i < 4; i++) _presenter.OnHandTileClicked(i);
+            for (int i = 0; i < 3; i++) _presenter.OnHandTileClicked(i);
             var button = Array.Find(_presenter.GetComponentsInChildren<Button>(true), b => b.name == "ConfirmTileMarkButton");
             Assert.IsNotNull(button);
             var evt = new PointerEventData(EventSystem.current)
@@ -1087,8 +1087,8 @@ namespace Mahjong.Unity.Tests.PlayMode
         {
             yield return LoadAndBindTableSceneAsync();
             _presenter!.OpenTileMarkDialog();
-            for (int i = 0; i < 4; i++) _presenter.OnHandTileClicked(i);
-            Assert.AreEqual(4, FormalField<List<uint>>("_tileMarkSelectedTiles").Count);
+            for (int i = 0; i < 3; i++) _presenter.OnHandTileClicked(i);
+            Assert.AreEqual(3, FormalField<List<uint>>("_tileMarkSelectedTiles").Count);
             var snap = CreatePlayerBaselineEnvelope(stateVersion: 2).SyncResponse.Player;
             snap.Cursor.ProjectionSeq = 2;
             snap.PrivateView.Decision.ControlEpoch = 2;

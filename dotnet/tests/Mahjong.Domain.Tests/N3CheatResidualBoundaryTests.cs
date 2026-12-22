@@ -222,7 +222,7 @@ namespace Mahjong.Domain.Tests
         public void TileMark_TwoGroupTwelveMarkedStateCannotBeConstructed()
         {
             // V4's exact state is groups=2 with a 12-tile marked set.  C# TileMarkGroup
-            // is exactly four tiles, so a 12-tile group is rejected at construction.
+            // is exactly three tiles, so a 12-tile group is rejected at construction.
             ArgumentException groupError = Assert.Throws<ArgumentException>(
                 () => new TileMarkGroup(
                     "v4-12-tile-group",
@@ -230,44 +230,44 @@ namespace Mahjong.Domain.Tests
                     Enumerable.Range(16, 12).Select(value => new TileId(value)).ToArray(),
                     CheatTestBench.RoundId,
                     CheatTestBench.RoundOrdinal));
-            Assert.Contains("exactly four tiles", groupError.Message, StringComparison.Ordinal);
+            Assert.Contains("exactly three tiles", groupError.Message, StringComparison.Ordinal);
             Assert.Equal("tileIds", groupError.ParamName);
 
-            // Two legal C# groups can carry only 8 marked tiles, never the V4 12.
+            // Two legal C# groups can carry only 6 marked tiles, never the V4 12.
             CheatState twoGroups = WithMarkedGroups(
                 CheatTestBench.InitialState(),
-                new[] { 16, 17, 18, 19 },
-                new[] { 20, 21, 22, 23 });
+                new[] { 16, 17, 18 },
+                new[] { 20, 21, 22 });
             Assert.Equal(2, twoGroups.TileMarks.GroupsForSeat(0).Count);
-            Assert.Equal(8, twoGroups.TileMarks.MarkedTilesForSeat(0).Count);
+            Assert.Equal(6, twoGroups.TileMarks.MarkedTilesForSeat(0).Count);
 
-            // A third legal group reaches 12; a fourth group is rejected by the
-            // three-group cap before any tile-limit check can run.
-            CheatState threeGroups = WithMarkedGroups(
+            // A fourth legal group reaches 12; a fifth group is rejected by the
+            // four-group cap before any tile-limit check can run.
+            CheatState fourGroups = WithMarkedGroups(
                 twoGroups,
-                new[] { 24, 25, 26, 27 });
-            Assert.Equal(3, threeGroups.TileMarks.GroupsForSeat(0).Count);
-            Assert.Equal(12, threeGroups.TileMarks.MarkedTilesForSeat(0).Count);
+                new[] { 24, 25, 26 }, new[] { 27, 28, 29 });
+            Assert.Equal(4, fourGroups.TileMarks.GroupsForSeat(0).Count);
+            Assert.Equal(12, fourGroups.TileMarks.MarkedTilesForSeat(0).Count);
 
-            TileMarkTransition fourth = threeGroups.TileMarks.AddGroup(
+            TileMarkTransition fifth = fourGroups.TileMarks.AddGroup(
                 new TileMarkGroup(
-                    "v4-fourth-group",
+                    "v4-fifth-group",
                     0,
-                    new[] { new TileId(0), new TileId(4), new TileId(8), new TileId(12) },
+                    new[] { new TileId(0), new TileId(4), new TileId(8) },
                     CheatTestBench.RoundId,
                     CheatTestBench.RoundOrdinal));
-            Assert.False(fourth.Success);
-            Assert.Equal(TileMarkError.GroupLimitExceeded, fourth.Error);
+            Assert.False(fifth.Success);
+            Assert.Equal(TileMarkError.GroupLimitExceeded, fifth.Error);
         }
 
         [Fact]
-        public void TileMark_TwelvePlusFourIsRejectedWithZeroChargeAndNoStateChange()
+        public void TileMark_TwelvePlusThreeIsRejectedWithZeroChargeAndNoStateChange()
         {
             CheatState before = WithMarkedGroups(
                 CheatTestBench.InitialState(),
-                new[] { 16, 17, 18, 19 },
-                new[] { 20, 21, 22, 23 },
-                new[] { 24, 25, 26, 27 });
+                new[] { 16, 17, 18 },
+                new[] { 20, 21, 22 },
+                new[] { 24, 25, 26 }, new[] { 27, 28, 29 });
             Assert.Equal(12, before.TileMarks.MarkedTilesForSeat(0).Count);
             Assert.Equal(40, before.Ledger.BalanceOf(0));
             Assert.Empty(before.Ledger.Entries);
@@ -276,7 +276,7 @@ namespace Mahjong.Domain.Tests
 
             TileId[] selected =
             {
-                new TileId(0), new TileId(4), new TileId(8), new TileId(12)
+                new TileId(0), new TileId(4), new TileId(8)
             };
             TilePositionMap map = BuildTable(
                 seat0Hand: new[] { 0, 4, 8, 12, 32, 36, 40, 44, 48, 1, 5, 9, 13 },
@@ -311,25 +311,25 @@ namespace Mahjong.Domain.Tests
             Assert.Empty(before.Ledger.Entries);
             Assert.Equal(version, before.Version);
             Assert.Equal(fingerprint, before.Fingerprint);
-            Assert.Equal(3, before.TileMarks.GroupsForSeat(0).Count);
+            Assert.Equal(4, before.TileMarks.GroupsForSeat(0).Count);
             Assert.Equal(12, before.TileMarks.MarkedTilesForSeat(0).Count);
             CheatTestBench.AssertConserved(map);
         }
 
         [Fact]
-        public void TileMark_EightPlusFourIsAllowedAndChargesOnce()
+        public void TileMark_NinePlusThreeIsAllowedAndChargesOnce()
         {
             // The frozen note says "8 marked + 4 > 12", but 8 + 4 == 12.  This positive
             // control proves the old arithmetic must not become an acceptance assertion.
             CheatState before = WithMarkedGroups(
                 CheatTestBench.InitialState(),
-                new[] { 16, 17, 18, 19 },
-                new[] { 20, 21, 22, 23 });
-            Assert.Equal(8, before.TileMarks.MarkedTilesForSeat(0).Count);
+                new[] { 16, 17, 18 },
+                new[] { 20, 21, 22 }, new[] { 24, 25, 26 });
+            Assert.Equal(9, before.TileMarks.MarkedTilesForSeat(0).Count);
 
             TileId[] selected =
             {
-                new TileId(0), new TileId(4), new TileId(8), new TileId(12)
+                new TileId(0), new TileId(4), new TileId(8)
             };
             TilePositionMap map = BuildTable(
                 seat0Hand: new[] { 0, 4, 8, 12, 32, 36, 40, 44, 48, 1, 5, 9, 13 },
@@ -358,9 +358,9 @@ namespace Mahjong.Domain.Tests
             Assert.Equal(2, result.Events.Count);
             Assert.Equal(30, result.State!.Ledger.BalanceOf(0));
             Assert.Single(result.State.Ledger.Entries);
-            Assert.Equal(3, result.State.TileMarks.GroupsForSeat(0).Count);
+            Assert.Equal(4, result.State.TileMarks.GroupsForSeat(0).Count);
             Assert.Equal(12, result.State.TileMarks.MarkedTilesForSeat(0).Count);
-            Assert.Equal(8, before.TileMarks.MarkedTilesForSeat(0).Count);
+            Assert.Equal(9, before.TileMarks.MarkedTilesForSeat(0).Count);
             Assert.Equal(40, before.Ledger.BalanceOf(0));
         }
 

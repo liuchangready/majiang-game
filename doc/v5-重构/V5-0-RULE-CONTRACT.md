@@ -413,14 +413,16 @@ ROUND_END --下一局(新实例/新roundId)--> STACKING
 
 ### 7.2 落汗（TileMark）
 
+2026-12-22 更新。落汗按以下 V5 规则执行，表中 Kotlin 引用仅为旧版来源。
+
 | 项 | 规则 | 证据 |
 |---|---|---|
-| 费用 | 配置 `cheatEconomy.costs["TILE_MARK"]`，默认 10，必须 >0；投影与扣费共用 `TileMarkCost.of` | `TileMarkCost.kt:10-13`；`TileMarkViews.kt:171-176` |
+| 费用 | 配置 `cheatEconomy.costs["TILE_MARK"]`，固定为 10 | `TileMarkCost.kt:10-13`；`TileMarkViews.kt:171-176` |
 | 窗口 | 当前玩家、`CHEAT_WINDOW` 或 `DISCARD`、无响应窗口、非准备阶段、未立直 | `TileMarkSubmissionHandler.kt:92-95` |
-| 选择 | 恰好 4 张、互不重复、0..135、全部属于本人手牌、未重复标记 | `TileMarkSubmissionHandler.kt:97-106` |
-| 容量 | 最多 3 组，累计有效标记 <=12 张 | `:107-109` |
-| 过期 | `expiresAfterRoundOrdinal = createdRoundOrdinal + 3`；当前局起算，当前 + 3 个未来局；`completeRound` 过滤 `> dealtRoundOrdinal` | `TileMarkModels.kt:102-125`；`TileMarkState.kt:120-137`；测试 `TileMarkModelContractTest` |
-| 物理效果 | **不移动牌**；记录 4 张实体牌组，只对 owner 投影（含对手暗牌牌面/位置） | `TileMarkProjectionFactory`；`TileMarkViews.kt:19-50`；测试 `TileMarkAuthorityContractTest` |
+| 选择 | 恰好 3 张、互不重复、0..135、全部属于本人手牌、未重复标记 | `TileMarkSubmissionHandler.kt:97-106` |
+| 容量 | 最多 4 组，累计有效标记 <=12 张 | `:107-109` |
+| 过期 | `expiresAfterRoundOrdinal = createdRoundOrdinal + 2`。当局立即可见，后续两局继续有效；`completeRound` 过滤 `> dealtRoundOrdinal` | `TileMarkModels.kt:102-125`；`TileMarkState.kt:120-137`；测试 `TileMarkModelContractTest` |
+| 物理效果 | **不移动牌**；记录 3 张实体牌组，只对 owner 投影（含对手暗牌牌面/位置） | `TileMarkProjectionFactory`；`TileMarkViews.kt:19-50`；测试 `TileMarkAuthorityContractTest` |
 | 看破清标 | 准备阶段看破在发牌时结算：单人看破保留自己的组；两人及以上互相看破则所有组清除；非看破者的组清除 | `ApplicationCoordinator.kt:3002-3012`；`TileMarkState.kt:167-192` |
 | 死亡/终局 | 整场终局 `clearAll`；关闭/离开清标，不退款 | `MatchSession.kt:446,554,662`；`TileMarkState.kt:194-209` |
 
@@ -571,7 +573,7 @@ V4 至少有以下已接受且改变状态、但 `events=emptyList()` 的命令�
 | D-05 | 连风雀头 +2 还是 +4 | 代码实际 +4；注释写 +2 | P1.2 按代码 +4 差分；若产品要 +2，新 ruleset |
 | D-06 | 国士抢暗杠 | V4 未实现；只有加杠抢杠 | 产品 + P1.2/P1.3 |
 | D-07 | `SLEEVE` 区域是否启用 | 当前业务不写入；袖里藏花是等额交换，不是藏牌 | P1.1/P1.4；若要启用，新 ruleset |
-| D-08 | 落汗费用可配置 vs 袖/梁固定 10 | 落汗读 `costs["TILE_MARK"]` 默认 10；袖/梁必须恰好 10 | P1.4/产品；V5 若统一可配置，需定义新规则 |
+| D-08 | 三绝技费用 | 落汗、袖里藏花、偷梁换柱均为 10 点 | 2026-12-22 更新 |
 | D-09 | 码牌 RNG 是否复刻 | V4 `Random(seed)+shuffle` 不是跨运行时规范 | P1.5/产品；不复刻则新 ruleset + 记录实际牌山 |
 | D-10 | `roundVersion` 是否保留到 V5 线路 | V4 每局 `version` 每次 install +1；V5 计划用 table `state_version` | P2.1/P3.1；建议 Domain 保留、Wire 只暴露 `state_version`/`streamVersion`/`projectionSeq`，避免混用 |
 | D-11 | 无事件状态变化如何补事件 | V4 袖/梁二选一 eventless；V5 要求每状态变更至少 1 事件 | P1.4/P3.1；新增私有事件 |

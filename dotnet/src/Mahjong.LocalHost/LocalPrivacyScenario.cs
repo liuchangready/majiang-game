@@ -45,10 +45,10 @@ namespace Mahjong.LocalHost
             if (baseline.PrivateView.Seat != seatId)
                 throw new InvalidOperationException("The target session is not bound to requested seat " + seatId + ".");
             PrivateCheatView baselineCheat = RequireCheat(baseline, "baseline");
-            if (baseline.PrivateView.ClosedTiles.Count < 4)
-                throw new InvalidOperationException("The legal scenario needs at least four owner closed tiles.");
+            if (baseline.PrivateView.ClosedTiles.Count < 3)
+                throw new InvalidOperationException("The legal scenario needs at least three owner closed tiles.");
 
-            uint[] markTiles = new uint[4];
+            uint[] markTiles = new uint[3];
             for (int i = 0; i < markTiles.Length; i++) markTiles[i] = baseline.PrivateView.ClosedTiles[i];
 
             PlayerSnapshot afterMark = await SubmitCheatWithRetryAsync(

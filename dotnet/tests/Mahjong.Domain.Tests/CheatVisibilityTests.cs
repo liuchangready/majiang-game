@@ -46,7 +46,7 @@ namespace Mahjong.Domain.Tests
             CheatState state = CheatTestBench.InitialState();
 
             TileMarkTransition marks = state.TileMarks.AddGroup(
-                new TileMarkGroup(markGroupId, 1, new[] { T0, T1, T2, T3 }, CheatTestBench.RoundId, CheatTestBench.RoundOrdinal));
+                new TileMarkGroup(markGroupId, 1, new[] { T0, T1, T2 }, CheatTestBench.RoundId, CheatTestBench.RoundOrdinal));
             Assert.True(marks.Success, marks.Error.ToString());
             state = state.WithTileMarks(marks.State);
 
@@ -88,7 +88,7 @@ namespace Mahjong.Domain.Tests
 
             CheatPrivateView seat1 = state.ViewFor(1);
             Assert.Equal("g1", seat1.MarkGroups[0].GroupId);
-            Assert.Equal(4, seat1.MarkGroups[0].TileIds.Count);
+            Assert.Equal(3, seat1.MarkGroups[0].TileIds.Count);
             Assert.Equal("bloom-1-x", seat1.ImmediateOffer!.OfferId);
             Assert.Null(seat1.BeamSwapOffer);
             Assert.Null(seat1.Reservation);
@@ -182,7 +182,7 @@ namespace Mahjong.Domain.Tests
         {
             CheatState state = CheatTestBench.InitialState();
             CheatState marked = state.WithTileMarks(state.TileMarks.AddGroup(
-                new TileMarkGroup("g1", 1, new[] { T0, T1, T2, T3 }, CheatTestBench.RoundId, CheatTestBench.RoundOrdinal)).State);
+                new TileMarkGroup("g1", 1, new[] { T0, T1, T2 }, CheatTestBench.RoundId, CheatTestBench.RoundOrdinal)).State);
 
             Assert.Equal(state.Version + 1, marked.Version);
             Assert.NotEqual(state.Fingerprint, marked.Fingerprint);

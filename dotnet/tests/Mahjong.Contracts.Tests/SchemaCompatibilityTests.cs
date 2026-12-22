@@ -17,7 +17,7 @@ namespace Mahjong.Protocol.Tests
 {
     public sealed class SchemaCompatibilityTests
     {
-        private const string ExpectedSchemaFingerprint = "efcdb08d49fa430ac70cc1f61c1d6b9c13806bfb558e0f3be2639c3399123796";
+        private const string ExpectedSchemaFingerprint = "d737ef4133ab053c9135e5dbec9f2296d3e867d6a8a3aad2e585ad8b7e01616c";
 
         [Fact]
         public void EnvelopeFieldNumbersAreStable()
@@ -145,7 +145,7 @@ namespace Mahjong.Protocol.Tests
             AssertFields(TileMarkGroupView.Descriptor, new (int, string)[]
             {
                 (1, "group_id"), (2, "tiles"), (8, "created_round_id"),
-                (9, "created_round_ordinal"), (10, "expires_after_round_ordinal")
+                (9, "created_round_ordinal"), (10, "expires_after_round_ordinal"), (11, "future_rounds_remaining")
             });
             AssertFields(BeamSwapCandidateView.Descriptor, new (int, string)[]
             {

@@ -1275,7 +1275,7 @@ namespace Mahjong.LocalHost.CrashWorker
                     ledger = lr2.Ledger!;
 
                     // 3. Tricks mutations
-                    var group1 = new TileMarkGroup("group-cw-1", 0, new[] { new TileId(10), new TileId(11), new TileId(12), new TileId(13) }, initialRound.Spec.RoundId, 1);
+                    var group1 = new TileMarkGroup("group-cw-1", 0, new[] { new TileId(10), new TileId(11), new TileId(12) }, initialRound.Spec.RoundId, 1);
                     var marksState = TileMarkState.Restore(1L, 1, new[] { initialRound.Spec.RoundId }, Array.Empty<string>(), new[] { group1 });
                     var res2 = new SleeveBloomReservation(0, "sleeve-cw-1", new TileId(20), "win-cw", 1000L);
                     var sleeveState = SleeveBloomState.Restore(null, Array.Empty<SleeveBloomOffer>(), new[] { res2 }, new string?[4], 1, 0, 1L);
@@ -1284,7 +1284,7 @@ namespace Mahjong.LocalHost.CrashWorker
                     var beamState = BeamSwapState.Restore(offer3, 0, 1L);
                     var cheatState = new CheatState(ledger, marksState, sleeveState, beamState);
 
-                    BusinessPayload payloadMarks = CommandPayloadFactory.SubmitTileMark(initialRound.Spec.RoundId, "dec-cw-1", 0UL, new uint[] { 10, 11, 12, 13 });
+                    BusinessPayload payloadMarks = CommandPayloadFactory.SubmitTileMark(initialRound.Spec.RoundId, "dec-cw-1", 0UL, new uint[] { 10, 11, 12 });
                     BusinessPayload payloadSleeve = CommandPayloadFactory.SubmitSleeveBloom(initialRound.Spec.RoundId, "dec-cw-2", 0UL);
                     BusinessPayload payloadBeam = CommandPayloadFactory.SubmitBeamSwap(initialRound.Spec.RoundId, "dec-cw-3", 0UL);
                     byte[] marksBytes = payloadMarks.CopyBytes();

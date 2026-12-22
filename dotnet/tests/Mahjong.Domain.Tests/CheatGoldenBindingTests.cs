@@ -1253,18 +1253,19 @@ namespace Mahjong.Domain.Tests
             Assert.Same(registered.State, registered.State.RegisterDealtRound("r1").State);
             Assert.True(Bool(register, "sameIdReplays"));
 
-            var g1 = new TileMarkGroup("g1", 0, new[] { new TileId(0), new TileId(1), new TileId(2), new TileId(3) }, "r1", 1);
+            var g1 = new TileMarkGroup("g1", 0, new[] { new TileId(0), new TileId(1), new TileId(2) }, "r1", 1);
             TileMarkTransition added = registered.State.AddGroup(g1);
             Assert.True(added.Success);
             Assert.Single(added.State!.Groups);
             TileMarkGroup group = added.State.Groups[0];
             Assert.Equal("g1", group.GroupId);
             Assert.Equal(0, group.OwnerSeat);
-            Assert.Equal(new[] { 0, 1, 2, 3 }, group.TileIds.Select(t => t.Value).ToArray());
+            Assert.Equal(new[] { 0, 1, 2 }, group.TileIds.Select(t => t.Value).ToArray());
             Assert.Equal("r1", group.CreatedRoundId);
             Assert.Equal(1, group.CreatedRoundOrdinal);
-            Assert.Equal(Int(add, "expiresAfterRoundOrdinal"), group.ExpiresAfterRoundOrdinal);
-            Assert.Equal(new[] { 0, 1, 2, 3 },
+            Assert.Equal(4, Int(add, "expiresAfterRoundOrdinal")); // V4
+            Assert.Equal(3, group.ExpiresAfterRoundOrdinal);
+            Assert.Equal(new[] { 0, 1, 2 },
                 added.State.MarkedTilesForSeat(0).Select(t => t.Value).ToArray());
             Assert.Equal(trail[2], added.State.Version);
             Assert.Same(added.State, added.State.AddGroup(g1).State);
@@ -1272,7 +1273,7 @@ namespace Mahjong.Domain.Tests
             Assert.Equal(Int(expiry, "versionAfterFirstAdd"), added.State.Version);
 
             TileMarkTransition conflict = added.State.AddGroup(
-                new TileMarkGroup("g1", 0, new[] { new TileId(4), new TileId(5), new TileId(6), new TileId(7) }, "r1", 1));
+                new TileMarkGroup("g1", 0, new[] { new TileId(4), new TileId(5), new TileId(6) }, "r1", 1));
             Assert.Equal("IllegalArgumentException", Str(add, "sameIdDifferentContentException"));
             Assert.False(conflict.Success);
             Assert.Equal(TileMarkError.GroupIdConflict, conflict.Error);
@@ -1280,42 +1281,45 @@ namespace Mahjong.Domain.Tests
             Assert.Single(conflict.State.Groups);
             Assert.Equal(trail[2], conflict.State.Version);
 
-            // Three groups per seat is the hard capacity; the fourth must not mutate anything.
+            // Four groups per seat is the hard capacity; the fifth must not mutate anything.
             TileMarkState three = added.State
-                .AddGroup(new TileMarkGroup("g2", 0, new[] { new TileId(4), new TileId(5), new TileId(6), new TileId(7) }, "r1", 1)).State!
-                .AddGroup(new TileMarkGroup("g3", 0, new[] { new TileId(8), new TileId(9), new TileId(10), new TileId(11) }, "r1", 1)).State!;
+                .AddGroup(new TileMarkGroup("g2", 0, new[] { new TileId(4), new TileId(5), new TileId(6) }, "r1", 1)).State!
+                .AddGroup(new TileMarkGroup("g3", 0, new[] { new TileId(8), new TileId(9), new TileId(10) }, "r1", 1)).State!;
             Assert.Equal(3, three.Groups.Count);
             Assert.True(Bool(add, "seatGroupLimitIsThree"));
             Assert.Equal("IllegalArgumentException", Str(add, "seatGroupLimitException"));
-            TileMarkTransition capacity = three.AddGroup(
-                new TileMarkGroup("g4", 0, new[] { new TileId(12), new TileId(13), new TileId(14), new TileId(15) }, "r1", 1));
+            var four = three.AddGroup(new TileMarkGroup("extra", 0,
+                new[] { new TileId(3), new TileId(7), new TileId(11) }, "r1", 1)).State;
+            TileMarkTransition capacity = four.AddGroup(
+                new TileMarkGroup("g4", 0, new[] { new TileId(12), new TileId(13), new TileId(14) }, "r1", 1));
             Assert.False(capacity.Success);
             Assert.Equal(TileMarkError.GroupLimitExceeded, capacity.Error);
-            Assert.Same(three, capacity.State);
-            Assert.Equal(3, capacity.State.Groups.Count);
+            Assert.Same(four, capacity.State);
+            Assert.Equal(4, capacity.State.Groups.Count);
 
-            // Every group holds exactly four entities, so the three-group cap and the
-            // twelve-tile cap coincide at the public boundary: 3 x 4 is accepted, the next
+            // Every group holds exactly three entities, so the four-group cap and the
+            // twelve-tile cap coincide at the public boundary: 4 x 3 is accepted, the next
             // group is rejected without touching the source state.
-            Assert.Equal(12, three.Groups.Sum(g => g.TileIds.Count));
+            Assert.Equal(12, four.Groups.Sum(g => g.TileIds.Count));
             Assert.True(Bool(add, "seatTileLimitIsTwelve"));
 
             // Cross-seat reuse of the same physical entities is legal.
             TileMarkTransition cross = added.State.AddGroup(
-                new TileMarkGroup("other", 1, new[] { new TileId(0), new TileId(1), new TileId(2), new TileId(3) }, "r1", 1));
+                new TileMarkGroup("other", 1, new[] { new TileId(0), new TileId(1), new TileId(2) }, "r1", 1));
             Assert.True(cross.Success);
             Assert.True(Bool(add, "crossSeatSameTilesAllowed"));
             Assert.Equal(Int(add, "crossSeatGroupCount"), cross.State!.Groups.Count);
             Assert.Equal(trail[3], cross.State.Version);
 
-            // Expiry: created ordinal 1 -> expires after 4; completed r3 keeps it, r4 drops it.
+            // Expiry: created ordinal 1 -> expires after 3; r3 settlement drops it.
             TileMarkState rolling = added.State;
             rolling = rolling.CompleteRound("r1").State!;
             rolling = rolling.RegisterDealtRound("r2").State!;
             rolling = rolling.CompleteRound("r2").State!;
             rolling = rolling.RegisterDealtRound("r3").State!;
             rolling = rolling.CompleteRound("r3").State!;
-            Assert.Equal(Int(expiry, "groupsAfterCompletingRound3"), rolling.Groups.Count);
+            Assert.Equal(1, Int(expiry, "groupsAfterCompletingRound3")); // V4
+            Assert.Empty(rolling.Groups);
             Assert.Equal(Int(expiry, "versionAfterCompletingRound3"), rolling.Version);
             Assert.Equal(new[] { "r1", "r2", "r3" }, rolling.SettledRoundIds.ToArray());
             Assert.True(rolling.IsSettled("r3"));
@@ -1883,7 +1887,7 @@ namespace Mahjong.Domain.Tests
             int seat = 0;
             string requestId = "req-1";
             string groupId = "g1";
-            TileId[] tiles = { new TileId(0), new TileId(4), new TileId(8), new TileId(12) };
+            TileId[] tiles = { new TileId(0), new TileId(4), new TileId(8) };
 
             switch (caseId)
             {
@@ -1904,29 +1908,30 @@ namespace Mahjong.Domain.Tests
                 case "tm-riichi-locked":
                     ctx = Ctx(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.Normal, riichi: true);
                     break;
-                case "tm-invalid-selection-three":
-                    tiles = new[] { new TileId(0), new TileId(4), new TileId(8) };
+                case "tm-invalid-selection-three": // V5 undersized selection
+                    tiles = new[] { new TileId(0), new TileId(4) };
                     break;
                 case "tm-invalid-selection-duplicate":
-                    tiles = new[] { new TileId(0), new TileId(0), new TileId(4), new TileId(8) };
+                    tiles = new[] { new TileId(0), new TileId(0), new TileId(4) };
                     break;
                 case "tm-tile-not-owned":
-                    tiles = new[] { new TileId(52), new TileId(56), new TileId(60), new TileId(64) };
+                    tiles = new[] { new TileId(52), new TileId(56), new TileId(60) };
                     break;
                 case "tm-already-marked":
                     state = WithMarks(state, new[]
                     {
-                        new TileMarkGroup("m1", 0, new[] { new TileId(8), new TileId(12), new TileId(20), new TileId(24) }, RoundId, 1)
+                        new TileMarkGroup("m1", 0, new[] { new TileId(8), new TileId(12), new TileId(20) }, RoundId, 1)
                     });
                     break;
                 case "tm-capacity-groups":
                     state = WithMarks(state, new[]
                     {
-                        new TileMarkGroup("m1", 0, new[] { new TileId(0), new TileId(1), new TileId(2), new TileId(3) }, RoundId, 1),
-                        new TileMarkGroup("m2", 0, new[] { new TileId(4), new TileId(5), new TileId(6), new TileId(7) }, RoundId, 1),
-                        new TileMarkGroup("m3", 0, new[] { new TileId(8), new TileId(9), new TileId(10), new TileId(11) }, RoundId, 1)
+                        new TileMarkGroup("m1", 0, new[] { new TileId(0), new TileId(1), new TileId(2) }, RoundId, 1),
+                        new TileMarkGroup("m2", 0, new[] { new TileId(4), new TileId(5), new TileId(6) }, RoundId, 1),
+                        new TileMarkGroup("m3", 0, new[] { new TileId(8), new TileId(9), new TileId(10) }, RoundId, 1),
+                        new TileMarkGroup("m4", 0, new[] { new TileId(3), new TileId(7), new TileId(11) }, RoundId, 1)
                     });
-                    tiles = new[] { new TileId(12), new TileId(16), new TileId(20), new TileId(24) };
+                    tiles = new[] { new TileId(12), new TileId(16), new TileId(20) };
                     break;
                 case "tm-insufficient-funds":
                     state = NewState(5);
@@ -1965,7 +1970,7 @@ namespace Mahjong.Domain.Tests
                 Assert.Equal(tiles.Select(t => t.Value).ToArray(), group.TileIds.Select(t => t.Value).ToArray());
                 Assert.Equal(RoundId, group.CreatedRoundId);
                 Assert.Equal(1, group.CreatedRoundOrdinal);
-                Assert.Equal(4, group.ExpiresAfterRoundOrdinal);
+                Assert.Equal(3, group.ExpiresAfterRoundOrdinal);
                 Assert.Equal(30, actual.State.Ledger.BalanceOf(seat));
                 AssertUnchanged(before, state, map);
             }

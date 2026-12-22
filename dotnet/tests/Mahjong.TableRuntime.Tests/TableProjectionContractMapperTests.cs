@@ -319,7 +319,7 @@ namespace Mahjong.TableRuntime.Tests
             TileMarkTransition mark = state.TileMarks.AddGroup(new TileMarkGroup(
                 "group-0",
                 0,
-                new[] { new TileId(0), new TileId(1), new TileId(2), new TileId(3) },
+                new[] { new TileId(0), new TileId(1), new TileId(2) },
                 round.RoundId,
                 1));
             Assert.True(mark.Success);

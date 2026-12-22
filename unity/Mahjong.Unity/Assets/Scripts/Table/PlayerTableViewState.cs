@@ -521,13 +521,15 @@ namespace Mahjong.Unity.Table
             IReadOnlyList<PlayerMarkedTileState> tiles,
             string createdRoundId,
             int createdRoundOrdinal,
-            int expiresAfterRoundOrdinal)
+            int expiresAfterRoundOrdinal,
+            int futureRoundsRemaining)
         {
             GroupId = groupId ?? string.Empty;
             Tiles = PlayerTableCopy.ReadOnly(tiles);
             CreatedRoundId = createdRoundId ?? string.Empty;
             CreatedRoundOrdinal = createdRoundOrdinal;
             ExpiresAfterRoundOrdinal = expiresAfterRoundOrdinal;
+            FutureRoundsRemaining = futureRoundsRemaining;
         }
 
         public string GroupId { get; }
@@ -539,6 +541,8 @@ namespace Mahjong.Unity.Table
         public int CreatedRoundOrdinal { get; }
 
         public int ExpiresAfterRoundOrdinal { get; }
+
+        public int FutureRoundsRemaining { get; }
     }
 
     public sealed class PlayerTileMarkState
