@@ -242,6 +242,7 @@ enum CommandType {
   COMMAND_TYPE_RESUME_SPECTATOR = 25;
   COMMAND_TYPE_RESUME_PUBLIC = 26;
   COMMAND_TYPE_RESUME_CURSOR = 27;
+  COMMAND_TYPE_ARM_DRAW_CHEAT = 40;
   reserved 28 to 39;
 }
 
@@ -577,12 +578,15 @@ message MarkedTileView {
   string area = 2;
   int32 seat = 3;
   uint32 river_position = 4;
+  optional int32 future_rounds_remaining = 10;
   reserved 5 to 9;
 }
 
 message TileMarkView {
   repeated uint32 selectable_tile_ids = 1 [packed = true];
   repeated TileMarkGroupView groups = 2;
+  int32 required_tiles = 9; // Owner character, 0 for older three-tile snapshots.
+  bool is_skunk = 10;
   reserved 3 to 8;
 }
 
@@ -599,6 +603,7 @@ message SleeveBloomView {
   string mode = 2;
   optional uint32 first_tile_id = 3;
   optional uint32 second_tile_id = 4;
+  optional uint32 third_tile_id = 18;
   int64 deadline_remaining_ms = 5;
   string window_id = 6;
   optional uint32 reserved_tile_id = 7;
@@ -609,6 +614,12 @@ message SleeveBloomView {
   uint32 created_turn_number = 15;
   SleeveBloomDrawKind draw_kind = 16;
   bool has_deadline = 17;
+  bool first_can_tsumo = 19;
+  bool first_can_closed_kan = 20;
+  bool second_can_tsumo = 21;
+  bool second_can_closed_kan = 22;
+  bool third_can_tsumo = 23;
+  bool third_can_closed_kan = 24;
   reserved 8 to 14;
 }
 
@@ -628,6 +639,7 @@ message BeamSwapCandidateView {
   optional uint32 tile_id = 2;
   BeamSwapSlotKind slot_kind = 8;
   uint32 slot_index = 9;
+  string candidate_id = 10;
   reserved 3 to 7;
 }
 
@@ -683,6 +695,13 @@ message PrivateCheatView {
   // reservation, and an empty value means the window is closed. It must not be
   // inferred from an offer/reservation window id.
   string window_id = 15;
+  uint32 armed_cheat_kind = 16;
+  uint64 arm_revision = 17;
+  uint32 completed_draw_ordinal = 18;
+  uint32 next_draw_ordinal = 19;
+  uint32 target_draw_ordinal = 20;
+  string cheat_skip_reason = 21;
+  uint32 cheat_lifecycle_mode = 22;
   reserved 7 to 12;
   reserved "other_seats_cheat_points", "all_ledgers";
 }

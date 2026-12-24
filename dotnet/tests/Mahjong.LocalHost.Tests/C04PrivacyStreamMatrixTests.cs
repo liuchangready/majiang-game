@@ -1482,7 +1482,7 @@ namespace Mahjong.LocalHost.Tests
                         if (seat == targetSeat || sessions[seat] == null) continue;
                         PlayerSnapshot? snapshot = sessions[seat].PlayerSnapshot;
                         var board = snapshot?.PublicView?.Board;
-                        if (snapshot == null || board == null || board.CurrentSeat != seat) continue;
+                        if (snapshot == null || board == null) continue;
                         if (sessions[seat].PendingCommands.Count > 0) continue;
                         if (lastSentVersion.TryGetValue(seat, out ulong sentVersion) &&
                             sentVersion == snapshot.StateVersion) continue;
@@ -1493,6 +1493,7 @@ namespace Mahjong.LocalHost.Tests
                         {
                             case GamePhase.CheatWindow:
                             case GamePhase.Discard:
+                                if (board.CurrentSeat != seat) break;
                                 action = ProtocolActionType.DiscardTile;
                                 uint tile = snapshot.PrivateView.HasDrawnTileId
                                     ? snapshot.PrivateView.DrawnTileId
@@ -1501,7 +1502,8 @@ namespace Mahjong.LocalHost.Tests
                                 break;
                             case GamePhase.ResponseWindow:
                             case GamePhase.ChankanWindow:
-                                action = ProtocolActionType.Pass;
+                                if (snapshot.PrivateView.Decision?.Actions.Any(a => a.ActionType == (uint)ProtocolActionType.Pass) == true)
+                                    action = ProtocolActionType.Pass;
                                 break;
                         }
                         if (!action.HasValue) continue;
@@ -1546,7 +1548,7 @@ namespace Mahjong.LocalHost.Tests
                 session.Binding!.Scope.ScopeId,
                 new StateVersion(snapshot.StateVersion),
                 new RoundId(snapshot.RoundId),
-                decisionId: null,
+                decisionId: string.IsNullOrEmpty(snapshot.PrivateView.Decision?.DecisionId) ? (DecisionId?)null : new DecisionId(snapshot.PrivateView.Decision.DecisionId),
                 controlEpoch: new ControlEpoch(snapshot.PrivateView.Control?.ControlEpoch ?? 0UL));
             await session.SubmitAsync(command, cancellationToken);
         }

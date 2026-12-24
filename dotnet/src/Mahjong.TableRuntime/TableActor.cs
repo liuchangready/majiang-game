@@ -90,6 +90,7 @@ namespace Mahjong.TableRuntime
         private readonly Dictionary<string, CheatRequestBinding> _cheatRequestBindings =
             new Dictionary<string, CheatRequestBinding>(StringComparer.Ordinal);
         private StateVersion _stateVersion;
+        private StateVersion _armingSafeMinStateVersion;
         private EventSeq _lastEventSeq = new EventSeq(0);
         private OwnerEpoch _ownerEpoch;
         private long _controlVersion;
@@ -204,6 +205,7 @@ namespace Mahjong.TableRuntime
                     clock);
             _ownerEpoch = options.InitialOwnerEpoch;
             _stateVersion = options.InitialStateVersion;
+            _armingSafeMinStateVersion = options.InitialStateVersion;
             _timingVersion = options.InitialTimingVersion;
             _mailbox = new TableMailbox(options.MailboxCapacity, options.ControlReserve);
             _control = new ControlRegistry(options.DisconnectPolicy, CopyControllers(options.InitialControllers));
@@ -241,6 +243,21 @@ namespace Mahjong.TableRuntime
         }
 
         /// <summary>
+        /// Host-only settled TileMark state for cross-round match carry-over when the round has ended.
+        /// Returns null when the round is unfinished or has neither active marks nor assigned mark traits.
+        /// </summary>
+        public Mahjong.Domain.Cheat.TileMarkState? GetSettledTileMarkState()
+        {
+            if (_round.GetResult() == null || _cheat == null || !_cheat.TileMarks.HasMatchData)
+            {
+                return null;
+            }
+
+            TileMarkTransition settled = _cheat.TileMarks.CompleteRound(_round.RoundId);
+            return settled.Success && settled.State.HasMatchData ? settled.State : null;
+        }
+
+        /// <summary>
         /// Host-only count of AI-paid cheat points already spent in the current round. It is
         /// derived from the authoritative ledger and the AI request-id prefix, so a recreated
         /// local driver can restore the same round's budget instead of resetting it.
@@ -254,13 +271,15 @@ namespace Mahjong.TableRuntime
             }
 
             string marker = "-ai-" + _round.RoundId + "-";
+            string opening = "opening-" + _round.RoundId + "-" + seat;
             int spent = 0;
             for (int i = 0; i < _cheat.Ledger.Entries.Count; i++)
             {
                 CheatLedgerEntry entry = _cheat.Ledger.Entries[i];
                 if (entry.Seat == seat &&
                     entry.Amount < 0 &&
-                    entry.EntryId.IndexOf(marker, StringComparison.Ordinal) >= 0)
+                    (entry.EntryId.IndexOf(marker, StringComparison.Ordinal) >= 0 ||
+                     (entry.EntryId == opening && entry.Reason == "SHUFFLE_TARGET")))
                 {
                     spent = checked(spent - entry.Amount);
                 }
@@ -358,12 +377,73 @@ namespace Mahjong.TableRuntime
                 : Array.Empty<LegalActionOption>();
         }
 
+        public CheatLifecycleMode CheatLifecycleMode => _cheat?.LifecycleMode ?? CheatLifecycleMode.Legacy;
+
         public bool HasActiveCheatOffer(int seat)
         {
             CheckSeat(seat);
             return _cheat != null &&
                    (_cheat.SleeveBloom.ImmediateOffer?.Seat == seat ||
                     _cheat.BeamSwap.Offer?.Seat == seat);
+        }
+
+        public SleeveBloomOffer? GetConfirmedSleeveOfferForHost(int seat) =>
+            _round.Spec.ConfirmsDraw(seat) && _cheat?.SleeveBloom.ImmediateOffer?.Seat == seat
+                ? _cheat.SleeveBloom.ImmediateOffer
+                : null;
+
+        /// <summary>A null choice leaves the legal riichi kan alternatives to the player.</summary>
+        public SleeveBloomKeep? GetAutomaticRiichiSleeveChoiceForHost(int seat)
+        {
+            RoundStateMachine round = _round;
+            CheatState? cheat = _cheat;
+            SleeveBloomOffer? offer = cheat?.SleeveBloom.ImmediateOffer;
+            if (cheat?.LifecycleMode == CheatLifecycleMode.RuntimeArming ||
+                !round.Spec.ConfirmsDraw(seat) || !round.IsRiichi(seat) || offer?.Seat != seat ||
+                _cheatEconomy == null || _sleeveConfig == null || _settlementFactsPort == null)
+                return null;
+
+            var intent = new TableSettlementIntent(round.RoundId, TableSettlementAction.Tsumo, seat);
+            var source = new TableSettlementSourceRef(round.RoundId, round.Version, round.SourceFingerprint);
+            TableSettlementHostFacts host = _settlementFactsPort.Resolve(source, intent);
+            var context = new CheatTurnContext(seat, round.Phase, false, round.RiichiDeclared,
+                offer.CreatedTurnNumber, round.RoundId, cheat!.TileMarks.DealtRoundOrdinal, offer.DrawKind, 0L, offer.BootId);
+            SleeveBloomKeep? best = null;
+            long bestScore = long.MinValue;
+            bool canKan = false;
+            for (int i = 0; i < (offer.ThirdTile.HasValue ? 3 : 2); i++)
+            {
+                var keep = (SleeveBloomKeep)i;
+                var probe = new RoundCheatCommand(round.RoundId, seat, RoundCheatAction.SubmitSleeveBloomChoice,
+                    "sleeve-preview", RoundCheatPayload.SleeveBloomChoice(offer.OfferId, keep));
+                RoundCheatChange? candidate = RoundCheatTransition.Prepare(round, cheat, probe, context, _cheatEconomy, _sleeveConfig).Change;
+                if (candidate == null || !candidate.Accepted) continue;
+                RoundStateMachine selected = candidate.RoundChange.NextState;
+                var previewHost = new TableSettlementHostFacts(
+                    new TableSettlementSourceRef(selected.RoundId, selected.Version, selected.SourceFingerprint), host.Seats);
+                try
+                {
+                    RoundSettlementFacts facts = TableSettlementFactBuilder.Build(
+                        selected, intent, previewHost, "sleeve-preview", _clockPort.UtcNowMs, 0L);
+                    long score = RoundSettlementCalculator.CalculateTsumo(selected, facts).Settlement.FinalScores[seat];
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        best = keep;
+                    }
+                }
+                catch (RoundSettlementRejectedException)
+                {
+                    TileId drawn = selected.Tiles.DrawnTile!.Value.Tile;
+                    var matching = new List<TileId>(4);
+                    foreach (TileId tile in selected.Tiles.TilesInZone(TileZone.Hand, seat))
+                        if (tile.TypeIndex == drawn.TypeIndex) matching.Add(tile);
+                    canKan |= matching.Count == 4 && selected.Prepare(
+                        RoundCommand.ClosedKan(selected.RoundId, seat, matching[0], matching[1], matching[2], matching[3])).IsReady;
+                }
+            }
+
+            return best ?? (canKan ? (SleeveBloomKeep?)null : SleeveBloomKeep.First);
         }
 
         /// <summary>Host-only last accepted N-2 calculation; immutable authority evidence.</summary>
@@ -1433,6 +1513,35 @@ namespace Mahjong.TableRuntime
                 return identityError;
             }
 
+            if (_cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                HasActiveCheatOffer(command.Command.Seat))
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.FromCheat(
+                        RoundCheatErrorCode.CheatRejected,
+                        Mahjong.Domain.Cheat.CheatErrorCode.OtherOfferPending),
+                    "Resolve the pending cheat offer before submitting another turn action.");
+            }
+
+            // Derive responses inside the actor, after the version/identity fence and before
+            // any discard or cheat transition. The host provider uses the current round and
+            // authority-owned furiten state; a command cannot nominate its own responders.
+            RoundCommand submitted = command.Command;
+            if (_options.DiscardEligibilityProvider != null && submitted.Tile.HasValue &&
+                (submitted.Action == RoundActionKind.DiscardTile || submitted.Action == RoundActionKind.DeclareRiichi))
+            {
+                IReadOnlyList<int> eligible = _options.DiscardEligibilityProvider(
+                    _round, submitted.Seat, submitted.Tile.Value) ?? Array.Empty<int>();
+                RoundCommand resolved = submitted.Action == RoundActionKind.DiscardTile
+                    ? RoundCommand.Discard(submitted.RoundId, submitted.Seat, submitted.Tile.Value, eligible)
+                    : RoundCommand.Riichi(submitted.RoundId, submitted.Seat, submitted.Tile.Value, eligible);
+                command = new TableCommandEnvelope(resolved, command.RequestId, command.ExpectedStateVersion,
+                    command.OwnerEpoch, command.ControlEpoch, command.DecisionId, command.RecoveryGeneration,
+                    command.ScopeId, command.Api, command.PayloadSha256);
+            }
+
             if (command.Command.Action != RoundActionKind.DiscardTile &&
                 command.Command.Action != RoundActionKind.DrawTile)
             {
@@ -1751,6 +1860,85 @@ namespace Mahjong.TableRuntime
                     protectedCheat.WithSleeveBloom(opened)).ConfigureAwait(false);
             }
 
+            TimingConsumption commandTiming =
+                _cheat?.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                _round.Window == null &&
+                (command.Command.Action == RoundActionKind.DrawTile ||
+                 command.Command.Action == RoundActionKind.DeclareClosedKan ||
+                 command.Command.Action == RoundActionKind.DeclareAddedKan)
+                    ? TimingConsumption.SuspendInTurn
+                    : TimingConsumption.Complete;
+
+            if (_cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                _cheatEconomy != null &&
+                _sleeveConfig != null)
+            {
+                RoundPreparation runtimePrepared;
+                try
+                {
+                    runtimePrepared = _round.Prepare(command.Command, CheatProtectionPredicate());
+                }
+                catch (Exception exception)
+                {
+                    return TableOperationResult.Failed(
+                        _stateVersion,
+                        TableRuntimeReasonCode.InternalError,
+                        exception.GetType().Name + ": " + exception.Message);
+                }
+
+                if (!runtimePrepared.IsReady)
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.FromDomain(runtimePrepared.Error!.Code),
+                        runtimePrepared.Error.Message);
+                }
+
+                RoundChange prepChange = runtimePrepared.Change!;
+                CheatTurnContext preContext = BuildCheatContext(now);
+                RoundCheatPreparation? postEval = RoundCheatTransition.EvaluatePostRoundTransition(
+                    _round,
+                    prepChange,
+                    _cheat,
+                    command.Command,
+                    preContext,
+                    _cheatEconomy,
+                    _sleeveConfig);
+                if (postEval != null && postEval.IsReady)
+                {
+                    return await CommitCheatAndInstallAsync(
+                        postEval.Change!,
+                        command,
+                        cheatEnvelope: null,
+                        command.Command,
+                        cheatCommand: null,
+                        systemJournal: null,
+                        preContext,
+                        pending,
+                        command.DecisionId,
+                        now,
+                        commandTiming).ConfigureAwait(false);
+                }
+
+                RoundTransition runtimeTransition = _round.Install(prepChange);
+                TableOperationResult? runtimeError = ValidateTransition(runtimeTransition);
+                if (runtimeError != null)
+                {
+                    return runtimeError;
+                }
+
+                return await CommitAndInstallAsync(
+                    runtimeTransition,
+                    command.RequestId,
+                    pending,
+                    command.DecisionId,
+                    now,
+                    command,
+                    command.Command,
+                    commandTiming).ConfigureAwait(false);
+            }
+
             RoundTransition transition;
             try
             {
@@ -1788,7 +1976,7 @@ namespace Mahjong.TableRuntime
                 now,
                 command,
                 command.Command,
-                TimingConsumption.Complete,
+                commandTiming,
                 nextCheat).ConfigureAwait(false);
         }
 
@@ -2039,6 +2227,19 @@ namespace Mahjong.TableRuntime
                     rejected.Message);
             }
 
+            if (_cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                request.Intent.Action == TableSettlementAction.Tsumo &&
+                HasActiveCheatOffer(authoritySeat))
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.FromCheat(
+                        RoundCheatErrorCode.CheatRejected,
+                        Mahjong.Domain.Cheat.CheatErrorCode.OtherOfferPending),
+                    "Resolve the pending cheat offer before declaring Tsumo.");
+            }
+
             RoundCheatPreparation? offerSettlement = TrySettleOfferForCommand(
                 calculation.Command,
                 now,
@@ -2072,6 +2273,42 @@ namespace Mahjong.TableRuntime
                     now,
                     _durable != null ? TimingConsumption.Complete : TimingConsumption.None)
                     .ConfigureAwait(false);
+            }
+
+            if (_cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                _cheatEconomy != null &&
+                _sleeveConfig != null)
+            {
+                RoundPreparation settlementPrep = _round.Prepare(calculation.Command, CheatProtectionPredicate());
+                if (settlementPrep.IsReady)
+                {
+                    CheatTurnContext settlementCtx = BuildCheatContext(now);
+                    RoundCheatPreparation? postEval = RoundCheatTransition.EvaluatePostRoundTransition(
+                        _round,
+                        settlementPrep.Change!,
+                        _cheat,
+                        calculation.Command,
+                        settlementCtx,
+                        _cheatEconomy,
+                        _sleeveConfig);
+                    if (postEval != null && postEval.IsReady)
+                    {
+                        return await CommitCheatAndInstallAsync(
+                            postEval.Change!,
+                            request.Envelope,
+                            cheatEnvelope: null,
+                            calculation.Command,
+                            cheatCommand: null,
+                            systemJournal: null,
+                            settlementCtx,
+                            pending,
+                            request.Envelope.DecisionId,
+                            now,
+                            _durable != null ? TimingConsumption.Complete : TimingConsumption.None)
+                            .ConfigureAwait(false);
+                    }
+                }
             }
 
             RoundTransition transition;
@@ -2281,6 +2518,7 @@ namespace Mahjong.TableRuntime
                     "A cheat command requires host-issued scopeId, api and the original business payload SHA-256.");
             }
 
+            bool requireDecisionMatch = command.Action != RoundCheatAction.ArmDrawCheat;
             PendingDecision? pending;
             TableOperationResult? identityError = ValidateAuthorityIdentity(
                 command.RoundId,
@@ -2291,7 +2529,8 @@ namespace Mahjong.TableRuntime
                 envelope.DecisionId,
                 envelope.RecoveryGeneration,
                 now,
-                out pending);
+                out pending,
+                requireDecisionMatch);
             if (identityError != null)
             {
                 return identityError;
@@ -2303,6 +2542,22 @@ namespace Mahjong.TableRuntime
                     _stateVersion,
                     TableRuntimeReasonCode.CheatNotConfigured,
                     "No authoritative cheat aggregate/economy/sleeve configuration is wired into this actor.");
+            }
+
+            TableOperationResult? offerDeadlineError = ValidateRuntimeArmingOfferDeadline(command.Seat, command, now);
+            if (offerDeadlineError != null)
+            {
+                return offerDeadlineError;
+            }
+
+            if (_cheat.LifecycleMode != CheatLifecycleMode.RuntimeArming &&
+                command.Action == RoundCheatAction.SubmitSleeveBloomChoice &&
+                GetAutomaticRiichiSleeveChoiceForHost(command.Seat) is SleeveBloomKeep automaticKeep &&
+                command.Payload.Keep != automaticKeep)
+            {
+                return TableOperationResult.Rejected(_stateVersion,
+                    TableRuntimeReasonCode.FromCheat(RoundCheatErrorCode.CheatRejected, CheatErrorCode.InvalidSelection),
+                    "This riichi sleeve bloom has an automatic choice.");
             }
 
             CheatTurnContext context = BuildCheatContext(now);
@@ -2342,17 +2597,27 @@ namespace Mahjong.TableRuntime
             }
 
             RoundCheatChange change = preparation.Change!;
+            RoundCommand? confirmedDraw = _cheat.LifecycleMode != CheatLifecycleMode.RuntimeArming &&
+                                          _round.Spec.ConfirmsDraw(command.Seat) &&
+                                          command.Action == RoundCheatAction.SubmitSleeveBloom
+                ? RoundCommand.Draw(_round.RoundId, command.Seat)
+                : null;
+            bool suspendTurnOnChoice = _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                                       IsOfferChoice(command.Action) &&
+                                       pending != null &&
+                                       envelope.DecisionId.HasValue;
             return await CommitCheatAndInstallAsync(
                 change,
                 roundEnvelope: null,
                 envelope,
-                roundCommand: null,
+                roundCommand: confirmedDraw,
                 command,
                 systemJournal: null,
                 context,
-                pending: null,
-                decisionId: null,
-                now).ConfigureAwait(false);
+                pending: suspendTurnOnChoice ? pending : null,
+                decisionId: suspendTurnOnChoice ? envelope.DecisionId : null,
+                now,
+                suspendTurnOnChoice ? TimingConsumption.SuspendInTurn : TimingConsumption.Complete).ConfigureAwait(false);
         }
 
         private CheatTurnContext BuildCheatContext(long now)
@@ -2429,6 +2694,9 @@ namespace Mahjong.TableRuntime
                 return false;
             }
 
+            if (_round.Spec.ConfirmsDraw(command.Seat) && command.Action == RoundCheatAction.SubmitSleeveBloomChoice)
+                return false;
+
             SleeveBloomOffer? offer = command.Action == RoundCheatAction.SubmitSleeveBloomChoice
                 ? cheat.SleeveBloom.ImmediateOffer
                 : command.Action == RoundCheatAction.SubmitSleeveBloomOffTurnChoice
@@ -2452,9 +2720,69 @@ namespace Mahjong.TableRuntime
             action == RoundCheatAction.SubmitSleeveBloomOffTurn ||
             action == RoundCheatAction.SubmitBeamSwap;
 
+        private static bool IsPaidAiCheatCommand(RoundCheatCommand command) =>
+            IsPaidAiCheatAction(command.Action) ||
+            (command.Action == RoundCheatAction.ArmDrawCheat &&
+             command.Payload.ArmKind.HasValue &&
+             command.Payload.ArmKind.Value != ArmedDrawCheatKind.None);
+
+        private TableOperationResult? ValidateRuntimeArmingOfferDeadline(
+            int seat,
+            RoundCheatCommand command,
+            long now)
+        {
+            if (_cheat == null ||
+                _cheat.LifecycleMode != CheatLifecycleMode.RuntimeArming ||
+                !IsOfferChoice(command.Action))
+            {
+                return null;
+            }
+
+            string? offerId = command.Payload.OfferId;
+            if (string.IsNullOrEmpty(offerId))
+            {
+                return null;
+            }
+
+            bool matchesImmediate =
+                command.Action == RoundCheatAction.SubmitSleeveBloomChoice &&
+                _cheat.SleeveBloom.ImmediateOffer?.Seat == seat &&
+                string.Equals(_cheat.SleeveBloom.ImmediateOffer.OfferId, offerId, StringComparison.Ordinal);
+            bool matchesBeam =
+                command.Action == RoundCheatAction.SubmitBeamSwapChoice &&
+                _cheat.BeamSwap.Offer?.Seat == seat &&
+                string.Equals(_cheat.BeamSwap.Offer.OfferId, offerId, StringComparison.Ordinal);
+            if (!matchesImmediate && !matchesBeam)
+            {
+                return null;
+            }
+
+            if (_decisionClock.IsPausedState)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.DecisionMismatch,
+                    "The turn clock is currently paused.");
+            }
+
+            long? offerDeadline = _decisionClock.TurnContinuationDeadlineMillis(seat, _round.RoundId);
+            if (offerDeadline.HasValue && now >= offerDeadline.Value)
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.DeadlineExpired,
+                    "The cheat offer deadline has expired.");
+            }
+
+            return null;
+        }
+
         internal static bool ShouldDeliverDeferredDraw(RoundChange change)
         {
             return change.NextState.Phase == RoundPhase.Draw &&
+                   !change.NextState.IsFourWindsPending &&
+                   !change.NextState.IsFourKansPending &&
+                   !change.NextState.Spec.ConfirmsDraw(change.NextState.CurrentSeat) &&
                    change.NextState.Tiles.WallRemaining > 0;
         }
 
@@ -2534,7 +2862,8 @@ namespace Mahjong.TableRuntime
             DecisionId? decisionId,
             long recoveryGeneration,
             long now,
-            out PendingDecision? pending)
+            out PendingDecision? pending,
+            bool requireMatchingDecisionId = true)
         {
             pending = null;
             if (_strictRecoveryFence && recoveryGeneration != _recoveryGeneration)
@@ -2575,44 +2904,58 @@ namespace Mahjong.TableRuntime
                 pending = foundPending;
             }
 
-            if (pending != null)
+            if (requireMatchingDecisionId)
             {
-                if (!decisionId.HasValue ||
-                    decisionId.Value.IsEmpty ||
-                    !string.Equals(decisionId.Value.Value, pending.Key.DecisionId, StringComparison.Ordinal))
+                if (pending != null)
+                {
+                    if (!decisionId.HasValue ||
+                        decisionId.Value.IsEmpty ||
+                        !string.Equals(decisionId.Value.Value, pending.Key.DecisionId, StringComparison.Ordinal))
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DecisionMismatch,
+                            "The command does not carry the active decision id.");
+                    }
+
+                    DecisionTiming? timing = _decisionClock.Timing(seat);
+                    if (timing == null || timing.Key != pending.Key)
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DecisionMismatch,
+                            "The active decision is not open in the clock.");
+                    }
+
+                    if (_decisionClock.IsPausedState || timing.Status == DecisionTimingStatus.Paused)
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DecisionMismatch,
+                            "The active decision is currently paused.");
+                    }
+
+                    if (now >= timing.DeadlineMillis)
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DeadlineExpired,
+                            "The player command arrived at or after the authoritative deadline.");
+                    }
+                }
+                else if (decisionId.HasValue && !decisionId.Value.IsEmpty)
                 {
                     return TableOperationResult.Rejected(
                         _stateVersion,
                         TableRuntimeReasonCode.DecisionMismatch,
-                        "The command does not carry the active decision id.");
-                }
-
-                DecisionTiming? timing = _decisionClock.Timing(seat);
-                if (timing == null || timing.Key != pending.Key)
-                {
-                    return TableOperationResult.Rejected(
-                        _stateVersion,
-                        TableRuntimeReasonCode.DecisionMismatch,
-                        "The active decision is not open in the clock.");
-                }
-
-                if (now >= timing.DeadlineMillis)
-                {
-                    return TableOperationResult.Rejected(
-                        _stateVersion,
-                        TableRuntimeReasonCode.DeadlineExpired,
-                        "The player command arrived at or after the authoritative deadline.");
+                        "The command refers to a decision that is not open for this seat.");
                 }
             }
-            else if (decisionId.HasValue && !decisionId.Value.IsEmpty)
-            {
-                return TableOperationResult.Rejected(
-                    _stateVersion,
-                    TableRuntimeReasonCode.DecisionMismatch,
-                    "The command refers to a decision that is not open for this seat.");
-            }
 
-            if (expectedStateVersion != _stateVersion)
+            bool withinSafeStateWindow =
+                expectedStateVersion.Value >= _armingSafeMinStateVersion.Value &&
+                expectedStateVersion.Value <= _stateVersion.Value;
+            if (!withinSafeStateWindow)
             {
                 return TableOperationResult.Rejected(
                     _stateVersion,
@@ -3044,51 +3387,95 @@ namespace Mahjong.TableRuntime
             string decisionId,
             long now)
         {
-            if (!_pending.TryGetValue(seat, out PendingDecision? pending) ||
-                !string.Equals(pending.Key.DecisionId, decisionId, StringComparison.Ordinal))
+            PendingDecision? pending = null;
+            DecisionTiming? timing = null;
+            bool offerOnlyTimeout = string.IsNullOrEmpty(decisionId);
+            if (offerOnlyTimeout)
             {
-                return new TableTickEntry(
-                    TickEntryKind.Timeout,
-                    seat,
-                    decisionId,
-                    null,
-                    TickRejectionCode.StaleDecision,
-                    "No matching active decision at timeout execution time.",
-                    TableOperationResult.Rejected(
-                        _stateVersion,
-                        TableRuntimeReasonCode.StaleDecision,
-                        "The decision was already closed or replaced; the timeout was not consumed."));
-            }
+                if (_pending.ContainsKey(seat) ||
+                    _decisionClock.Timing(seat) != null ||
+                    _decisionClock.IsPausedState ||
+                    _cheat == null ||
+                    _cheat.LifecycleMode != CheatLifecycleMode.RuntimeArming ||
+                    !HasActiveCheatOffer(seat))
+                {
+                    return new TableTickEntry(
+                        TickEntryKind.Timeout,
+                        seat,
+                        decisionId,
+                        null,
+                        TickRejectionCode.StaleDecision,
+                        "No matching active offer at timeout execution time.",
+                        TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.StaleDecision,
+                            "The cheat offer was already closed or replaced; the timeout was not consumed."));
+                }
 
-            DecisionTiming? timing = _decisionClock.Timing(seat);
-            if (timing == null || timing.Key != pending.Key)
-            {
-                return new TableTickEntry(
-                    TickEntryKind.Timeout,
-                    seat,
-                    decisionId,
-                    null,
-                    TickRejectionCode.StaleDecision,
-                    "The decision clock no longer matched the pending decision.",
-                    TableOperationResult.Rejected(
-                        _stateVersion,
-                        TableRuntimeReasonCode.StaleDecision,
-                        "The decision clock no longer matched the pending decision."));
+                long? offerDeadline = _decisionClock.TurnContinuationDeadlineMillis(seat, _round.RoundId);
+                if (!offerDeadline.HasValue || now < offerDeadline.Value)
+                {
+                    return new TableTickEntry(
+                        TickEntryKind.Timeout,
+                        seat,
+                        decisionId,
+                        null,
+                        TickRejectionCode.None,
+                        "The offer deadline is not due at execution time.",
+                        TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DeadlineNotDue,
+                            "The offer deadline is not due; the timeout was not applied."));
+                }
             }
-
-            if (now < timing.DeadlineMillis)
+            else
             {
-                return new TableTickEntry(
-                    TickEntryKind.Timeout,
-                    seat,
-                    decisionId,
-                    null,
-                    TickRejectionCode.None,
-                    "The deadline is not due at execution time.",
-                    TableOperationResult.Rejected(
-                        _stateVersion,
-                        TableRuntimeReasonCode.DeadlineNotDue,
-                        "The deadline is not due; the timeout was not applied."));
+                if (!_pending.TryGetValue(seat, out pending) ||
+                    !string.Equals(pending.Key.DecisionId, decisionId, StringComparison.Ordinal))
+                {
+                    return new TableTickEntry(
+                        TickEntryKind.Timeout,
+                        seat,
+                        decisionId,
+                        null,
+                        TickRejectionCode.StaleDecision,
+                        "No matching active decision at timeout execution time.",
+                        TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.StaleDecision,
+                            "The decision was already closed or replaced; the timeout was not consumed."));
+                }
+
+                timing = _decisionClock.Timing(seat);
+                if (timing == null || timing.Key != pending.Key)
+                {
+                    return new TableTickEntry(
+                        TickEntryKind.Timeout,
+                        seat,
+                        decisionId,
+                        null,
+                        TickRejectionCode.StaleDecision,
+                        "The decision clock no longer matched the pending decision.",
+                        TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.StaleDecision,
+                            "The decision clock no longer matched the pending decision."));
+                }
+
+                if (now < timing.DeadlineMillis)
+                {
+                    return new TableTickEntry(
+                        TickEntryKind.Timeout,
+                        seat,
+                        decisionId,
+                        null,
+                        TickRejectionCode.None,
+                        "The deadline is not due at execution time.",
+                        TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.DeadlineNotDue,
+                            "The deadline is not due; the timeout was not applied."));
+                }
             }
 
             if (_cheat != null && _cheatEconomy != null && _sleeveConfig != null)
@@ -3096,7 +3483,27 @@ namespace Mahjong.TableRuntime
                 CheatTurnContext cheatContext = BuildCheatContext(now);
                 RoundCheatPreparation? cheatExpiry = null;
                 RoundCheatSystemAction systemAction = RoundCheatSystemAction.OffTurnExpiry;
-                if (_cheat.SleeveBloom.ImmediateOffer?.Seat == seat)
+                IReadOnlyList<int>? timeoutEligibleSeats = null;
+                if (_cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                    HasActiveCheatOffer(seat) &&
+                    _round.Tiles.DrawnTile.HasValue &&
+                    _round.Tiles.DrawnTile.Value.Seat == seat)
+                {
+                    timeoutEligibleSeats = _options.DiscardEligibilityProvider?.Invoke(
+                        _round,
+                        seat,
+                        _round.Tiles.DrawnTile.Value.Tile) ?? Array.Empty<int>();
+                    cheatExpiry = RoundCheatTransition.PrepareOfferTimeoutAndTsumogiri(
+                        _round,
+                        _cheat,
+                        cheatContext,
+                        _cheatEconomy,
+                        _sleeveConfig,
+                        seat,
+                        timeoutEligibleSeats);
+                    systemAction = RoundCheatSystemAction.RuntimeOfferTimeoutAndTsumogiri;
+                }
+                else if (_cheat.SleeveBloom.ImmediateOffer?.Seat == seat)
                 {
                     cheatExpiry = RoundCheatTransition.ExpireImmediate(_round, _cheat, cheatContext, seat);
                     systemAction = RoundCheatSystemAction.ImmediateExpiry;
@@ -3116,7 +3523,8 @@ namespace Mahjong.TableRuntime
                         cheatContext.NowMillis,
                         cheatContext.RoundOrdinal,
                         cheatContext.LastDrawKind,
-                        cheatContext.BootId);
+                        cheatContext.BootId,
+                        timeoutEligibleSeats);
                     TableOperationResult applied = await CommitCheatAndInstallAsync(
                         cheatExpiry.Change!,
                         roundEnvelope: null,
@@ -3126,7 +3534,7 @@ namespace Mahjong.TableRuntime
                         journal,
                         cheatContext,
                         pending,
-                        new DecisionId(decisionId),
+                        pending != null ? new DecisionId(decisionId) : (DecisionId?)null,
                         now,
                         TimingConsumption.Expire).ConfigureAwait(false);
                     return new TableTickEntry(
@@ -3140,7 +3548,22 @@ namespace Mahjong.TableRuntime
                 }
             }
 
-            LegalActionOption? fallback = TimeoutPolicy.Choose(pending);
+            if (offerOnlyTimeout)
+            {
+                return new TableTickEntry(
+                    TickEntryKind.Timeout,
+                    seat,
+                    decisionId,
+                    null,
+                    TickRejectionCode.NoDefaultAction,
+                    "No legal offer timeout action could be prepared; the offer remains due.",
+                    TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.NoDefaultAction,
+                        "No legal offer timeout action was available; the offer remains due."));
+            }
+
+            LegalActionOption? fallback = TimeoutPolicy.Choose(pending!);
             if (fallback == null)
             {
                 return new TableTickEntry(
@@ -3174,7 +3597,7 @@ namespace Mahjong.TableRuntime
 
             TableOperationResult result = await ApplyInternalCommandAsync(
                 command,
-                BuildInternalRequestId(seat, pending.Key.DecisionId),
+                BuildInternalRequestId(seat, pending!.Key.DecisionId),
                 now,
                 pending,
                 TimingConsumption.Expire).ConfigureAwait(false);
@@ -3218,27 +3641,50 @@ namespace Mahjong.TableRuntime
                 for (int seat = 0; seat < 4; seat++)
                 {
                     DecisionTiming? timing = _decisionClock.Timing(seat);
-                    if (timing == null ||
-                        !string.Equals(timing.RoundId, _round.RoundId, StringComparison.Ordinal) ||
-                        now < timing.DeadlineMillis)
+                    if (timing != null)
                     {
+                        if (!string.Equals(timing.RoundId, _round.RoundId, StringComparison.Ordinal) ||
+                            now < timing.DeadlineMillis)
+                        {
+                            continue;
+                        }
+
+                        PendingDecision? pending = pendingBySeat[seat];
+                        LegalActionOption? fallback = pending == null ? null : TimeoutPolicy.Choose(pending);
+                        planned.Add(new PlannedTickEntry(
+                            TickEntryKind.Timeout,
+                            seat,
+                            timing.DecisionId,
+                            fallback,
+                            fallback == null ? TickRejectionCode.NoDefaultAction : TickRejectionCode.None,
+                            fallback == null
+                                ? "No legal timeout default; the decision remains due."
+                                : "Authoritative deadline reached; timeout action planned.",
+                            timing));
+                        expiredSeats[seat] = true;
+                        consumedSeats[seat] = true;
                         continue;
                     }
 
-                    PendingDecision? pending = pendingBySeat[seat];
-                    LegalActionOption? fallback = pending == null ? null : TimeoutPolicy.Choose(pending);
-                    planned.Add(new PlannedTickEntry(
-                        TickEntryKind.Timeout,
-                        seat,
-                        timing.DecisionId,
-                        fallback,
-                        fallback == null ? TickRejectionCode.NoDefaultAction : TickRejectionCode.None,
-                        fallback == null
-                            ? "No legal timeout default; the decision remains due."
-                            : "Authoritative deadline reached; timeout action planned.",
-                        timing));
-                    expiredSeats[seat] = true;
-                    consumedSeats[seat] = true;
+                    if (_cheat != null &&
+                        _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                        HasActiveCheatOffer(seat))
+                    {
+                        long? offerDeadline = _decisionClock.TurnContinuationDeadlineMillis(seat, _round.RoundId);
+                        if (offerDeadline.HasValue && now >= offerDeadline.Value)
+                        {
+                            planned.Add(new PlannedTickEntry(
+                                TickEntryKind.Timeout,
+                                seat,
+                                string.Empty,
+                                null,
+                                TickRejectionCode.None,
+                                "Authoritative offer deadline reached; forced tsumogiri planned.",
+                                null));
+                            expiredSeats[seat] = true;
+                            consumedSeats[seat] = true;
+                        }
+                    }
                 }
             }
 
@@ -3454,7 +3900,8 @@ namespace Mahjong.TableRuntime
         {
             None = 0,
             Complete = 1,
-            Expire = 2
+            Expire = 2,
+            SuspendInTurn = 3
         }
 
         private async ValueTask<TableOperationResult> ApplyInternalCommandAsync(
@@ -3619,6 +4066,97 @@ namespace Mahjong.TableRuntime
                 }
             }
 
+            if (_cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                HasActiveCheatOffer(command.Seat))
+            {
+                return TableOperationResult.Rejected(
+                    _stateVersion,
+                    TableRuntimeReasonCode.FromCheat(
+                        RoundCheatErrorCode.CheatRejected,
+                        Mahjong.Domain.Cheat.CheatErrorCode.OtherOfferPending),
+                    "Resolve the pending cheat offer before submitting another turn action.");
+            }
+
+            if (_cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                _cheatEconomy != null &&
+                _sleeveConfig != null)
+            {
+                TimingConsumption internalTiming =
+                    timingConsumption != TimingConsumption.Expire &&
+                    _round.Window == null &&
+                    (command.Action == RoundActionKind.DrawTile ||
+                     command.Action == RoundActionKind.DeclareClosedKan ||
+                     command.Action == RoundActionKind.DeclareAddedKan)
+                        ? TimingConsumption.SuspendInTurn
+                        : timingConsumption;
+
+                RoundPreparation runtimePrepared;
+                try
+                {
+                    runtimePrepared = _round.Prepare(command, CheatProtectionPredicate());
+                }
+                catch (Exception exception)
+                {
+                    return TableOperationResult.Failed(
+                        _stateVersion,
+                        TableRuntimeReasonCode.InternalError,
+                        exception.GetType().Name + ": " + exception.Message);
+                }
+
+                if (!runtimePrepared.IsReady)
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.FromDomain(runtimePrepared.Error!.Code),
+                        runtimePrepared.Error.Message);
+                }
+
+                RoundChange prepChange = runtimePrepared.Change!;
+                CheatTurnContext preContext = BuildCheatContext(now);
+                RoundCheatPreparation? postEval = RoundCheatTransition.EvaluatePostRoundTransition(
+                    _round,
+                    prepChange,
+                    _cheat,
+                    command,
+                    preContext,
+                    _cheatEconomy,
+                    _sleeveConfig);
+                if (postEval != null && postEval.IsReady)
+                {
+                    return await CommitCheatAndInstallAsync(
+                        postEval.Change!,
+                        roundEnvelope: null,
+                        cheatEnvelope: null,
+                        command,
+                        cheatCommand: null,
+                        systemJournal: null,
+                        preContext,
+                        pending,
+                        timingDecision,
+                        now,
+                        internalTiming).ConfigureAwait(false);
+                }
+
+                RoundTransition runtimeTransition = _round.Install(prepChange);
+                TableOperationResult? runtimeError = ValidateTransition(runtimeTransition);
+                if (runtimeError != null)
+                {
+                    return runtimeError;
+                }
+
+                return await CommitAndInstallAsync(
+                    runtimeTransition,
+                    requestId,
+                    pending,
+                    timingDecision,
+                    now,
+                    null,
+                    command,
+                    internalTiming).ConfigureAwait(false);
+            }
+
             RoundTransition transition;
             try
             {
@@ -3738,7 +4276,9 @@ namespace Mahjong.TableRuntime
 
                 bool closed = timingConsumption == TimingConsumption.Expire
                     ? candidateClock.Expire(pending.Key, timing.Generation, now)
-                    : candidateClock.Complete(pending.Key, now);
+                    : timingConsumption == TimingConsumption.SuspendInTurn
+                        ? candidateClock.SuspendInTurn(pending.Key, now)
+                        : candidateClock.Complete(pending.Key, now);
                 if (!closed)
                 {
                     return TableOperationResult.Failed(
@@ -3757,6 +4297,7 @@ namespace Mahjong.TableRuntime
                 nonDurablePending,
                 candidateClock,
                 now);
+            ApplyRuntimeArmingClockAnchor(candidateClock, nextCheat ?? _cheat, nextState, now);
 
             if (_durable != null)
             {
@@ -3840,6 +4381,7 @@ namespace Mahjong.TableRuntime
             }
 
             _stateVersion = commandVersion;
+            _armingSafeMinStateVersion = commandVersion;
             _lastEventSeq = lastEventSeq;
             _decisionClock = candidateClock;
             _pending.Clear();
@@ -3972,7 +4514,9 @@ namespace Mahjong.TableRuntime
 
                 bool closed = timingConsumption == TimingConsumption.Expire
                     ? candidateClock.Expire(pending.Key, timing.Generation, now)
-                    : candidateClock.Complete(pending.Key, now);
+                    : timingConsumption == TimingConsumption.SuspendInTurn
+                        ? candidateClock.SuspendInTurn(pending.Key, now)
+                        : candidateClock.Complete(pending.Key, now);
                 if (!closed)
                 {
                     return TableOperationResult.Failed(
@@ -3991,6 +4535,7 @@ namespace Mahjong.TableRuntime
                 pendingAfter,
                 candidateClock,
                 now);
+            ApplyRuntimeArmingClockAnchor(candidateClock, nextCheat ?? _cheat, nextState, now);
 
             long nextTimingVersion = checked(_timingVersion + 1L);
             TableTimingCheckpoint timingSnapshot = TableCheckpointFactory.CaptureTiming(
@@ -4130,6 +4675,7 @@ namespace Mahjong.TableRuntime
             }
 
             _stateVersion = commandVersion;
+            _armingSafeMinStateVersion = commandVersion;
             _lastEventSeq = lastEventSeq;
             _decisionClock = candidateClock;
             _timingVersion = nextTimingVersion;
@@ -4149,6 +4695,34 @@ namespace Mahjong.TableRuntime
             TableSnapshot snapshot = BuildSnapshot();
             Publish(new TablePublication(TablePublicationKind.Applied, snapshot, records, durableCommandReceipt));
             return TableOperationResult.Accepted(durableCommandReceipt, records, durableReceipt);
+        }
+
+        private static void ApplyRuntimeArmingClockAnchor(
+            DecisionClock clock,
+            CheatState? cheat,
+            RoundStateMachine nextState,
+            long now)
+        {
+            if (nextState.IsFinished || nextState.IsFourKansPending || nextState.IsFourWindsPending)
+            {
+                clock.ClearTimings();
+                return;
+            }
+
+            if (cheat?.LifecycleMode != CheatLifecycleMode.RuntimeArming)
+            {
+                return;
+            }
+
+            for (int seat = 0; seat < 4; seat++)
+            {
+                bool hasOffer = cheat.SleeveBloom.ImmediateOffer?.Seat == seat ||
+                                cheat.BeamSwap.Offer?.Seat == seat;
+                if (hasOffer && clock.Timing(seat) == null)
+                {
+                    clock.AnchorTurnStart(nextState.RoundId, seat, now);
+                }
+            }
         }
 
         private async ValueTask<TableOperationResult> CommitCheatAndInstallAsync(
@@ -4237,7 +4811,9 @@ namespace Mahjong.TableRuntime
 
                 if (!(timingConsumption == TimingConsumption.Expire
                         ? cheatClock.Expire(pending.Key, timing.Generation, now)
-                        : cheatClock.Complete(pending.Key, now)))
+                        : timingConsumption == TimingConsumption.SuspendInTurn
+                            ? cheatClock.SuspendInTurn(pending.Key, now)
+                            : cheatClock.Complete(pending.Key, now)))
                 {
                     return TableOperationResult.Failed(
                         evaluated,
@@ -4247,6 +4823,14 @@ namespace Mahjong.TableRuntime
 
                 cheatConsumedSeat = pending.Key.Seat;
             }
+            else if (change.Accepted &&
+                     pending == null &&
+                     timingConsumption == TimingConsumption.Expire &&
+                     systemJournal != null &&
+                     systemJournal.Seat >= 0)
+            {
+                cheatClock.ExpireTurnContinuation(_round.RoundId, systemJournal.Seat, now);
+            }
 
             List<PendingDecision> cheatPendingAfter = CopyPendingExcept(cheatConsumedSeat);
             cheatPendingAfter = TableResponseDecisionReconciliation.FilterAfterTransition(
@@ -4255,6 +4839,7 @@ namespace Mahjong.TableRuntime
                 cheatPendingAfter,
                 cheatClock,
                 now);
+            ApplyRuntimeArmingClockAnchor(cheatClock, change.CheatState, nextState, now);
 
             if (_durable == null)
             {
@@ -4300,7 +4885,8 @@ namespace Mahjong.TableRuntime
                     records,
                     cheatClock,
                     cheatPendingAfter,
-                    receipt);
+                    receipt,
+                    isPureArming: cheatCommand != null && cheatCommand.Action == RoundCheatAction.ArmDrawCheat);
                 InstallFuriten(candidateFuriten);
                 TableOperationResult result = change.Accepted
                     ? TableOperationResult.Accepted(receipt, records)
@@ -4393,10 +4979,17 @@ namespace Mahjong.TableRuntime
                         ReceiptExpiry(createdUtc, durable));
                 }
             }
+            else if (systemJournal != null)
+            {
+                commandPayload = TableCheatSystemCodec.Encode(systemJournal);
+                journalSchema = 3;
+                digest = TablePayloadSha256.Compute(commandPayload);
+            }
             else
             {
-                commandPayload = TableCheatSystemCodec.Encode(systemJournal!);
-                journalSchema = 3;
+                api = "INTERNAL_ACTION";
+                commandPayload = RoundCommandCodec.Encode(roundCommand!);
+                journalSchema = RoundCommandCodec.FormatVersion;
                 digest = TablePayloadSha256.Compute(commandPayload);
             }
 
@@ -4545,6 +5138,11 @@ namespace Mahjong.TableRuntime
             InstallFuriten(candidateFuriten);
             _cheat = change.CheatState;
             _stateVersion = commandVersion;
+            if (cheatCommand == null || cheatCommand.Action != RoundCheatAction.ArmDrawCheat)
+            {
+                _armingSafeMinStateVersion = commandVersion;
+            }
+
             _lastEventSeq = lastEventSeq;
             _decisionClock = cheatClock;
             _timingVersion = nextTimingVersion;
@@ -4576,11 +5174,17 @@ namespace Mahjong.TableRuntime
             IReadOnlyList<TableEventRecord> records,
             DecisionClock decisionClock,
             IReadOnlyList<PendingDecision> pendingAfter,
-            TableCommandReceipt receipt)
+            TableCommandReceipt receipt,
+            bool isPureArming = false)
         {
             _round = nextState;
             _cheat = nextCheat;
             _stateVersion = commandVersion;
+            if (!isPureArming)
+            {
+                _armingSafeMinStateVersion = commandVersion;
+            }
+
             _lastEventSeq = lastEventSeq;
             _decisionClock = decisionClock;
             _pending.Clear();
@@ -4868,7 +5472,8 @@ namespace Mahjong.TableRuntime
             IReadOnlyList<TableEventRecord>? extraEvents,
             long now,
             ulong utcNow,
-            TableFuritenSnapshot? furiten = null)
+            TableFuritenSnapshot? furiten = null,
+            CheatState? cheatOverride = null)
         {
             if (_durable == null ||
                 (_durable.ProjectionFactsProvider == null && _projectionContextSource == null))
@@ -4908,9 +5513,10 @@ namespace Mahjong.TableRuntime
                     "Projection facts are missing or do not match the committed round/state.");
             }
 
-            if (_cheat != null)
+            CheatState? effectiveCheat = cheatOverride ?? _cheat;
+            if (effectiveCheat != null)
             {
-                facts = OverlayCheat(facts, _cheat);
+                facts = OverlayCheat(facts, effectiveCheat);
             }
 
             IReadOnlyList<TableProjectionEventFact> mergedFacts = MergeCheatFacts(facts.EventFacts, events);
@@ -5052,7 +5658,8 @@ namespace Mahjong.TableRuntime
                 extraHistory,
                 now,
                 utcNow,
-                furitenOverride);
+                furitenOverride,
+                cheatOverride);
             byte[]? factsPayload = projectionFacts == null
                 ? null
                 : TableProjectionFactsCodec.Encode(projectionFacts);
@@ -5722,6 +6329,29 @@ namespace Mahjong.TableRuntime
                 }
             }
 
+            if (baseline.Timing.TurnContinuationBaseMillis != null &&
+                baseline.Timing.TurnContinuationBaseMillis.Count == 4)
+            {
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    long? contBase = baseline.Timing.TurnContinuationBaseMillis[seat];
+                    long contGrace = baseline.Timing.TurnContinuationGraceMillis?[seat] ?? 0L;
+                    bool contApplied = baseline.Timing.TurnContinuationGraceApplied?[seat] ?? false;
+                    string? contRound = baseline.Timing.TurnContinuationRoundIds?[seat];
+                    try
+                    {
+                        candidateClock.RestoreTurnContinuation(seat, contBase, contGrace, contApplied, contRound, anchoredAtMillis: now);
+                    }
+                    catch (ArgumentOutOfRangeException exception)
+                    {
+                        return TableOperationResult.Rejected(
+                            _stateVersion,
+                            TableRuntimeReasonCode.RecoveryTimingInvalid,
+                            "Seat " + seat + " turn continuation is invalid: " + exception.Message);
+                    }
+                }
+            }
+
             // Validate every raw recovered decision first. Filtering before this fence could let
             // a malformed decision (wrong roundId/epoch, duplicate seat, invalid timing) bypass
             // fail-closed recovery checks simply because it would later be considered stale.
@@ -5908,6 +6538,7 @@ namespace Mahjong.TableRuntime
             }
 
             _stateVersion = baseline.StateVersion;
+            _armingSafeMinStateVersion = baseline.StateVersion;
             _lastEventSeq = baseline.LastEventSeq;
             _ownerEpoch = baseline.OwnerEpoch;
             _control = candidateControl;
@@ -6522,6 +7153,20 @@ namespace Mahjong.TableRuntime
             ControlRegistrySnapshot next,
             TableControlEvent change)
         {
+            bool shouldDisarm =
+                (change.Kind == TableControlChangeKind.ExplicitTakeover ||
+                 change.Kind == TableControlChangeKind.GraceExpired) &&
+                _cheat != null &&
+                _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                _cheat.Arming.ArmedKind(change.Seat) != ArmedDrawCheatKind.None &&
+                !_round.IsFinished &&
+                _cheatEconomy != null &&
+                _sleeveConfig != null;
+
+            CheatState? clearedCheat = shouldDisarm
+                ? _cheat!.WithArming(_cheat.Arming.WithClearedSeat(change.Seat, CheatSkipReasons.TakeoverCleared))
+                : null;
+
             if (_durable != null)
             {
                 if (!TryReadClock(out long now, out _, out string clockFailure))
@@ -6540,7 +7185,8 @@ namespace Mahjong.TableRuntime
                         now,
                         next,
                         change.ControlVersion,
-                        change);
+                        change,
+                        cheatOverride: clearedCheat);
                 }
                 catch (Exception exception)
                 {
@@ -6558,9 +7204,31 @@ namespace Mahjong.TableRuntime
                     _round.RoundId,
                     change,
                     _durable.OwnerInstance);
-                TableDurableCommitResult commit = await _durable.Store
-                    .CommitControlAsync(durableRequest, checkpoint, CancellationToken.None)
-                    .ConfigureAwait(false);
+                TableDurableCommitResult commit;
+                try
+                {
+                    commit = await _durable.Store
+                        .CommitControlAsync(durableRequest, checkpoint, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException exception)
+                {
+                    return ControlFailed(TableRuntimeReasonCode.CommitCancelled, exception.Message);
+                }
+                catch (Exception exception)
+                {
+                    EnterFaulted(TableRuntimeReasonCode.ControlCommitFailed, exception.GetType().Name + ": " + exception.Message);
+                    return ControlFailed(
+                        TableRuntimeReasonCode.ControlCommitFailed,
+                        exception.GetType().Name + ": " + exception.Message);
+                }
+
+                if (commit == null)
+                {
+                    EnterFaulted(TableRuntimeReasonCode.CommitOutcomeUnknown, "The durable control commit returned no result.");
+                    return ControlFailed(TableRuntimeReasonCode.CommitOutcomeUnknown, "The durable control commit returned no result.");
+                }
+
                 switch (commit.Disposition)
                 {
                     case TableCommitDisposition.Committed:
@@ -6582,6 +7250,178 @@ namespace Mahjong.TableRuntime
                                 : commit.ReasonCode,
                             commit.Detail);
                 }
+
+                _control = ControlRegistry.Restore(next);
+                _controlVersion = change.ControlVersion;
+                if (clearedCheat != null)
+                {
+                    _cheat = clearedCheat;
+                }
+
+                UpdatePendingControlEpoch(change.Seat, change.NewEpoch);
+                TableControlSnapshot durableSnapshot = BuildControlSnapshot();
+                Publish(new TablePublication(
+                    TablePublicationKind.ControlChanged,
+                    BuildSnapshot(),
+                    null,
+                    null,
+                    durableSnapshot,
+                    new[] { change }));
+                return TableControlResult.Changed(durableSnapshot, change, _stateVersion);
+            }
+
+            StateVersion disarmVersion = default;
+            RoundStateMachine? disarmRound = null;
+            IReadOnlyList<TableEventRecord>? disarmRecords = null;
+            TableCommandReceipt? disarmReceipt = null;
+            TableCommitRequest? disarmCommitRequest = null;
+            if (shouldDisarm)
+            {
+                if (!TryReadClock(out long now, out _, out _))
+                {
+                    now = _lastMonotonicMillis;
+                }
+
+                var cheatCommand = new RoundCheatCommand(
+                    _round.RoundId,
+                    change.Seat,
+                    RoundCheatAction.ArmDrawCheat,
+                    "takeover-disarm-" + change.Seat + "-v" + _stateVersion.Value.ToString(CultureInfo.InvariantCulture),
+                    RoundCheatPayload.ArmDrawCheat(ArmedDrawCheatKind.None));
+                CheatTurnContext context = BuildCheatContext(now);
+                RoundCheatPreparation prep = RoundCheatTransition.Prepare(
+                    _round,
+                    _cheat,
+                    cheatCommand,
+                    context,
+                    _cheatEconomy!,
+                    _sleeveConfig!,
+                    protectOffTurnThird: true,
+                    requireArmConcurrencyFences: false);
+                if (!prep.IsReady || prep.Change == null)
+                {
+                    return ControlFailed(
+                        TableRuntimeReasonCode.ControlCommitFailed,
+                        "Takeover disarm preparation failed: " + prep.Message);
+                }
+
+                RoundTransition installed = _round.Install(prep.Change.RoundChange);
+                if (!installed.IsAccepted || installed.State == null)
+                {
+                    return ControlFailed(
+                        TableRuntimeReasonCode.ControlCommitFailed,
+                        "Takeover disarm round install rejected: " + installed.Error?.Message);
+                }
+
+                StateVersion evaluated = _stateVersion;
+                try
+                {
+                    disarmVersion = evaluated.Next();
+                }
+                catch (OverflowException exception)
+                {
+                    return ControlFailed(TableRuntimeReasonCode.InternalError, exception.Message);
+                }
+
+                EventSeq firstSeq = _lastEventSeq.Next();
+                disarmRound = installed.State;
+                clearedCheat = prep.Change.CheatState.WithArming(
+                    prep.Change.CheatState.Arming.WithClearedSeat(change.Seat, CheatSkipReasons.TakeoverCleared));
+                var disarmCheatEvents = new[]
+                {
+                    new RoundCheatEvent(
+                        CheatEvent.DrawCheatArmingChanged(
+                            change.Seat,
+                            ArmedDrawCheatKind.None,
+                            clearedCheat.Arming.ArmRevision(change.Seat),
+                            CheatSkipReasons.TakeoverCleared),
+                        offerId: null,
+                        keep: null,
+                        action: null,
+                        resultTile: null,
+                        handTile: null,
+                        targetSlot: null,
+                        context.TurnNumber)
+                };
+                disarmRecords = BuildCheatEventRecords(
+                    disarmVersion,
+                    firstSeq,
+                    installed.Events,
+                    disarmCheatEvents,
+                    disarmRound.SourceFingerprint);
+                EventSeq lastDisarmSeq = disarmRecords[disarmRecords.Count - 1].Seq;
+                disarmReceipt = TableCommandReceipt.Applied(
+                    evaluated,
+                    disarmVersion,
+                    lastDisarmSeq,
+                    new RequestId(cheatCommand.RequestId));
+                disarmCommitRequest = new TableCommitRequest(
+                    _options.RoomId,
+                    _ownerEpoch,
+                    evaluated,
+                    disarmVersion,
+                    lastDisarmSeq,
+                    disarmRound.SourceFingerprint,
+                    disarmRecords,
+                    disarmReceipt,
+                    rejectedWithState: false);
+            }
+
+            // Commit any Domain un-triggered disarm BEFORE advancing _controlCommitPort so a Domain
+            // commit failure cannot leave the control port at the next ControlVersion while the Actor rolls back.
+            if (disarmCommitRequest != null && disarmRound != null && clearedCheat != null && disarmRecords != null && disarmReceipt != null)
+            {
+                TableCommitResult disarmCommit;
+                try
+                {
+                    disarmCommit = await _commitPort
+                        .CommitAsync(disarmCommitRequest, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException exception)
+                {
+                    return ControlFailed(TableRuntimeReasonCode.ControlCommitCancelled, exception.Message);
+                }
+                catch (Exception exception)
+                {
+                    return ControlFailed(
+                        TableRuntimeReasonCode.ControlCommitFailed,
+                        exception.GetType().Name + ": " + exception.Message);
+                }
+
+                if (disarmCommit == null || !disarmCommit.IsCommitted)
+                {
+                    string reason = disarmCommit == null
+                        ? TableRuntimeReasonCode.ControlCommitFailed
+                        : disarmCommit.Status == TableCommitStatus.StaleOwner
+                            ? TableRuntimeReasonCode.StaleOwnerEpoch
+                            : disarmCommit.Status == TableCommitStatus.StaleState
+                                ? TableRuntimeReasonCode.StaleStateVersion
+                                : disarmCommit.Status == TableCommitStatus.Cancelled
+                                    ? TableRuntimeReasonCode.ControlCommitCancelled
+                                    : string.IsNullOrWhiteSpace(disarmCommit.ReasonCode)
+                                        ? TableRuntimeReasonCode.ControlCommitFailed
+                                        : disarmCommit.ReasonCode;
+                    return ControlFailed(reason, disarmCommit?.Detail ?? "Takeover disarm commit failed.");
+                }
+
+                // Domain disarm is committed on _commitPort; keep in-memory Domain/Cheat state synchronized.
+                _round = disarmRound;
+                _cheat = clearedCheat;
+                _stateVersion = disarmVersion;
+                _lastEventSeq = disarmRecords[disarmRecords.Count - 1].Seq;
+                AppendRecent(disarmRecords);
+                _commandBindings.Add(new TableCommandBinding(
+                    disarmVersion.Value,
+                    disarmRecords.Count,
+                    disarmRound.SourceFingerprint));
+                Publish(new TablePublication(
+                    TablePublicationKind.Applied,
+                    BuildSnapshot(),
+                    disarmRecords,
+                    disarmReceipt,
+                    null,
+                    null));
             }
 
             if (_controlCommitPort != null)
@@ -6627,6 +7467,7 @@ namespace Mahjong.TableRuntime
 
             _control = ControlRegistry.Restore(next);
             _controlVersion = change.ControlVersion;
+
             UpdatePendingControlEpoch(change.Seat, change.NewEpoch);
             TableControlSnapshot snapshot = BuildControlSnapshot();
             Publish(new TablePublication(
@@ -6726,12 +7567,22 @@ namespace Mahjong.TableRuntime
                 {
                     _aiObservationGenerations.Add(observation, new ObservationGeneration(_recoveryGeneration));
                 }
+                string? seatRequest = null;
+                string? seatRequestError = null;
+                if (_options.AiRequestSource != null)
+                {
+                    try { seatRequest = _options.AiRequestSource.Capture(_round, observation); }
+                    catch (TableAiRequestCaptureException exception) { seatRequestError = exception.Reason; }
+                    catch (Exception) { seatRequestError = "CAPTURE_FAILED"; }
+                }
                 return new TableAiObservationResult(
                     TableAiObservationStatus.Captured,
                     string.Empty,
                     string.Empty,
                     true,
-                    observation);
+                    observation,
+                    seatRequest,
+                    seatRequestError);
             }
             catch (Exception exception)
             {
@@ -6821,6 +7672,9 @@ namespace Mahjong.TableRuntime
 
             var plans = new List<TableAiCheatPlan>();
             bool offerChoice = false;
+            DecisionId? activeDecisionId = _pending.TryGetValue(seat, out PendingDecision? openPending)
+                ? new DecisionId(openPending.Key.DecisionId)
+                : (DecisionId?)null;
             CheatState cheat = _cheat;
             SleeveBloomOffer? immediate = cheat.SleeveBloom.ImmediateOffer;
             if (immediate != null && immediate.Seat == seat)
@@ -6836,7 +7690,8 @@ namespace Mahjong.TableRuntime
                     true,
                     RoundCheatAction.SubmitSleeveBloomChoice,
                     RoundCheatPayload.SleeveBloomChoice(immediate.OfferId, SleeveBloomKeep.First),
-                    controlEpochForOffer));
+                    controlEpochForOffer,
+                    activeDecisionId));
                 plans.Add(AiCheatPlan(
                     seat,
                     "sleeve-second",
@@ -6846,7 +7701,22 @@ namespace Mahjong.TableRuntime
                     true,
                     RoundCheatAction.SubmitSleeveBloomChoice,
                     RoundCheatPayload.SleeveBloomChoice(immediate.OfferId, SleeveBloomKeep.Second),
-                    controlEpochForOffer));
+                    controlEpochForOffer,
+                    activeDecisionId));
+                if (immediate.ThirdTile.HasValue)
+                {
+                    plans.Add(AiCheatPlan(
+                        seat,
+                        "sleeve-third",
+                        "sleeve_bloom",
+                        0,
+                        false,
+                        true,
+                        RoundCheatAction.SubmitSleeveBloomChoice,
+                        RoundCheatPayload.SleeveBloomChoice(immediate.OfferId, SleeveBloomKeep.Third),
+                        controlEpochForOffer,
+                        activeDecisionId));
+                }
             }
             else
             {
@@ -6870,7 +7740,8 @@ namespace Mahjong.TableRuntime
                     true,
                     RoundCheatAction.SubmitBeamSwapChoice,
                     RoundCheatPayload.BeamSwapChoice(beam.OfferId, BeamSwapAction.KeepOriginal, null, null),
-                    controlEpochForOffer));
+                    controlEpochForOffer,
+                    activeDecisionId));
                 if (beam.EligibleHandTileIds.Count > 0)
                 {
                     TileId handTile = beam.EligibleHandTileIds[0];
@@ -6886,8 +7757,15 @@ namespace Mahjong.TableRuntime
                             false,
                             true,
                             RoundCheatAction.SubmitBeamSwapChoice,
-                            RoundCheatPayload.BeamSwapChoice(beam.OfferId, BeamSwapAction.Swap, handTile, candidate.Slot),
-                            controlEpochForOffer));
+                            RoundCheatPayload.BeamSwapChoice(
+                                beam.OfferId,
+                                BeamSwapAction.Swap,
+                                handTile,
+                                candidate.Slot,
+                                candidateIndex: i,
+                                candidateId: "cand-" + i.ToString(CultureInfo.InvariantCulture)),
+                            controlEpochForOffer,
+                            activeDecisionId));
                     }
                 }
             }
@@ -6923,7 +7801,7 @@ namespace Mahjong.TableRuntime
                     _cheatEconomy.TryGetCost(CheatEconomyConfig.TileMarkCostKey, out int markCost) &&
                     markCost == TileMarkGroup.Cost &&
                     points >= markCost &&
-                    cheat.TileMarks.GroupsForSeat(seat).Count < TileMarkGroup.MaxGroups)
+                    cheat.TileMarks.MarkedTilesForSeat(seat).Count < TileMarkGroup.MaxTiles)
                 {
                     var marked = new HashSet<int>();
                     IReadOnlyList<TileId> markedTiles = cheat.TileMarks.MarkedTilesForSeat(seat);
@@ -6932,11 +7810,12 @@ namespace Mahjong.TableRuntime
                         marked.Add(markedTiles[i].Value);
                     }
 
-                    if (marked.Count + TileMarkGroup.Size <= TileMarkGroup.MaxTiles)
+                    int required = cheat.TileMarks.RequiredTiles(seat);
+                    if (marked.Count + required <= TileMarkGroup.MaxTiles)
                     {
                         IReadOnlyList<TileId> hand = _round.Tiles.TilesInZone(TileZone.Hand, seat);
-                        var markTiles = new List<TileId>(TileMarkGroup.Size);
-                        for (int i = 0; i < hand.Count && markTiles.Count < TileMarkGroup.Size; i++)
+                        var markTiles = new List<TileId>(required);
+                        for (int i = 0; i < hand.Count && markTiles.Count < required; i++)
                         {
                             if (!marked.Contains(hand[i].Value))
                             {
@@ -6944,7 +7823,7 @@ namespace Mahjong.TableRuntime
                             }
                         }
 
-                        if (markTiles.Count == TileMarkGroup.Size)
+                        if (markTiles.Count == required)
                         {
                             plans.Add(AiCheatPlan(
                                 seat,
@@ -6960,59 +7839,101 @@ namespace Mahjong.TableRuntime
                     }
                 }
 
-                if (currentSeat &&
-                    !responseOpen &&
-                    _round.Phase == RoundPhase.CheatWindow &&
-                    drawnInHand &&
-                    drawKind != SleeveBloomDrawKind.DealExtra &&
-                    noSleeveOffer &&
-                    noBeamOffer &&
-                    !trickAlreadyUsed &&
-                    _cheatEconomy.TryGetCost(CheatEconomyConfig.SleeveBloomCostKey, out int bloomCost) &&
-                    bloomCost == 10 &&
-                    points >= bloomCost &&
-                    (drawKind != SleeveBloomDrawKind.Normal || _round.Tiles.WallRemaining > 0))
+                if (cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming)
                 {
-                    plans.Add(AiCheatPlan(
-                        seat,
-                        "sleeve-activate",
-                        "sleeve_bloom",
-                        bloomCost,
-                        false,
-                        false,
-                        RoundCheatAction.SubmitSleeveBloom,
-                        RoundCheatPayload.SleeveBloom(),
-                        _control.GetState(seat).ControlEpoch));
-                }
+                    if (cheat.Arming.ArmedKind(seat) == ArmedDrawCheatKind.None &&
+                        _round.Phase != RoundPhase.RoundEnd)
+                    {
+                        if (_cheatEconomy.TryGetCost(CheatEconomyConfig.SleeveBloomCostKey, out int bloomCost) &&
+                            bloomCost == 10 &&
+                            points >= bloomCost)
+                        {
+                            plans.Add(AiCheatPlan(
+                                seat,
+                                "arm-sleeve",
+                                "sleeve_bloom",
+                                bloomCost,
+                                false,
+                                false,
+                                RoundCheatAction.ArmDrawCheat,
+                                RoundCheatPayload.ArmDrawCheat(ArmedDrawCheatKind.SleeveBloom, cheat.Arming.ArmRevision(seat), cheat.Arming.NextDrawOrdinal(seat)),
+                                _control.GetState(seat).ControlEpoch));
+                        }
 
-                if (currentSeat &&
-                    !responseOpen &&
-                    _round.Phase == RoundPhase.CheatWindow &&
-                    !riichi &&
-                    drawnInHand &&
-                    drawKind != SleeveBloomDrawKind.DealExtra &&
-                    noSleeveOffer &&
-                    noBeamOffer &&
-                    !trickAlreadyUsed &&
-                    _cheatEconomy.TryGetCost(CheatEconomyConfig.BeamSwapCostKey, out int beamCost) &&
-                    beamCost == 10 &&
-                    points >= beamCost &&
-                    HasEligibleBeamHand(seat, drawn!.Value.Tile) &&
-                    (drawKind == SleeveBloomDrawKind.Normal
-                        ? _round.Tiles.WallRemaining > 0 && _round.Tiles.WallPointer < _round.Tiles.WallEndExclusive
-                        : _round.Tiles.RinshanPointer >= 1 && _round.Tiles.RinshanPointer <= 3 &&
-                          _round.Tiles.KanCount < 4))
+                        if (!riichi &&
+                            _cheatEconomy.TryGetCost(CheatEconomyConfig.BeamSwapCostKey, out int beamCost) &&
+                            beamCost == 10 &&
+                            points >= beamCost)
+                        {
+                            plans.Add(AiCheatPlan(
+                                seat,
+                                "arm-beam",
+                                "beam_swap",
+                                beamCost,
+                                false,
+                                false,
+                                RoundCheatAction.ArmDrawCheat,
+                                RoundCheatPayload.ArmDrawCheat(ArmedDrawCheatKind.BeamSwap, cheat.Arming.ArmRevision(seat), cheat.Arming.NextDrawOrdinal(seat)),
+                                _control.GetState(seat).ControlEpoch));
+                        }
+                    }
+                }
+                else
                 {
-                    plans.Add(AiCheatPlan(
-                        seat,
-                        "beam-activate",
-                        "beam_swap",
-                        beamCost,
-                        false,
-                        false,
-                        RoundCheatAction.SubmitBeamSwap,
-                        RoundCheatPayload.BeamSwap(),
-                        _control.GetState(seat).ControlEpoch));
+                    if (currentSeat &&
+                        !responseOpen &&
+                        _round.Phase == RoundPhase.CheatWindow &&
+                        drawnInHand &&
+                        drawKind != SleeveBloomDrawKind.DealExtra &&
+                        noSleeveOffer &&
+                        noBeamOffer &&
+                        !trickAlreadyUsed &&
+                        _cheatEconomy.TryGetCost(CheatEconomyConfig.SleeveBloomCostKey, out int bloomCost) &&
+                        bloomCost == 10 &&
+                        points >= bloomCost &&
+                        (drawKind != SleeveBloomDrawKind.Normal || _round.Tiles.WallRemaining > 0))
+                    {
+                        plans.Add(AiCheatPlan(
+                            seat,
+                            "sleeve-activate",
+                            "sleeve_bloom",
+                            bloomCost,
+                            false,
+                            false,
+                            RoundCheatAction.SubmitSleeveBloom,
+                            RoundCheatPayload.SleeveBloom(),
+                            _control.GetState(seat).ControlEpoch));
+                    }
+
+                    if (currentSeat &&
+                        !responseOpen &&
+                        _round.Phase == RoundPhase.CheatWindow &&
+                        !riichi &&
+                        drawnInHand &&
+                        drawKind != SleeveBloomDrawKind.DealExtra &&
+                        noSleeveOffer &&
+                        noBeamOffer &&
+                        !trickAlreadyUsed &&
+                        _cheatEconomy.TryGetCost(CheatEconomyConfig.BeamSwapCostKey, out int beamCost) &&
+                        beamCost == 10 &&
+                        points >= beamCost &&
+                        HasEligibleBeamHand(seat, drawn!.Value.Tile) &&
+                        (drawKind == SleeveBloomDrawKind.Normal
+                            ? _round.Tiles.WallRemaining > 0 && _round.Tiles.WallPointer < _round.Tiles.WallEndExclusive
+                            : _round.Tiles.RinshanPointer >= 1 && _round.Tiles.RinshanPointer <= 3 &&
+                              _round.Tiles.KanCount < 4))
+                    {
+                        plans.Add(AiCheatPlan(
+                            seat,
+                            "beam-activate",
+                            "beam_swap",
+                            beamCost,
+                            false,
+                            false,
+                            RoundCheatAction.SubmitBeamSwap,
+                            RoundCheatPayload.BeamSwap(),
+                            _control.GetState(seat).ControlEpoch));
+                    }
                 }
             }
 
@@ -7062,6 +7983,10 @@ namespace Mahjong.TableRuntime
             }
 
             RoundCheatCommand command = envelope.CheatCommand;
+            bool isOfferChoice = IsOfferChoice(command.Action);
+            bool requireDecisionMatch = command.Action != RoundCheatAction.ArmDrawCheat &&
+                                        (isOfferChoice || envelope.DecisionId.HasValue);
+            PendingDecision? pending;
             TableOperationResult? identityError = ValidateAuthorityIdentity(
                 command.RoundId,
                 command.Seat,
@@ -7071,15 +7996,22 @@ namespace Mahjong.TableRuntime
                 envelope.DecisionId,
                 envelope.RecoveryGeneration,
                 now,
-                out _);
+                out pending,
+                requireDecisionMatch);
             if (identityError != null)
             {
                 return identityError;
             }
 
+            TableOperationResult? offerDeadlineError = ValidateRuntimeArmingOfferDeadline(command.Seat, command, now);
+            if (offerDeadlineError != null)
+            {
+                return offerDeadlineError;
+            }
+
             if (!allowTakeoverPaidCheats &&
                 _control.GetState(command.Seat).Kind == SeatControllerKind.Takeover &&
-                IsPaidAiCheatAction(command.Action))
+                IsPaidAiCheatCommand(command))
             {
                 return TableOperationResult.Rejected(
                     _stateVersion,
@@ -7117,12 +8049,24 @@ namespace Mahjong.TableRuntime
 
             if (!preparation.IsReady)
             {
+                if (string.Equals(preparation.Message, "CHEAT_REPLAYED", StringComparison.Ordinal))
+                {
+                    return TableOperationResult.Rejected(
+                        _stateVersion,
+                        TableRuntimeReasonCode.CheatReplayed,
+                        "The cheat request was already applied; no version, charge or physical move was repeated.");
+                }
+
                 return TableOperationResult.Rejected(
                     _stateVersion,
                     TableRuntimeReasonCode.FromCheat(preparation.Error, preparation.CheatError),
                     preparation.Message);
             }
 
+            bool suspendTurnOnChoice = _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                                       isOfferChoice &&
+                                       pending != null &&
+                                       envelope.DecisionId.HasValue;
             return await CommitCheatAndInstallAsync(
                 preparation.Change!,
                 roundEnvelope: null,
@@ -7131,9 +8075,10 @@ namespace Mahjong.TableRuntime
                 command,
                 systemJournal: null,
                 context,
-                pending: null,
-                decisionId: null,
-                now).ConfigureAwait(false);
+                pending: suspendTurnOnChoice ? pending : null,
+                decisionId: suspendTurnOnChoice ? envelope.DecisionId : null,
+                now,
+                suspendTurnOnChoice ? TimingConsumption.SuspendInTurn : TimingConsumption.Complete).ConfigureAwait(false);
         }
 
         private TableAiCheatPlan AiCheatPlan(
@@ -7145,7 +8090,8 @@ namespace Mahjong.TableRuntime
             bool offerChoice,
             RoundCheatAction action,
             RoundCheatPayload payload,
-            long controlEpoch)
+            long controlEpoch,
+            DecisionId? decisionId = null)
         {
             string requestId = AiRequestId(seat, optionId);
             var command = new RoundCheatCommand(_round.RoundId, seat, action, requestId, payload);
@@ -7155,6 +8101,7 @@ namespace Mahjong.TableRuntime
                 _stateVersion,
                 _ownerEpoch,
                 new ControlEpoch(unchecked((ulong)controlEpoch)),
+                decisionId: decisionId,
                 recoveryGeneration: _recoveryGeneration,
                 scopeId: new RequestScopeId("system"),
                 api: AiCheatApi,
@@ -7850,6 +8797,8 @@ namespace Mahjong.TableRuntime
         {
             switch (action.Kind)
             {
+                case LegalActionKind.Draw:
+                    return RoundCommand.Draw(_round.RoundId, action.Seat);
                 case LegalActionKind.Pass:
                     return RoundCommand.Pass(_round.RoundId, action.Seat);
                 case LegalActionKind.Discard:
@@ -8877,6 +9826,17 @@ namespace Mahjong.TableRuntime
                     remaining = Math.Max(0L, timing.DeadlineMillis - now);
                     decisionSeat = seat;
                 }
+                else if (_cheat != null &&
+                         _cheat.LifecycleMode == CheatLifecycleMode.RuntimeArming &&
+                         HasActiveCheatOffer(seat))
+                {
+                    long? offerDeadline = _decisionClock.TurnContinuationDeadlineMillis(seat, _round.RoundId);
+                    if (offerDeadline.HasValue)
+                    {
+                        remaining = Math.Max(0L, offerDeadline.Value - now);
+                        decisionSeat = seat;
+                    }
+                }
 
                 clocks.Add(new ClockView(utc, remaining, _decisionClock.RemainingReserve(seat), decisionSeat));
             }
@@ -8953,6 +9913,8 @@ namespace Mahjong.TableRuntime
         {
             switch (kind)
             {
+                case LegalActionKind.Draw:
+                    return ProtocolActionType.DrawTile;
                 case LegalActionKind.Pass:
                     return ProtocolActionType.Pass;
                 case LegalActionKind.Discard:
@@ -9058,7 +10020,14 @@ namespace Mahjong.TableRuntime
                 data.PrivateFacts,
                 capture.Decisions,
                 capture.EventInputs,
-                data.Session);
+                data.Session)
+            {
+                HideOffTurnSleeveWindow = _round.Spec.ConfirmSeatZeroDraw,
+                HideImmediateSleeveOffer = !identity.Audience.IsSpectator &&
+                    GetAutomaticRiichiSleeveChoiceForHost(identity.Audience.Seat).HasValue,
+                RevealMarkedTileLocations = !identity.Audience.IsSpectator && _options.RevealMarkedTileLocations,
+                RevealLocalWallPositions = !identity.Audience.IsSpectator && _options.RevealLocalWallPositions
+            };
 
             IReadOnlyList<TableProjectedEvent> events = committedEvents == null
                 ? Array.Empty<TableProjectedEvent>()
@@ -9156,7 +10125,9 @@ namespace Mahjong.TableRuntime
                             capture.MonotonicMillis,
                             currentBootId: _durable?.BootId ?? string.Empty),
                         typedSettlement,
-                        data.ConcealedMeldFacts);
+                        data.ConcealedMeldFacts,
+                        _options.RevealMarkedTileLocations,
+                        _options.RevealLocalWallPositions);
                     contract = new TableStreamContractFrame(
                         identity.SessionId,
                         _options.RoomId,

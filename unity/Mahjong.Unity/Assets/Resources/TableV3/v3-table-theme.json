@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "feltResource": "Prototype/Table/mahjong-table-felt-inset",
+  "tileFacesFolder": "TileFaces",
+  "facePreset": 0,
+  "edgePreset": 0,
+  "backPreset": 0,
+  "meldDepth": 230,
+  "riverDepth": 200,
+  "perspective": true,
+  "faceColorsHex": ["FFFDF6", "D4EEE9", "213242"],
+  "edgeColorsHex": ["BAAA91", "5CA88E", "DCA34F"],
+  "backColorsHex": ["E49A32", "126455", "283E81"]
+}

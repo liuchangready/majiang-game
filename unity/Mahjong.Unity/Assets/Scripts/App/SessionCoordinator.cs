@@ -45,7 +45,7 @@ namespace Mahjong.Unity.App
             new ShutdownResult(ShutdownOutcome.AlreadyIncomplete, quarantined, false, prior);
     }
 
-    public sealed class SessionCoordinator : ISessionView, ISessionViewLifecycleFence, ITableCommandSink
+    public sealed class SessionCoordinator : ISessionView, ISessionViewLifecycleFence, ITableCommandSink, ILocalWallPositionRefresh
     {
         private readonly IGameSession? _session;
         private readonly TableSessionOperationQueue? _operationQueue;
@@ -70,6 +70,9 @@ namespace Mahjong.Unity.App
         private Task<ShutdownResult>? _shutdownTask;
         private ShutdownResult? _terminal;
         private bool _quarantined;
+        private bool _shutdownRequested;
+        private int _activeSubmissions;
+        private TaskCompletionSource<bool>? _submissionsDrained;
 
         public event EventHandler<SessionViewState>? Changed;
         public event EventHandler<TableReceiptResolvedEventArgs>? ReceiptResolved;
@@ -99,6 +102,14 @@ namespace Mahjong.Unity.App
         }
 
         public long Generation => _currentGeneration;
+        public bool IsInitialOpeningConnection => !_shutdownRequested && !_quarantined &&
+            _channel is Mahjong.LocalHost.ILocalFreshOpeningSource source && source.IsInitialOpeningConnection;
+
+        public bool TryConsumeFreshOpening(out ulong version, out ulong sequence)
+        {
+            version = 0; sequence = 0;
+            return _channel is Mahjong.LocalHost.ILocalFreshOpeningSource source && source.TryConsumeFreshOpening(out version, out sequence);
+        }
 
         /// <summary>
         /// Highest snapshot acceptance sequence assigned before owner capture.
@@ -240,7 +251,8 @@ namespace Mahjong.Unity.App
                     e.IsFullBaseline,
                     e.Cursor,
                     batch,
-                    acceptedSequence);
+                    acceptedSequence,
+                    CaptureLocalWall(binding, player, _session?.State ?? TableConnectionState.Ready));
 
                 Publish(gen, viewState);
             }
@@ -286,7 +298,8 @@ namespace Mahjong.Unity.App
                     isFullBaseline,
                     cursor,
                     batch,
-                    acceptedSequence);
+                    acceptedSequence,
+                    CaptureLocalWall(binding, player, capture?.State ?? _operationQueue.State));
 
                 Publish(gen, viewState);
             }
@@ -351,6 +364,53 @@ namespace Mahjong.Unity.App
             }
 
             return true;
+        }
+
+        private LocalWallPositionView? CaptureLocalWall(TableSessionBinding? binding, PlayerSnapshot? player, TableConnectionState state)
+        {
+            if (!_config.localLiteMode || state != TableConnectionState.Ready || binding == null || binding.Role != ProtocolRole.Player || player?.PrivateView == null ||
+                player.Cursor == null || player.PrivateView.Control == null || player.PrivateView.Control.ControlledByComputer ||
+                player.PrivateView.Seat != binding.SeatId || !string.Equals(player.SessionId, binding.SessionId.Value, StringComparison.Ordinal) ||
+                _channel is not ILocalWallPositionSource source) return null;
+            return source.TryGetLocalWallPositions(player.SessionId, player.RoundId, binding.SeatId, binding.BindingEpoch.Value,
+                player.StateVersion, player.EventSeq, player.Cursor.StreamVersion, player.Cursor.ProjectionSeq, out var positions)
+                ? positions : null;
+        }
+
+        public void TryRefreshLocalWallPositions()
+        {
+            SessionViewState current;
+            long gen;
+            lock (_stateGate)
+            {
+                if (_terminal != null || _quarantined || _shutdownRequested) return;
+                current = _currentViewState;
+                gen = _currentGeneration;
+            }
+            if (current.State != TableConnectionState.Ready || current.LocalWallPositions != null ||
+                current.PlayerSnapshot?.PrivateView?.Cheat?.BeamSwap == null || current.AcceptanceSequence <= 0) return;
+            TableSessionBinding? binding = _operationQueue?.Binding ?? _session?.Binding;
+            LocalWallPositionView? positions = CaptureLocalWall(binding, current.PlayerSnapshot, current.State);
+            if (positions == null || binding == null) return;
+            var refreshed = new SessionViewState(gen, current.State, binding, current.PlayerSnapshot, current.PublicSnapshot,
+                current.RoomSnapshot, current.PendingCommands, current.LastError, false, current.Cursor,
+                TableVisibleEventBatch.Empty, current.AcceptanceSequence, positions);
+            if (!SessionAuthority.FromView(current).Matches(refreshed)) return;
+            lock (_stateGate)
+            {
+                if (_terminal != null || _quarantined || _shutdownRequested || gen != _currentGeneration ||
+                    !ReferenceEquals(current, _currentViewState) || Interlocked.Read(ref _acceptedSequence) != current.AcceptanceSequence) return;
+                _currentViewState = refreshed;
+            }
+            _dispatcher.Post(() =>
+            {
+                lock (_stateGate)
+                {
+                    if (_terminal != null || _quarantined || gen != _currentGeneration ||
+                        !ReferenceEquals(_currentViewState, refreshed) || Interlocked.Read(ref _acceptedSequence) != refreshed.AcceptanceSequence) return;
+                }
+                Changed?.Invoke(this, refreshed);
+            }, gen);
         }
 
         private void OnSessionReceiptResolved(object? sender, TableReceiptResolvedEventArgs e)
@@ -438,9 +498,9 @@ namespace Mahjong.Unity.App
             TableSessionOperationQueue? queue;
             lock (_stateGate)
             {
-                if (_terminal != null || _quarantined)
+                if (_terminal != null || _quarantined || _shutdownRequested)
                 {
-                    throw new InvalidOperationException($"SessionCoordinator is closed or quarantined (Outcome={_terminal?.Outcome}, Quarantined={_quarantined}).");
+                    throw new InvalidOperationException($"SessionCoordinator is closing, closed or quarantined (Outcome={_terminal?.Outcome}, Quarantined={_quarantined}).");
                 }
 
                 queue = _operationQueue;
@@ -448,10 +508,30 @@ namespace Mahjong.Unity.App
                 {
                     throw new InvalidOperationException("No active TableSessionOperationQueue to submit command.");
                 }
+                _activeSubmissions++;
+                if (_activeSubmissions == 1)
+                    _submissionsDrained = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             }
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _runCts.Token);
-            return await queue.SubmitAsync(command, linkedCts.Token).ConfigureAwait(false);
+            try
+            {
+                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _runCts.Token);
+                return await queue.SubmitAsync(command, linkedCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                TaskCompletionSource<bool>? drained = null;
+                lock (_stateGate)
+                {
+                    _activeSubmissions--;
+                    if (_activeSubmissions == 0)
+                    {
+                        drained = _submissionsDrained;
+                        _submissionsDrained = null;
+                    }
+                }
+                drained?.TrySetResult(true);
+            }
         }
 
         public Task<ShutdownResult> ShutdownAsync(string reason = "APP_QUIT")
@@ -468,6 +548,7 @@ namespace Mahjong.Unity.App
                     return _shutdownTask;
                 }
 
+                _shutdownRequested = true;
                 _shutdownTask = RunShutdownOnceAsync(reason);
                 return _shutdownTask;
             }
@@ -477,6 +558,98 @@ namespace Mahjong.Unity.App
         {
             try
             {
+                // One deadline governs accepted submissions and all same-scope
+                // reconciliation captures/queries. A timed out authority stays
+                // alive and quarantined; it is never reported cleanly closed.
+                if (_operationQueue != null)
+                {
+                    DateTime deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1, _config.closeTimeoutMs));
+                    Task? drainSubmissions;
+                    lock (_stateGate) drainSubmissions = _activeSubmissions == 0 ? null : _submissionsDrained?.Task;
+                    if (drainSubmissions != null && !await WaitUntilAsync(drainSubmissions, deadline).ConfigureAwait(false))
+                        return Quarantine(ShutdownResult.CloseTimeout());
+
+                    TableSessionQueueSnapshot? pending = await CaptureUntilAsync(deadline).ConfigureAwait(false);
+                    if (pending == null)
+                        return Quarantine(ShutdownResult.CloseTimeout());
+
+                    bool hasUnqueried = false;
+                    bool hasInFlight = false;
+                    foreach (PendingCommandSnapshot command in pending.PendingCommands)
+                    {
+                        hasUnqueried |= command.NeedsReconciliation && !command.QueryInFlight;
+                        hasInFlight |= command.QueryInFlight;
+                    }
+
+                    if (hasUnqueried)
+                    {
+                        // A transiently disconnected Client still needs its
+                        // unresolved commands captured. It cannot safely query
+                        // the old authority until Ready again, so retain that
+                        // authority and quarantine instead of treating the
+                        // non-Ready state as an empty queue.
+                        if (_operationQueue.State != TableConnectionState.Ready)
+                            return Quarantine(ShutdownResult.CloseFault());
+
+                        Task reconcile = _operationQueue.ReconcilePendingAsync(CancellationToken.None);
+                        if (!await WaitUntilAsync(reconcile, deadline).ConfigureAwait(false))
+                            return Quarantine(ShutdownResult.CloseTimeout());
+                        await reconcile.ConfigureAwait(false);
+                    }
+
+                    pending = await CaptureUntilAsync(deadline).ConfigureAwait(false);
+                    if (pending == null) return Quarantine(ShutdownResult.CloseTimeout());
+                    hasInFlight = false;
+                    bool unresolvedAfterQuery = false;
+                    foreach (PendingCommandSnapshot command in pending.PendingCommands)
+                    {
+                        hasInFlight |= command.QueryInFlight;
+                        unresolvedAfterQuery |= command.NeedsReconciliation;
+                    }
+                    if (!hasInFlight && unresolvedAfterQuery)
+                    {
+                        // Unknown is not proof of non-application. Preserve this
+                        // authority and its durable request evidence for recovery.
+                        return Quarantine(ShutdownResult.CloseFault());
+                    }
+
+                    while (hasInFlight)
+                    {
+                        if (!await WaitUntilAsync(Task.Delay(20), deadline).ConfigureAwait(false))
+                            return Quarantine(ShutdownResult.CloseTimeout());
+                        TableSessionQueueSnapshot? current = await CaptureUntilAsync(deadline).ConfigureAwait(false);
+                        if (current == null)
+                            return Quarantine(ShutdownResult.CloseTimeout());
+                        hasInFlight = false;
+                        bool unresolved = false;
+                        foreach (PendingCommandSnapshot command in current.PendingCommands)
+                        {
+                            hasInFlight |= command.QueryInFlight;
+                            unresolved |= command.NeedsReconciliation;
+                        }
+                        if (!hasInFlight && unresolved)
+                        {
+                            // Unknown is not proof of non-application. Preserve this
+                            // authority and its durable request evidence for recovery.
+                            return Quarantine(ShutdownResult.CloseFault());
+                        }
+                    }
+
+                    // Capture once more under the same deadline before allowing the
+                    // old writer to close, including if reconciliation settled fast.
+                    if (hasUnqueried || unresolvedAfterQuery)
+                    {
+                        TableSessionQueueSnapshot? final = await CaptureUntilAsync(deadline).ConfigureAwait(false);
+                        if (final == null)
+                            return Quarantine(ShutdownResult.CloseTimeout());
+                        foreach (PendingCommandSnapshot command in final.PendingCommands)
+                        {
+                            if (command.QueryInFlight) return Quarantine(ShutdownResult.CloseTimeout());
+                            if (command.NeedsReconciliation) return Quarantine(ShutdownResult.CloseFault());
+                        }
+                    }
+                }
+
                 _runCts.Cancel();
 
                 // Step 1: Pump barrier timeout & fault check
@@ -608,6 +781,41 @@ namespace Mahjong.Unity.App
                     return _terminal;
                 }
             }
+        }
+
+        private async Task<bool> WaitUntilAsync(Task task, DateTime deadline)
+        {
+            int remaining = (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds);
+            if (remaining <= 0) return task.IsCompleted;
+            return await Task.WhenAny(task, Task.Delay(remaining)).ConfigureAwait(false) == task;
+        }
+
+        private async Task<TableSessionQueueSnapshot?> CaptureUntilAsync(DateTime deadline)
+        {
+            Task<TableSessionQueueSnapshot?> capture = _captureProvider != null
+                ? _captureProvider()
+                : CaptureQueueAsync();
+            int remaining = (int)Math.Ceiling((deadline - DateTime.UtcNow).TotalMilliseconds);
+            if (remaining <= 0 || await Task.WhenAny(capture, Task.Delay(remaining)).ConfigureAwait(false) != capture)
+                return null;
+            return await capture.ConfigureAwait(false);
+        }
+
+        private async Task<TableSessionQueueSnapshot?> CaptureQueueAsync()
+        {
+            if (_operationQueue == null) return null;
+            return await _operationQueue.CaptureAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
+        private ShutdownResult Quarantine(ShutdownResult result)
+        {
+            lock (_stateGate)
+            {
+                _quarantined = true;
+                _terminal = result;
+                CleanupSubscriptions();
+            }
+            return result;
         }
 
         private void CleanupSubscriptions()

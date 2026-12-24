@@ -55,7 +55,10 @@ namespace Mahjong.Domain.Cheat
         ReservationMissing = 39,
         DeliveryNotPossible = 40,
         LedgerOverflow = 41,
-        GroupIdConflict = 42
+        GroupIdConflict = 42,
+        StaleArmRevision = 43,
+        TargetDrawAlreadyCommitted = 44,
+        UnsupportedLifecycleMode = 45
     }
 
     /// <summary>
@@ -128,14 +131,32 @@ namespace Mahjong.Domain.Cheat
     /// </summary>
     public sealed class CheatState
     {
-        public CheatState(CheatLedger ledger, TileMarkState tileMarks, SleeveBloomState sleeveBloom, BeamSwapState beamSwap)
+        public CheatState(
+            CheatLedger ledger,
+            TileMarkState tileMarks,
+            SleeveBloomState sleeveBloom,
+            BeamSwapState beamSwap,
+            string playerCharacterId = PlayerCharacterIds.Player,
+            int characterTraitsVersion = PlayerCharacterIds.CurrentTraitsVersion,
+            CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy,
+            DrawCheatArmingState? arming = null)
         {
             Ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
             TileMarks = tileMarks ?? throw new ArgumentNullException(nameof(tileMarks));
             SleeveBloom = sleeveBloom ?? throw new ArgumentNullException(nameof(sleeveBloom));
             BeamSwap = beamSwap ?? throw new ArgumentNullException(nameof(beamSwap));
-            Version = ledger.Version + tileMarks.Version + sleeveBloom.Version + beamSwap.Version;
-            Fingerprint = ComputeFingerprint(ledger, tileMarks, sleeveBloom, beamSwap);
+            if (!PlayerCharacterIds.IsSupported(playerCharacterId))
+                throw new ArgumentOutOfRangeException(nameof(playerCharacterId), playerCharacterId, "Unsupported player character ID.");
+            if (characterTraitsVersion != PlayerCharacterIds.CurrentTraitsVersion)
+                throw new ArgumentOutOfRangeException(nameof(characterTraitsVersion), characterTraitsVersion, "Unsupported character traits version.");
+            if (!Enum.IsDefined(typeof(CheatLifecycleMode), lifecycleMode))
+                throw new ArgumentOutOfRangeException(nameof(lifecycleMode), lifecycleMode, "Unsupported cheat lifecycle mode.");
+            PlayerCharacterId = playerCharacterId;
+            CharacterTraitsVersion = characterTraitsVersion;
+            LifecycleMode = lifecycleMode;
+            Arming = arming ?? DrawCheatArmingState.Empty;
+            Version = ledger.Version + tileMarks.Version + sleeveBloom.Version + beamSwap.Version + Arming.Version;
+            Fingerprint = ComputeFingerprint(ledger, tileMarks, sleeveBloom, beamSwap, playerCharacterId, characterTraitsVersion, lifecycleMode, Arming);
         }
 
         public CheatLedger Ledger { get; }
@@ -146,11 +167,22 @@ namespace Mahjong.Domain.Cheat
 
         public BeamSwapState BeamSwap { get; }
 
+        public string PlayerCharacterId { get; }
+
+        public int CharacterTraitsVersion { get; }
+
+        public CheatLifecycleMode LifecycleMode { get; }
+
+        public DrawCheatArmingState Arming { get; }
+
         public long Version { get; }
 
         public ulong Fingerprint { get; }
 
-        public static CheatState Initialize(CheatEconomyConfig economy)
+        public static CheatState Initialize(
+            CheatEconomyConfig economy,
+            string playerCharacterId = PlayerCharacterIds.Player,
+            CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy)
         {
             if (economy == null)
             {
@@ -161,20 +193,33 @@ namespace Mahjong.Domain.Cheat
                 CheatLedger.Initialize(economy),
                 new TileMarkState(),
                 new SleeveBloomState(),
-                new BeamSwapState());
+                new BeamSwapState(),
+                playerCharacterId,
+                PlayerCharacterIds.CurrentTraitsVersion,
+                lifecycleMode,
+                DrawCheatArmingState.Empty);
         }
 
         public CheatState WithLedger(CheatLedger ledger) =>
-            new CheatState(ledger, TileMarks, SleeveBloom, BeamSwap);
+            new CheatState(ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
 
         public CheatState WithTileMarks(TileMarkState tileMarks) =>
-            new CheatState(Ledger, tileMarks, SleeveBloom, BeamSwap);
+            new CheatState(Ledger, tileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
 
         public CheatState WithSleeveBloom(SleeveBloomState sleeveBloom) =>
-            new CheatState(Ledger, TileMarks, sleeveBloom, BeamSwap);
+            new CheatState(Ledger, TileMarks, sleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
 
         public CheatState WithBeamSwap(BeamSwapState beamSwap) =>
-            new CheatState(Ledger, TileMarks, SleeveBloom, beamSwap);
+            new CheatState(Ledger, TileMarks, SleeveBloom, beamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
+
+        public CheatState WithPlayerCharacter(string playerCharacterId, int traitsVersion = PlayerCharacterIds.CurrentTraitsVersion) =>
+            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, playerCharacterId, traitsVersion, LifecycleMode, Arming);
+
+        public CheatState WithLifecycleMode(CheatLifecycleMode lifecycleMode) =>
+            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, lifecycleMode, Arming);
+
+        public CheatState WithArming(DrawCheatArmingState arming) =>
+            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, arming);
 
         /// <summary>Seat-whitelisted private projection; other seats observe none of this.</summary>
         public CheatPrivateView ViewFor(int seat)
@@ -202,7 +247,14 @@ namespace Mahjong.Domain.Cheat
                 SleeveBloom.OffTurnOfferFor(seat),
                 SleeveBloom.ReservationFor(seat),
                 SleeveBloom.WindowIdFor(seat),
-                BeamSwap.Offer != null && BeamSwap.Offer.Seat == seat ? BeamSwap.Offer : null);
+                BeamSwap.Offer != null && BeamSwap.Offer.Seat == seat ? BeamSwap.Offer : null,
+                LifecycleMode,
+                Arming.ArmedKind(seat),
+                Arming.ArmRevision(seat),
+                Arming.DrawOrdinal(seat),
+                Arming.NextDrawOrdinal(seat),
+                Arming.TargetDrawOrdinal(seat),
+                Arming.SkipReason(seat));
         }
 
         public CheatPublicSnapshot PublicSnapshot => new CheatPublicSnapshot();
@@ -225,10 +277,34 @@ namespace Mahjong.Domain.Cheat
             CheatLedger ledger,
             TileMarkState tileMarks,
             SleeveBloomState sleeveBloom,
-            BeamSwapState beamSwap)
+            BeamSwapState beamSwap,
+            string playerCharacterId,
+            int characterTraitsVersion,
+            CheatLifecycleMode lifecycleMode,
+            DrawCheatArmingState arming)
         {
             ulong hash = FnvOffsetBasis;
             hash = MixByte(hash, (byte)'C');
+            if (playerCharacterId != PlayerCharacterIds.Player || characterTraitsVersion != PlayerCharacterIds.CurrentTraitsVersion)
+            {
+                hash = MixString(hash, playerCharacterId);
+                hash = MixValue(hash, (uint)characterTraitsVersion);
+            }
+            if (lifecycleMode != CheatLifecycleMode.Legacy || !arming.IsDefault)
+            {
+                hash = MixByte(hash, (byte)'A');
+                hash = MixValue(hash, (uint)lifecycleMode);
+                hash = MixValue(hash, (ulong)arming.Version);
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    hash = MixValue(hash, (uint)arming.ArmedKind(seat));
+                    hash = MixValue(hash, (ulong)arming.ArmRevision(seat));
+                    hash = MixValue(hash, (ulong)(uint)arming.DrawOrdinal(seat));
+                    hash = MixValue(hash, (ulong)(uint)arming.TargetDrawOrdinal(seat));
+                    hash = MixString(hash, arming.SkipReason(seat));
+                    hash = MixValue(hash, (ulong)(uint)arming.SkipDrawOrdinal(seat));
+                }
+            }
 
             hash = MixValue(hash, (ulong)ledger.Version);
             for (int i = 0; i < ledger.Balances.Count; i++)
@@ -248,6 +324,16 @@ namespace Mahjong.Domain.Cheat
             }
 
             hash = MixValue(hash, (ulong)tileMarks.Version);
+            // Preserve fingerprints of saves from before character selection.
+            if (tileMarks.SnailSeatMask != 0)
+                hash = MixValue(hash, (ulong)(uint)tileMarks.SnailSeatMask);
+            if (tileMarks.OwlSeatMask != 0)
+                hash = MixValue(hash, (ulong)(uint)tileMarks.OwlSeatMask << 16);
+            if (tileMarks.SkunkSeatMask != 0)
+            {
+                hash = MixValue(hash, (ulong)(uint)tileMarks.SkunkSeatMask << 8);
+                hash = MixValue(hash, tileMarks.SkunkSeed);
+            }
             hash = MixValue(hash, (ulong)(uint)tileMarks.DealtRoundOrdinal);
             // the dealt/settled round registry: the current round id is the last dealt entry
             hash = MixValue(hash, (ulong)(uint)tileMarks.DealtRoundIds.Count);
@@ -270,6 +356,7 @@ namespace Mahjong.Domain.Cheat
                 hash = MixValue(hash, (ulong)(uint)group.OwnerSeat);
                 hash = MixString(hash, group.CreatedRoundId);
                 hash = MixValue(hash, (ulong)(uint)group.CreatedRoundOrdinal);
+                if (group.ExtendedMask != 0) hash = MixValue(hash, (ulong)(uint)group.ExtendedMask);
                 for (int t = 0; t < group.TileIds.Count; t++)
                 {
                     hash = MixValue(hash, (ulong)(uint)group.TileIds[t].Value);
@@ -301,6 +388,11 @@ namespace Mahjong.Domain.Cheat
                 hash = MixString(hash, immediate.BootId);
                 hash = MixOfferTile(hash, immediate.FirstTile);
                 hash = MixOfferTile(hash, immediate.SecondTile);
+                if (immediate.ThirdTile.HasValue)
+                {
+                    hash = MixByte(hash, 1);
+                    hash = MixOfferTile(hash, immediate.ThirdTile.Value);
+                }
             }
 
             hash = MixValue(hash, (ulong)(uint)sleeveBloom.OffTurnOffers.Count);
@@ -318,6 +410,11 @@ namespace Mahjong.Domain.Cheat
                 hash = MixString(hash, offer.BootId);
                 hash = MixOfferTile(hash, offer.FirstTile);
                 hash = MixOfferTile(hash, offer.SecondTile);
+                if (offer.ThirdTile.HasValue)
+                {
+                    hash = MixByte(hash, 1);
+                    hash = MixOfferTile(hash, offer.ThirdTile.Value);
+                }
             }
 
             hash = MixValue(hash, (ulong)(uint)sleeveBloom.Reservations.Count);
@@ -413,7 +510,9 @@ namespace Mahjong.Domain.Cheat
         SleeveBloomOfferCleared = 3,
         BeamSwapResolved = 4,
         BeamSwapOfferCleared = 5,
-        SleeveBloomReservationDelivered = 6
+        SleeveBloomReservationDelivered = 6,
+        DrawCheatArmingChanged = 7,
+        DrawCheatSkipped = 8
     }
 
     public sealed class CheatEvent : IEquatable<CheatEvent>
@@ -486,6 +585,12 @@ namespace Mahjong.Domain.Cheat
 
         public static CheatEvent BeamSwapOfferCleared(int seat, string offerId, string reason) =>
             new CheatEvent(CheatEventKind.BeamSwapOfferCleared, seat, null, 0, -1, offerId, null, null, null, reason);
+
+        public static CheatEvent DrawCheatArmingChanged(int seat, ArmedDrawCheatKind kind, long armRevision, string? reason = null) =>
+            new CheatEvent(CheatEventKind.DrawCheatArmingChanged, seat, kind.ToString(), 0, -1, armRevision.ToString(CultureInfo.InvariantCulture), null, null, null, reason);
+
+        public static CheatEvent DrawCheatSkipped(int seat, ArmedDrawCheatKind kind, string reason, int drawOrdinal) =>
+            new CheatEvent(CheatEventKind.DrawCheatSkipped, seat, kind.ToString(), drawOrdinal, -1, null, null, null, null, reason);
 
         /// <summary>
         /// Rehydrates one already validated event from the durable checkpoint/journal. It is a

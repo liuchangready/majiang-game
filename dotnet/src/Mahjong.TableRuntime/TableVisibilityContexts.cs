@@ -374,6 +374,14 @@ namespace Mahjong.TableRuntime
 
         public TableProjectionPolicy Policy { get; }
 
+        internal bool HideOffTurnSleeveWindow { get; set; }
+
+        internal bool HideImmediateSleeveOffer { get; set; }
+
+        internal bool RevealMarkedTileLocations { get; set; }
+
+        internal bool RevealLocalWallPositions { get; set; }
+
         public IReadOnlyList<ClockView> Clocks => _clocks;
 
         public IReadOnlyList<TableSeatPublicFacts> PublicFacts => _publicFacts;

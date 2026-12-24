@@ -345,10 +345,14 @@ namespace Mahjong.Unity.Table
             {
                 throw Unavailable("CHOICE_NOT_AVAILABLE", "The second sleeve-bloom candidate is absent.");
             }
-
-            if (choice != SleeveBloomChoice.First && choice != SleeveBloomChoice.Second)
+            if (choice == SleeveBloomChoice.Third && !offer.ThirdTileId.HasValue)
             {
-                throw Unavailable("CHOICE_NOT_AVAILABLE", "The sleeve-bloom choice must be FIRST or SECOND.");
+                throw Unavailable("CHOICE_NOT_AVAILABLE", "The third sleeve-bloom candidate is absent.");
+            }
+
+            if (choice != SleeveBloomChoice.First && choice != SleeveBloomChoice.Second && choice != SleeveBloomChoice.Third)
+            {
+                throw Unavailable("CHOICE_NOT_AVAILABLE", "The sleeve-bloom choice is invalid.");
             }
 
             CommandKind kind = offTurn
@@ -484,25 +488,39 @@ namespace Mahjong.Unity.Table
                 throw Unavailable("STALE_ROUND", "The beam-swap offer belongs to another round.");
             }
 
+            if (offer.HasDeadline && offer.Countdown == null)
+            {
+                throw Unavailable("OFFER_EXPIRED", "The beam-swap deadline is unavailable.");
+            }
+
             if (offer.Countdown != null)
             {
                 RequireNotExpired(offer.Countdown, "OFFER_EXPIRED");
             }
 
             uint? targetSlot = null;
+            uint? candidateIndex = null;
+            uint? targetSlotKind = null;
             if (choice == BeamSwapChoice.Swap)
             {
-                if (!handTileId.HasValue || !Contains(offer.SelectableHandTileIds, handTileId.Value))
+                if (!handTileId.HasValue || !Contains(offer.SelectableHandTileIds, handTileId.Value) ||
+                    offer.DrawnTileId == handTileId || view.Own.DrawnTileId == handTileId ||
+                    !Contains(view.Own.ClosedTiles, handTileId.Value))
                 {
                     throw Unavailable("HAND_TILE_REQUIRED", "A selectable hand tile is required for a beam swap.");
                 }
 
-                if (target == null || !SameCandidate(offer, target))
+                if (target == null || !TryFindCandidateIndex(offer, target, out uint matchedIndex))
                 {
                     throw Unavailable("STALE_SLOT", "The selected beam-swap slot is not in the current confirmed offer.");
                 }
 
                 targetSlot = target.Slot;
+                candidateIndex = matchedIndex;
+                if (target.SlotKind != PlayerBeamSwapSlotKind.Unknown)
+                {
+                    targetSlotKind = (uint)target.SlotKind;
+                }
             }
             else if (choice != BeamSwapChoice.KeepOriginal)
             {
@@ -513,7 +531,10 @@ namespace Mahjong.Unity.Table
                 offer.OfferId,
                 choice,
                 choice == BeamSwapChoice.Swap ? handTileId : null,
-                choice == BeamSwapChoice.Swap ? targetSlot : null);
+                choice == BeamSwapChoice.Swap ? targetSlot : null,
+                choice == BeamSwapChoice.Swap ? candidateIndex : null,
+                choice == BeamSwapChoice.Swap ? targetSlotKind : null,
+                choice == BeamSwapChoice.Swap ? target?.CandidateId : null);
             ProtocolCommand command = CreateCommand(
                 CommandKind.SubmitBeamSwapChoice,
                 payload,
@@ -540,6 +561,69 @@ namespace Mahjong.Unity.Table
                 null,
                 null,
                 offer.OfferId,
+                null);
+        }
+
+        public TableCommandIntent CreateArmDrawCheat(
+            PlayerTableViewState view,
+            PlayerArmedDrawCheatKind kind,
+            TableCommandOwnerContext owner)
+        {
+            RequireSubmittable(view, owner);
+            PlayerCheatState cheat = view.Own!.Cheat
+                ?? throw Unavailable("CHEAT_UNAVAILABLE", "The confirmed private view has no cheat state.");
+
+            if (string.IsNullOrEmpty(view.Identity.RoundId))
+            {
+                throw Unavailable("ROUND_ID_REQUIRED", "The confirmed snapshot has no round id.");
+            }
+
+            if (view.Board.Phase == PlayerGamePhase.RoundEnd || view.Board.Phase == PlayerGamePhase.MatchEnd)
+            {
+                throw Unavailable("WRONG_PHASE", "Cannot arm draw cheat after round end.");
+            }
+
+            if (cheat.ImmediateSleeveBloom != null || cheat.OffTurnSleeveBloom != null || cheat.BeamSwap != null)
+            {
+                throw Unavailable("OFFER_ALREADY_OPEN", "Finish the active cheat offer before arming another.");
+            }
+
+            if (kind != PlayerArmedDrawCheatKind.None && cheat.CheatPoints < 10)
+            {
+                throw Unavailable("INSUFFICIENT_CHEAT_POINTS", "At least 10 cheat points are required to arm a draw cheat.");
+            }
+
+            if (kind == PlayerArmedDrawCheatKind.BeamSwap &&
+                view.Seat(view.Identity.Seat)?.Riichi == true)
+            {
+                throw Unavailable("RIICHI_LOCKED", "Beam swap cannot be armed after riichi.");
+            }
+
+            BusinessPayload payload = CommandPayloadFactory.ArmDrawCheat(
+                view.Identity.RoundId,
+                (uint)kind,
+                cheat.ArmRevision,
+                cheat.NextDrawOrdinal);
+            ProtocolCommand command = CreateCommand(
+                CommandKind.ArmDrawCheat,
+                payload,
+                view,
+                owner,
+                view.Identity.RoundId,
+                null,
+                null);
+
+            string variant = ((uint)kind).ToString(System.Globalization.CultureInfo.InvariantCulture) + "/"
+                + cheat.ArmRevision.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/"
+                + cheat.NextDrawOrdinal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return new TableCommandIntent(
+                CommandKind.ArmDrawCheat,
+                command,
+                Key(CommandKind.ArmDrawCheat, view, null, null, null, variant),
+                view.Identity.RoundId,
+                null,
+                null,
+                null,
                 null);
         }
 
@@ -748,12 +832,13 @@ namespace Mahjong.Unity.Table
 
         private static uint[] ValidateTileMarkSelection(PlayerTileMarkState mark, IReadOnlyList<uint> tileIds)
         {
-            if (tileIds == null || tileIds.Count != 3)
+            if (tileIds == null || tileIds.Count != mark.RequiredTiles)
             {
-                throw Unavailable("TILE_MARK_REQUIRES_THREE", "Tile mark requires exactly three distinct selected tiles.");
+                throw Unavailable(mark.RequiredTiles == 4 ? "TILE_MARK_REQUIRES_FOUR" : "TILE_MARK_REQUIRES_THREE",
+                    $"Tile mark requires exactly {mark.RequiredTiles} distinct selected tiles.");
             }
 
-            var result = new uint[3];
+            var result = new uint[mark.RequiredTiles];
             var seen = new HashSet<uint>();
             for (int i = 0; i < result.Length; i++)
             {
@@ -867,21 +952,33 @@ namespace Mahjong.Unity.Table
                    string.Equals(action.RoundId, decision.RoundId, StringComparison.Ordinal);
         }
 
-        private static bool SameCandidate(PlayerBeamSwapState offer, PlayerBeamSwapCandidateState candidate)
+        private static bool TryFindCandidateIndex(
+            PlayerBeamSwapState offer,
+            PlayerBeamSwapCandidateState candidate,
+            out uint index)
         {
             for (int i = 0; i < offer.Candidates.Count; i++)
             {
                 PlayerBeamSwapCandidateState current = offer.Candidates[i];
-                if (current.Slot == candidate.Slot &&
+                bool candidateIdMatch = string.Equals(current.CandidateId, candidate.CandidateId, StringComparison.Ordinal);
+                if (candidateIdMatch &&
+                    current.Slot == candidate.Slot &&
                     current.SlotIndex == candidate.SlotIndex &&
                     current.SlotKind == candidate.SlotKind &&
                     current.TileId == candidate.TileId)
                 {
+                    index = (uint)i;
                     return true;
                 }
             }
 
+            index = 0;
             return false;
+        }
+
+        private static bool SameCandidate(PlayerBeamSwapState offer, PlayerBeamSwapCandidateState candidate)
+        {
+            return TryFindCandidateIndex(offer, candidate, out _);
         }
 
         private static bool TilesEqual(IReadOnlyList<uint> left, IReadOnlyList<uint> right)

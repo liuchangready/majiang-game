@@ -379,8 +379,11 @@ namespace Mahjong.LocalHost.Tests
                 Directory.Delete(root, true);
             }
         }
-        [Fact]
-        public async Task TileMarksTrackTheSameCopiesThroughTwoMoreRoundsAndColdReopens()
+        [Theory]
+        [InlineData(0, 3, false)]
+        [InlineData(1, 4, false)]
+        [InlineData(0, 3, true)]
+        public async Task TileMarksTrackTheSameCopiesThroughColdReopens(int snailSeatMask, int groupSize, bool skunk)
         {
             await using var harness = new P41Harness();
             CancellationToken ct = TestContext.Current.CancellationToken;
@@ -391,41 +394,60 @@ namespace Mahjong.LocalHost.Tests
                 OwnerInstanceId = "owner-marks",
                 LeaseDuration = TimeSpan.FromMinutes(5),
                 Environment = harness.Options.Environment,
+                RevealMarkedTileLocations = true,
+                RevealLocalWallPositions = true,
                 Rules = new MatchRuleConfig(MatchLength.Tonpuusen, handsPerWind: 4, allowWestExtension: false)
             };
 
             uint[] ids = Array.Empty<uint>();
+            var durations = new Dictionary<uint, int>();
             for (int index = 0; index < 4; index++)
             {
+                options.SnailSeatMask = index == 0 ? snailSeatMask : 0;
+                options.SkunkSeatMask = skunk && index == 0 ? 1 : 0;
                 await using var match = await LocalMatchCoordinator.OpenAsync(options, ct);
                 LocalMatchRound round = await match.OpenRoundAsync(ct);
                 var played = await PlayRoundAsync(round, ct, async (session, token) =>
                 {
                     PlayerSnapshot snapshot = session.PlayerSnapshot!;
+                    Assert.Equal(groupSize, snapshot.PrivateView.Cheat.TileMark.RequiredTiles);
+                    Assert.Equal(skunk, snapshot.PrivateView.Cheat.TileMark.IsSkunk);
                     if (index == 0)
                     {
-                        ids = snapshot.PrivateView.ClosedTiles.Take(2).Append(snapshot.PrivateView.DrawnTileId).ToArray();
+                        ids = snapshot.PrivateView.ClosedTiles.Take(groupSize - 1).Append(snapshot.PrivateView.DrawnTileId).ToArray();
                         snapshot = await LocalHostCheatTests.SendCheatAsync(session, CommandKind.SubmitTileMark,
                             CommandPayloadFactory.SubmitTileMark(snapshot.RoundId, "local-direct", 0UL, ids),
                             "mark-start", token);
                         Assert.Equal(110, snapshot.PrivateView.Cheat.CheatPoints);
                     }
                     var marks = snapshot.PrivateView.Cheat.TileMark;
-                    if (index == 3)
+                    if (index == 0)
+                        foreach (var tile in Assert.Single(marks.Groups).Tiles)
+                        {
+                            Assert.True(tile.HasFutureRoundsRemaining);
+                            Assert.InRange(tile.FutureRoundsRemaining, 2, skunk ? 3 : 2);
+                            durations.Add(tile.TileId, tile.FutureRoundsRemaining);
+                        }
+                    var live = ids.Where(id => durations[id] >= index).OrderBy(x => x).ToArray();
+                    if (live.Length == 0)
                     {
-                        Assert.True(marks == null || marks.Groups.Count == 0);
+                        Assert.Empty(marks.Groups);
                         return;
                     }
-
-                    var group = Assert.Single(marks!.Groups);
-                    Assert.Equal(2 - index, group.FutureRoundsRemaining);
-                    Assert.Equal(ids.OrderBy(x => x), group.Tiles.Select(t => t.TileId).OrderBy(x => x));
-                    Assert.All(group.Tiles, tile => Assert.NotEmpty(tile.Area));
-                    Assert.DoesNotContain(marks.SelectableTileIds, id => ids.Contains(id));
+                    var group = Assert.Single(marks.Groups);
+                    Assert.Equal(live.Max(id => durations[id]) - index, group.FutureRoundsRemaining);
+                    Assert.Equal(live, group.Tiles.Select(t => t.TileId).OrderBy(x => x));
+                    Assert.All(group.Tiles, tile =>
+                    {
+                        Assert.NotEmpty(tile.Area);
+                        Assert.True(tile.HasFutureRoundsRemaining);
+                        Assert.Equal(durations[tile.TileId] - index, tile.FutureRoundsRemaining);
+                    });
+                    Assert.DoesNotContain(marks.SelectableTileIds, id => live.Contains(id));
                 });
                 if (index == 0)
                     Assert.Contains(played.Final.PrivateView.Cheat.TileMark.Groups[0].Tiles,
-                        tile => tile.TileId == ids[2] && (tile.Area == "DISCARD" || tile.Area == "MELD"));
+                        tile => tile.TileId == ids[groupSize - 1] && (tile.Area == "DISCARD" || tile.Area == "EXPOSED_MELD"));
                 await match.CompleteRoundAsync(ct);
                 await played.Session.CloseAsync("TEST_DONE", CancellationToken.None);
             }

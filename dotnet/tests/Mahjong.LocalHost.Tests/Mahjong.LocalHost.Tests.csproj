@@ -14,6 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\..\..\unity\Mahjong.Unity\Assets\Tests\PlayMode\V3ControlledCallFixtures.cs" Link="V3ControlledCallFixtures.cs" />
     <PackageReference Include="xunit.v3" Version="4.0.2" />
   </ItemGroup>
 

@@ -3397,7 +3397,7 @@ MonoBehaviour:
   m_OnCullStateChanged:
     m_PersistentCalls:
       m_Calls: []
-  m_text: "\u5DF2\u9009\u724C (0/3): \u65E0"
+  m_text: "\u5DF2\u9009\u724C (0/4): \u65E0"
   m_isRightToLeft: 0
   m_fontAsset: {fileID: 11400000, guid: 8826edec019df3342b6a7a18d6fbb501, type: 2}
   m_sharedMaterial: {fileID: -9080169630383484895, guid: 8826edec019df3342b6a7a18d6fbb501, type: 2}
@@ -10760,7 +10760,7 @@ RectTransform:
   m_AnchorMin: {x: 0.5, y: 0.5}
   m_AnchorMax: {x: 0.5, y: 0.5}
   m_AnchoredPosition: {x: 0, y: 0}
-  m_SizeDelta: {x: 450, y: 180}
+  m_SizeDelta: {x: 450, y: 240}
   m_Pivot: {x: 0.5, y: 0.5}
 --- !u!114 &732526559
 MonoBehaviour:
@@ -19450,7 +19450,7 @@ MonoBehaviour:
   m_OnCullStateChanged:
     m_PersistentCalls:
       m_Calls: []
-  m_text: "\u843D\u6C57\u7EDD\u6280 (\u9009\u62E93\u5F20\u724C\u8FDB\u884C\u6807\u8BB0)"
+  m_text: "\u843D\u6C57\u7EDD\u6280 (\u9009\u62E94\u5F20\u724C\u8FDB\u884C\u6807\u8BB0)"
   m_isRightToLeft: 0
   m_fontAsset: {fileID: 11400000, guid: 8826edec019df3342b6a7a18d6fbb501, type: 2}
   m_sharedMaterial: {fileID: -9080169630383484895, guid: 8826edec019df3342b6a7a18d6fbb501, type: 2}

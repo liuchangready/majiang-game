@@ -192,7 +192,7 @@ namespace Mahjong.Unity.Table
             IReadOnlyList<PlayerMeldState> ownMelds = PlayerTableCopy.Empty<PlayerMeldState>();
             if (privateAuthorized && player?.PrivateView != null && playerBinding)
             {
-                own = MapOwn(player.PrivateView, player.RoundId, observedAt, gaps, out ownMelds);
+                own = MapOwn(player.PrivateView, player.RoundId, observedAt, gaps, sessionView.LocalWallPositions, out ownMelds);
             }
 
             var seats = new List<PlayerSeatState>(PlayerSeatCount);
@@ -327,6 +327,7 @@ namespace Mahjong.Unity.Table
             string roundId,
             long now,
             List<string> gaps,
+            Mahjong.Contracts.LocalWallPositionView? localWallPositions,
             out IReadOnlyList<PlayerMeldState> ownerMelds)
         {
             ownerMelds = PlayerTableCopy.Empty<PlayerMeldState>();
@@ -441,9 +442,25 @@ namespace Mahjong.Unity.Table
                 decision,
                 advisory,
                 cheat,
-                control);
+                control,
+                MapLocalWallPositions(localWallPositions));
 
             return own;
+        }
+
+        private static PlayerLocalWallPositions? MapLocalWallPositions(Mahjong.Contracts.LocalWallPositionView? source)
+        {
+            if (source == null || source.Start > source.EndExclusive || source.EndExclusive > 122 ||
+                source.RinshanPointer > 4 || source.ReplacementCount > 4) return null;
+            uint previous = 0;
+            for (int i = 0; i < source.OccupiedSlots.Count; i++)
+            {
+                uint slot = source.OccupiedSlots[i];
+                if (slot < source.Start || slot >= source.EndExclusive || (i > 0 && slot <= previous)) return null;
+                previous = slot;
+            }
+            return new PlayerLocalWallPositions(source.Start, source.EndExclusive, source.OccupiedSlots,
+                source.RinshanPointer, source.ReplacementCount, source.DealtRoundOrdinal);
         }
 
         private static bool OwnTilesAreDisjoint(
@@ -508,7 +525,8 @@ namespace Mahjong.Unity.Table
                     for (int t = 0; t < group.Tiles.Count; t++)
                     {
                         MarkedTileView tile = group.Tiles[t];
-                        tiles.Add(new PlayerMarkedTileState(tile.TileId, tile.Area, tile.Seat, tile.RiverPosition));
+                        tiles.Add(new PlayerMarkedTileState(tile.TileId, tile.Area, tile.Seat, tile.RiverPosition,
+                            tile.HasFutureRoundsRemaining ? tile.FutureRoundsRemaining : group.FutureRoundsRemaining));
                     }
 
                     groups.Add(new PlayerTileMarkGroupState(
@@ -520,7 +538,8 @@ namespace Mahjong.Unity.Table
                         group.FutureRoundsRemaining));
                 }
 
-                tileMark = new PlayerTileMarkState(roundId, selectable, groups);
+                tileMark = new PlayerTileMarkState(roundId, selectable, groups,
+                    cheat.TileMark.RequiredTiles == 0 ? 3 : cheat.TileMark.RequiredTiles, cheat.TileMark.IsSkunk);
             }
 
             PlayerSleeveBloomState? immediate = cheat.SleeveBloom == null
@@ -549,7 +568,8 @@ namespace Mahjong.Unity.Table
                         candidate.Slot,
                         candidate.HasTileId ? candidate.TileId : (uint?)null,
                         MapSlotKind(candidate.SlotKind),
-                        candidate.SlotIndex));
+                        candidate.SlotIndex,
+                        candidate.CandidateId));
                 }
 
                 var hand = new List<uint>(source.SelectableHandTileIds.Count);
@@ -601,7 +621,24 @@ namespace Mahjong.Unity.Table
                 reservation,
                 beam,
                 preparation,
-                cheat.WindowId);
+                cheat.WindowId,
+                MapArmedCheatKind(cheat.ArmedCheatKind),
+                cheat.ArmRevision,
+                cheat.CompletedDrawOrdinal,
+                cheat.NextDrawOrdinal,
+                cheat.TargetDrawOrdinal > 0 ? cheat.TargetDrawOrdinal : (uint?)null,
+                cheat.CheatSkipReason,
+                cheat.CheatLifecycleMode == 1 ? PlayerCheatLifecycleMode.RuntimeArming : PlayerCheatLifecycleMode.Legacy);
+        }
+
+        private static PlayerArmedDrawCheatKind MapArmedCheatKind(uint raw)
+        {
+            return raw switch
+            {
+                1 => PlayerArmedDrawCheatKind.SleeveBloom,
+                2 => PlayerArmedDrawCheatKind.BeamSwap,
+                _ => PlayerArmedDrawCheatKind.None
+            };
         }
 
         private static PlayerSleeveBloomState MapSleeveBloom(SleeveBloomView source, string roundId, long now)
@@ -612,12 +649,19 @@ namespace Mahjong.Unity.Table
                 source.Mode,
                 source.HasFirstTileId ? source.FirstTileId : (uint?)null,
                 source.HasSecondTileId ? source.SecondTileId : (uint?)null,
+                source.HasThirdTileId ? source.ThirdTileId : (uint?)null,
                 source.HasDeadline ? new PlayerCountdown(source.DeadlineRemainingMs, now) : null,
                 source.WindowId,
                 source.HasReservedTileId ? source.ReservedTileId : (uint?)null,
                 source.CreatedTurnNumber,
                 MapDrawKind(source.DrawKind),
-                source.HasDeadline);
+                source.HasDeadline,
+                source.FirstCanTsumo,
+                source.FirstCanClosedKan,
+                source.SecondCanTsumo,
+                source.SecondCanClosedKan,
+                source.ThirdCanTsumo,
+                source.ThirdCanClosedKan);
         }
 
         private static PlayerBoardState MapBoard(PublicMatchView? match)

@@ -1,8 +1,42 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Mahjong.Ai;
 
 namespace Mahjong.LocalHost
 {
+    /// <summary>
+    /// Optional ordinary-action policy for local automated seats. Its input is the same
+    /// seat-scoped observation as the existing AI strategy; it has no table-state access.
+    /// The host checks the returned index against the captured legal actions and
+    /// submits it through the normal authority path.
+    /// </summary>
+    public interface ILocalOrdinaryPolicy
+    {
+        Task<LocalOrdinaryPolicyResult> ChooseOptionAsync(AiObservation observation, string? seatRequest, string? seatRequestError, CancellationToken cancellationToken);
+    }
+
+    /// <summary>Choice index and whether an ONNX inference was actually performed.</summary>
+    public readonly struct LocalOrdinaryPolicyResult
+    {
+        public LocalOrdinaryPolicyResult(int optionIndex, bool inferred)
+            : this(optionIndex, inferred ? 1 : 0)
+        {
+        }
+
+        public LocalOrdinaryPolicyResult(int optionIndex, int inferenceCalls)
+        {
+            if (inferenceCalls < 0 || inferenceCalls > 3) throw new ArgumentOutOfRangeException(nameof(inferenceCalls));
+            OptionIndex = optionIndex;
+            InferenceCalls = inferenceCalls;
+        }
+
+        public int OptionIndex { get; }
+        public int InferenceCalls { get; }
+        public bool Inferred => InferenceCalls > 0;
+    }
+
     /// <summary>Stable AI profile ids understood by the local table driver.</summary>
     public static class LocalAiProfiles
     {
@@ -35,11 +69,22 @@ namespace Mahjong.LocalHost
     {
         public string ProfileId { get; set; } = LocalAiProfiles.LegacyHeuristic;
 
+        /// <summary>Optional seat-scoped ordinary policy; null retains the existing behavior.</summary>
+        public ILocalOrdinaryPolicy? OrdinaryPolicy { get; set; }
+
+        /// <summary>Upper bound on waiting for an ordinary policy decision.</summary>
+        public TimeSpan OrdinaryPolicyTimeout { get; set; } = TimeSpan.FromSeconds(8);
+
+        /// <summary>Minimum think time for computer discards, including inference. Simulations run unpaced.</summary>
+        public TimeSpan DiscardDelay { get; set; } = TimeSpan.Zero;
+
         /// <summary>Explicit seed for the random cheat branch (SplitMix64).</summary>
         public ulong Seed { get; set; } = 1UL;
 
         /// <summary>When false the new profile behaves exactly like Basic (no cheat candidate chosen).</summary>
         public bool AllowCheats { get; set; }
+
+        public bool AllowOpeningShuffle { get; set; }
 
         /// <summary>Strategy-level per-round cheat budget.</summary>
         public int MaxSpendPerRound { get; set; } = 60;
@@ -55,6 +100,15 @@ namespace Mahjong.LocalHost
 
         internal void Validate()
         {
+            if (DiscardDelay < TimeSpan.Zero)
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "AI discard delay cannot be negative.");
+
+            if (OrdinaryPolicyTimeout <= TimeSpan.Zero || OrdinaryPolicyTimeout > TimeSpan.FromMinutes(1))
+            {
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                    "Ordinary policy timeout must be greater than zero and at most one minute.");
+            }
+
             if (!LocalAiProfiles.IsKnown(ProfileId))
             {
                 throw new LocalTableException(

@@ -321,6 +321,7 @@ namespace Mahjong.TableService
                 case CommandKind.SubmitSleeveBloomOffTurnChoice:
                 case CommandKind.SubmitBeamSwap:
                 case CommandKind.SubmitBeamSwapChoice:
+                case CommandKind.ArmDrawCheat:
                     return MapCheat(
                         identity, kind, requestId, payload, expectedStateVersion, ownerEpoch, controlEpoch, digest,
                         recoveryGeneration, options, authoritativeRoundId, beamSwapSlotResolver);
@@ -552,6 +553,7 @@ namespace Mahjong.TableService
                 CommandKind.SubmitSleeveBloomOffTurn => RoundCheatAction.SubmitSleeveBloomOffTurn,
                 CommandKind.SubmitSleeveBloomOffTurnChoice => RoundCheatAction.SubmitSleeveBloomOffTurnChoice,
                 CommandKind.SubmitBeamSwap => RoundCheatAction.SubmitBeamSwap,
+                CommandKind.ArmDrawCheat => RoundCheatAction.ArmDrawCheat,
                 _ => RoundCheatAction.SubmitBeamSwapChoice
             };
 
@@ -618,14 +620,68 @@ namespace Mahjong.TableService
                     decisionId = RequireStringField(document, CommandPayloadFields.DecisionIdField, "decisionId");
                     cheatPayload = RoundCheatPayload.BeamSwap();
                     break;
+                case RoundCheatAction.ArmDrawCheat:
+                {
+                    uint armChoice = document.RequireUInt32(CommandPayloadFields.Choice, "choice");
+                    ArmedDrawCheatKind armedKind = armChoice switch
+                    {
+                        (uint)ArmedDrawCheatKind.None => ArmedDrawCheatKind.None,
+                        (uint)ArmedDrawCheatKind.SleeveBloom => ArmedDrawCheatKind.SleeveBloom,
+                        (uint)ArmedDrawCheatKind.BeamSwap => ArmedDrawCheatKind.BeamSwap,
+                        _ => throw new CanonicalEncodingException("Armed cheat kind must be NONE, SLEEVE_BLOOM, or BEAM_SWAP.")
+                    };
+                    if (!document.HasField(CommandPayloadFields.ExpectedArmRevision) ||
+                        !document.HasField(CommandPayloadFields.ExpectedTargetDrawOrdinal))
+                    {
+                        throw new CanonicalEncodingException("ArmDrawCheat requires expectedArmRevision and expectedTargetDrawOrdinal.");
+                    }
+
+                    long? expectedArmRev = unchecked((long)document.RequireUInt64(CommandPayloadFields.ExpectedArmRevision, "expectedArmRevision"));
+                    int? expectedTargetOrdinal = unchecked((int)document.RequireUInt32(CommandPayloadFields.ExpectedTargetDrawOrdinal, "expectedTargetDrawOrdinal"));
+                    cheatPayload = RoundCheatPayload.ArmDrawCheat(armedKind, expectedArmRev, expectedTargetOrdinal);
+                    break;
+                }
                 default:
                 {
                     uint choice = document.RequireUInt32(CommandPayloadFields.Choice, "choice");
                     string offerId = RequireStringField(document, CommandPayloadFields.OfferId, "offerId");
+                    string? candidateId = document.HasField(CommandPayloadFields.CandidateId)
+                        ? RequireStringField(document, CommandPayloadFields.CandidateId, "candidateId")
+                        : null;
                     if (choice == (uint)Contracts.BeamSwapChoice.KeepOriginal)
                     {
                         cheatPayload = RoundCheatPayload.BeamSwapChoice(
-                            offerId, BeamSwapAction.KeepOriginal, null, null);
+                            offerId, BeamSwapAction.KeepOriginal, null, null, null, candidateId);
+                    }
+                    else if (document.HasField(CommandPayloadFields.CandidateId) ||
+                             document.HasField(CommandPayloadFields.CandidateIndex) ||
+                             document.HasField(CommandPayloadFields.TargetSlotKind))
+                    {
+                        int? candidateIndex = document.HasField(CommandPayloadFields.CandidateIndex)
+                            ? unchecked((int)document.RequireUInt32(CommandPayloadFields.CandidateIndex, "candidateIndex"))
+                            : (int?)null;
+                        BeamSwapSlot? explicitSlot = null;
+                        if (document.HasField(CommandPayloadFields.TargetSlotKind) &&
+                            document.HasField(CommandPayloadFields.TargetSlot))
+                        {
+                            uint slotKind = document.RequireUInt32(CommandPayloadFields.TargetSlotKind, "targetSlotKind");
+                            int rawSlot = unchecked((int)document.RequireUInt32(CommandPayloadFields.TargetSlot, "targetSlot"));
+                            explicitSlot = slotKind switch
+                            {
+                                1 => BeamSwapSlot.Wall(rawSlot),
+                                2 => BeamSwapSlot.DeadWall(rawSlot),
+                                3 => BeamSwapSlot.Replacement(rawSlot),
+                                _ => throw new CanonicalEncodingException("Target slot kind must be 1 (Wall), 2 (DeadWall), or 3 (Replacement).")
+                            };
+                        }
+
+                        cheatPayload = RoundCheatPayload.BeamSwapChoice(
+                            offerId,
+                            BeamSwapAction.Swap,
+                            new TileId((int)document.RequireUInt32(CommandPayloadFields.HandTileId, "handTileId")),
+                            explicitSlot,
+                            candidateIndex,
+                            candidateId);
                     }
                     else
                     {
@@ -736,7 +792,13 @@ namespace Mahjong.TableService
 
         private static SleeveBloomKeep ParseKeep(uint choice)
         {
-            return choice == (uint)SleeveBloomChoice.Second ? SleeveBloomKeep.Second : SleeveBloomKeep.First;
+            return choice switch
+            {
+                (uint)SleeveBloomChoice.First => SleeveBloomKeep.First,
+                (uint)SleeveBloomChoice.Second => SleeveBloomKeep.Second,
+                (uint)SleeveBloomChoice.Third => SleeveBloomKeep.Third,
+                _ => throw new CanonicalEncodingException("Sleeve bloom choice must be FIRST, SECOND, or THIRD.")
+            };
         }
 
         /// <summary>
@@ -773,6 +835,7 @@ namespace Mahjong.TableService
                 CommandKind.SubmitSleeveBloomOffTurn => "SUBMIT_SLEEVE_BLOOM_OFF_TURN",
                 CommandKind.SubmitSleeveBloomOffTurnChoice => "SUBMIT_SLEEVE_BLOOM_OFF_TURN_CHOICE",
                 CommandKind.SubmitBeamSwap => "SUBMIT_BEAM_SWAP",
+                CommandKind.ArmDrawCheat => "ARM_DRAW_CHEAT",
                 _ => "SUBMIT_BEAM_SWAP_CHOICE"
             };
         }

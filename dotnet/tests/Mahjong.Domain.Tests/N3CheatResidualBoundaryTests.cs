@@ -222,7 +222,7 @@ namespace Mahjong.Domain.Tests
         public void TileMark_TwoGroupTwelveMarkedStateCannotBeConstructed()
         {
             // V4's exact state is groups=2 with a 12-tile marked set.  C# TileMarkGroup
-            // is exactly three tiles, so a 12-tile group is rejected at construction.
+            // accepts at most four tiles, so a 12-tile group is rejected at construction.
             ArgumentException groupError = Assert.Throws<ArgumentException>(
                 () => new TileMarkGroup(
                     "v4-12-tile-group",
@@ -230,7 +230,7 @@ namespace Mahjong.Domain.Tests
                     Enumerable.Range(16, 12).Select(value => new TileId(value)).ToArray(),
                     CheatTestBench.RoundId,
                     CheatTestBench.RoundOrdinal));
-            Assert.Contains("exactly three tiles", groupError.Message, StringComparison.Ordinal);
+            Assert.Contains("Invalid tile mark size", groupError.Message, StringComparison.Ordinal);
             Assert.Equal("tileIds", groupError.ParamName);
 
             // Two legal C# groups can carry only 6 marked tiles, never the V4 12.

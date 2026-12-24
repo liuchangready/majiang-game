@@ -22,7 +22,7 @@ namespace Mahjong.LocalHost
     /// owns the local runtime only after the first successful open. Permanent closure is an
     /// atomic, single-flight cleanup that later callers await rather than duplicate.
     /// </summary>
-    internal sealed class LocalTableChannel : ITableChannel
+    internal sealed class LocalTableChannel : ITableChannel, ILocalWallPositionSource, ILocalFreshOpeningSource
     {
         private readonly object _gate = new object();
         private readonly LocalTableHostOptions _options;
@@ -32,6 +32,7 @@ namespace Mahjong.LocalHost
 
         private LocalChannelState _state = LocalChannelState.New;
         private LocalTableRuntime? _runtime;
+        private Mahjong.Domain.Rules.RoundSettlementCalculation? _closedSettlement;
         private Task? _openTask;
         private Task? _reopenTask;
         private Task? _transientCloseTask;
@@ -40,6 +41,26 @@ namespace Mahjong.LocalHost
         private int _reopenWaiters;
         private long _reopenGeneration;
         private string _closeReason = ProtocolErrorCode.LocalClosed;
+        private bool _openingOriginConsumed;
+        public bool IsInitialOpeningConnection
+        {
+            get { lock (_gate) return _room == null && _state == LocalChannelState.Open && _runtime != null && _runtime.WasFreshlyCreated && _reopenGeneration == 0; }
+        }
+
+        public bool TryConsumeFreshOpening(out ulong initialStateVersion, out ulong initialEventSeq)
+        {
+            lock (_gate)
+            {
+                initialStateVersion = 0;
+                initialEventSeq = 0;
+                if (_openingOriginConsumed) return false;
+                _openingOriginConsumed = true;
+                if (_room != null || _state != LocalChannelState.Open || _runtime == null || !_runtime.WasFreshlyCreated || _reopenGeneration != 0) return false;
+                initialStateVersion = _runtime.FreshStateVersion;
+                initialEventSeq = _runtime.FreshEventSeq;
+                return true;
+            }
+        }
 
         public LocalTableChannel(LocalTableHostOptions options)
         {
@@ -55,6 +76,7 @@ namespace Mahjong.LocalHost
 
         /// <summary>Test seam: lets a test hold a transient reopen open while it cancels waiters.</summary>
         internal LocalTableRuntime? RuntimeForMatch => _runtime;
+        internal Mahjong.Domain.Rules.RoundSettlementCalculation? ClosedSettlementForMatch => _closedSettlement;
 
         internal LocalChannelState StateForTest
         {
@@ -80,6 +102,18 @@ namespace Mahjong.LocalHost
                 {
                     return _state == LocalChannelState.Open;
                 }
+            }
+        }
+
+        public bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+            ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out LocalWallPositionView? positions)
+        {
+            lock (_gate)
+            {
+                positions = null;
+                return _state == LocalChannelState.Open && _runtime != null &&
+                    _runtime.TryGetLocalWallPositions(sessionId, roundId, seat, bindingEpoch, stateVersion,
+                        eventSeq, streamVersion, projectionSeq, out positions);
             }
         }
 
@@ -585,6 +619,12 @@ namespace Mahjong.LocalHost
             lock (_gate)
             {
                 runtime = _runtime;
+                var result = runtime?.CurrentRoundResult;
+                var calculation = runtime?.CurrentSettlementCalculation;
+                if (result != null && calculation != null &&
+                    string.Equals(result.RoundId, calculation.SourceRoundId, StringComparison.Ordinal) &&
+                    string.Equals(result.ResultId, calculation.ResultId, StringComparison.Ordinal))
+                    _closedSettlement = calculation;
                 _runtime = null;
             }
 

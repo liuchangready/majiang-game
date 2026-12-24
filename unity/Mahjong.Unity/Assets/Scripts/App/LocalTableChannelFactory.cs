@@ -1,10 +1,16 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.LocalHost;
+using Mahjong.Domain;
+using Mahjong.Domain.Cheat;
+using Mahjong.Domain.Stacking;
 using Mahjong.Unity.Platform;
+using Mahjong.Unity.UI;
 
 namespace Mahjong.Unity.App
 {
@@ -46,6 +52,11 @@ namespace Mahjong.Unity.App
         Task CloseRoomAsync(CancellationToken cancellationToken);
     }
 
+    public interface ILocalLiteOutboxScope
+    {
+        string CurrentOutboxDirectory { get; }
+    }
+
     public enum LocalRoomViewerRole : byte
     {
         Player = 0,
@@ -78,31 +89,74 @@ namespace Mahjong.Unity.App
     /// host; the normal application never enables it.
     /// </para>
     /// </summary>
-    public sealed class LocalTableChannelFactory : ITableChannelFactory, ILocalMatchControl, ILocalRoomViewerFactory
+    public sealed class LocalTableChannelFactory : ITableChannelFactory, ILocalMatchControl, ILocalRoomViewerFactory, ILocalLiteOutboxScope
     {
         public const string DefaultRoomId = "local-main";
         public const string ClientBuild = "unity-p42b-localhost";
 
         private static int _matchModeEnabled;
+        private static int _matchFixtureKindForTest;
         private static int _privacyRoomModeEnabled;
         private static string? _playerActionScenario;
 
-        private readonly string _roomId;
+        private string _roomId;
         private readonly string _ownerInstanceId;
         private readonly string _saveDirectory;
+        private readonly string _outboxRoot;
+        private readonly bool _localLiteMode;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private readonly string _localAiRoot;
+        private static readonly long[] LiteModelCalls = new long[4];
+        private static readonly long[] LiteModelApplied = new long[4];
+        private static readonly long[] LiteModelFallbacks = new long[4];
+        private static readonly long[] LiteForcedSelected = new long[4];
+        private static readonly long[] LiteForcedApplied = new long[4];
+        private static readonly long[] LiteFallbackApplied = new long[4];
+        internal static long ModelCallsForSeat(int seat) => Interlocked.Read(ref LiteModelCalls[seat]);
+        internal static long ModelAppliedForSeat(int seat) => Interlocked.Read(ref LiteModelApplied[seat]);
+        internal static long ModelFallbacksForSeat(int seat) => Interlocked.Read(ref LiteModelFallbacks[seat]);
+        internal static long ForcedSelectedForSeat(int seat) => Interlocked.Read(ref LiteForcedSelected[seat]);
+        internal static long ForcedAppliedForSeat(int seat) => Interlocked.Read(ref LiteForcedApplied[seat]);
+        internal static long FallbackAppliedForSeat(int seat) => Interlocked.Read(ref LiteFallbackApplied[seat]);
+#endif
         private readonly TimeSpan _leaseDuration;
+#if UNITY_EDITOR
+        private readonly Func<ITableChannel, ITableChannel>? _channelDecoratorForTest;
+        private readonly Func<Func<Task>, Task>? _roomDisposeForTest;
+        public string? LiteFixtureRoundIdForTest { get; set; }
+        public int? LiteDeterministicSeedForTest { get; set; }
+
+        public async Task<(string StateVersion, string Audit)> ReadPhysicalAuditForTestAsync(CancellationToken cancellationToken)
+        {
+            LocalTableRecoveryCapture capture = await LocalTableHost
+                .CaptureRecoveryAsync(_saveDirectory, cancellationToken).ConfigureAwait(false);
+            return (capture.Facts.StateVersion, LocalPlayerActionScenario.ReadPhysicalAudit(
+                capture.AuthoritySaveBytes, capture.CheatStatePayload));
+        }
+#endif
         private readonly SemaphoreSlim _matchGate = new SemaphoreSlim(1, 1);
         private readonly SemaphoreSlim _roomGate = new SemaphoreSlim(1, 1);
 
         private LocalMatchCoordinator? _match;
+        private MatchLength? _productMatchLength;
         private LocalTableRoom? _room;
+        private Task? _roomCloseTask;
+        private string? _nextScenario;
+        private string _nextCharacterId = "player";
+        private ShuffleTarget? _nextOpeningShuffleTarget;
+        private IReadOnlyList<ShuffleSelection?>? _nextOpeningSelections;
 
         public LocalTableChannelFactory(
             AppConfig config,
             UnityAppPaths paths,
             string? roomId = null,
             string? ownerInstanceId = null,
-            TimeSpan? leaseDuration = null)
+            TimeSpan? leaseDuration = null
+#if UNITY_EDITOR
+            , Func<ITableChannel, ITableChannel>? channelDecoratorForTest = null,
+            Func<Func<Task>, Task>? roomDisposeForTest = null
+#endif
+            )
         {
             if (config == null) throw new ArgumentNullException(nameof(config));
             if (paths == null) throw new ArgumentNullException(nameof(paths));
@@ -112,7 +166,16 @@ namespace Mahjong.Unity.App
                 ? "unity-local-" + Guid.NewGuid().ToString("N")
                 : ownerInstanceId!;
             _saveDirectory = paths.LocalSaveDirectory;
+            _outboxRoot = paths.OutboxDirectory;
+            _localLiteMode = config.localLiteMode;
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            _localAiRoot = Path.Combine(UnityEngine.Application.streamingAssetsPath, "LocalAi1300");
+#endif
             _leaseDuration = leaseDuration ?? TimeSpan.FromMinutes(10);
+#if UNITY_EDITOR
+            _channelDecoratorForTest = channelDecoratorForTest;
+            _roomDisposeForTest = roomDisposeForTest;
+#endif
         }
 
         /// <summary>
@@ -139,7 +202,20 @@ namespace Mahjong.Unity.App
         public static void DisableMatchModeForTest()
         {
             Interlocked.Exchange(ref _matchModeEnabled, 0);
+            Interlocked.Exchange(ref _matchFixtureKindForTest, (int)LocalMatchFixtureKind.None);
         }
+
+        internal static void SetMatchFixtureForTest(LocalMatchFixtureKind kind)
+        {
+            Interlocked.Exchange(ref _matchFixtureKindForTest, (int)kind);
+        }
+
+        public void EnableTileMarkCrossRoundFixtureForTest()
+        {
+            LiteFixtureKindForTest = LocalMatchFixtureKind.TileMarkCrossRoundTrackingV1;
+        }
+
+        internal LocalMatchFixtureKind LiteFixtureKindForTest { get; set; } = LocalMatchFixtureKind.None;
 
         /// <summary>
         /// Explicit process-level test opt-in for one frozen C04 Player action.
@@ -178,6 +254,48 @@ namespace Mahjong.Unity.App
         /// <summary>Absolute directory the pure .NET host owns; never the outbox.</summary>
         public string SaveDirectory => _saveDirectory;
 
+        /// <summary>Every Lite round gets a separate durable outbox scope; prior evidence is retained.</summary>
+        public string CurrentOutboxDirectory => !_localLiteMode ? _outboxRoot :
+            _productMatchLength.HasValue
+                ? Path.Combine(_outboxRoot, _roomId, _match?.Snapshot.RoundId ?? "opening")
+                : Path.Combine(_outboxRoot, _roomId);
+
+        public bool ProductMatchActive => _productMatchLength.HasValue;
+
+        public async Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken)
+        {
+            if (length != MatchLength.Tonpuusen && length != MatchLength.Hanchan)
+                throw new ArgumentOutOfRangeException(nameof(length));
+            if (MatchModeEnabled)
+                throw new InvalidOperationException("The full-match driver already owns match composition.");
+            await _matchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_match != null || _productMatchLength.HasValue || _room != null)
+                    throw new InvalidOperationException("A local game is already active.");
+                // MatchId is repeated in the round directory and room save name.
+                // A short prefix retains the full 128-bit GUID and keeps atomic
+                // save paths below the Windows legacy path limit.
+                _roomId = "m-" + Guid.NewGuid().ToString("N");
+                _productMatchLength = length;
+            }
+            finally { _matchGate.Release(); }
+        }
+
+        public async Task EndProductMatchAsync(CancellationToken cancellationToken)
+        {
+            await _matchGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!_productMatchLength.HasValue) return;
+                LocalMatchCoordinator? match = _match;
+                if (match != null) await match.DisposeAsync().ConfigureAwait(false);
+                _match = null;
+                _productMatchLength = null;
+            }
+            finally { _matchGate.Release(); }
+        }
+
         /// <summary>
         /// Diagnostic/read-only lifecycle probe: true while this factory still owns a cached
         /// room (its lease, actor and driver). A single-viewer owner releases it on a clean
@@ -200,6 +318,69 @@ namespace Mahjong.Unity.App
             return match?.DescribeRuntimeForTest() ?? "match=null";
         }
 
+        public bool TryGetTerminalRoundResult(
+            out string roundId,
+            out IReadOnlyList<long> finalScores,
+            out IReadOnlyList<long> totalDeltas)
+        {
+            LocalTableRoom? room = Volatile.Read(ref _room);
+            if (room != null && room.TryGetTerminalResult(out roundId, out finalScores, out totalDeltas))
+            {
+                return true;
+            }
+
+            LocalMatchSnapshot? match = CurrentMatch;
+            if (match != null && match.Records != null && match.Records.Count > 0)
+            {
+                int lastIdx = match.Records.Count - 1;
+                LocalMatchRoundRecord last = match.Records[lastIdx];
+                if (last.FinalScores.Count == 4)
+                {
+                    IReadOnlyList<long> prev = lastIdx > 0 && match.Records[lastIdx - 1].FinalScores.Count == 4
+                        ? match.Records[lastIdx - 1].FinalScores
+                        : new long[] { 25_000L, 25_000L, 25_000L, 25_000L };
+                    var deltas = new long[4];
+                    for (int i = 0; i < 4; i++)
+                    {
+                        deltas[i] = last.FinalScores[i] - prev[i];
+                    }
+                    roundId = last.RoundId;
+                    finalScores = last.FinalScores;
+                    totalDeltas = Array.AsReadOnly(deltas);
+                    return true;
+                }
+            }
+
+            roundId = string.Empty;
+            finalScores = Array.Empty<long>();
+            totalDeltas = Array.Empty<long>();
+            return false;
+        }
+
+        public Mahjong.Unity.UI.LocalLiteRoundSettlementSummary WithTerminalYaku(Mahjong.Unity.UI.LocalLiteRoundSettlementSummary result)
+        {
+            var room = Volatile.Read(ref _room);
+            if (room == null) return result;
+            if (room.TryGetTerminalYaku(result.RoundId, result.WinnerSeat, out var lines, out int han, out string cap))
+                result = result.WithWinDisplay(lines, han, cap);
+            return result.WithRevealedFaces(room.TerminalShowdown(result.RoundId, result.WinnerSeat));
+        }
+
+        public bool TryGetTerminalWinPayments(string roundId, out int winnerSeat, out int loserSeat,
+            out IReadOnlyList<long> settlementDeltas)
+        {
+            LocalTableRoom? room = Volatile.Read(ref _room);
+            if (room != null && room.TryGetTerminalWinPayments(roundId, out winnerSeat, out loserSeat, out settlementDeltas))
+                return true;
+            LocalMatchCoordinator? match = Volatile.Read(ref _match);
+            if (match != null && match.TryGetRecordedWinPayments(roundId, out winnerSeat, out loserSeat, out settlementDeltas))
+                return true;
+            winnerSeat = -1;
+            loserSeat = -1;
+            settlementDeltas = Array.Empty<long>();
+            return false;
+        }
+
         public Task<ITableChannel> CreateAsync(
             TableTransportKind kind,
             CancellationToken cancellationToken)
@@ -217,7 +398,7 @@ namespace Mahjong.Unity.App
                     new NotSupportedException("Only the local transport is wired in P4.2-B."));
             }
 
-            if (MatchModeEnabled)
+            if (MatchModeEnabled || ProductMatchActive)
             {
                 if (!string.IsNullOrEmpty(Volatile.Read(ref _playerActionScenario)))
                     return Task.FromException<ITableChannel>(new InvalidOperationException(
@@ -236,24 +417,60 @@ namespace Mahjong.Unity.App
                 LocalMatchCoordinator? match = Volatile.Read(ref _match);
                 if (match == null)
                 {
+                    var fixtureKind = LiteFixtureKindForTest != LocalMatchFixtureKind.None
+                        ? LiteFixtureKindForTest
+                        : (LocalMatchFixtureKind)Volatile.Read(ref _matchFixtureKindForTest);
                     var options = new LocalMatchHostOptions
                     {
                         SaveDirectory = _saveDirectory,
                         MatchId = _roomId,
                         RulesetVersion = 1,
                         OwnerInstanceId = _ownerInstanceId,
-                        LeaseDuration = _leaseDuration
+                        LeaseDuration = _leaseDuration,
+                        RevealMarkedTileLocations = _localLiteMode,
+                        RevealLocalWallPositions = _localLiteMode,
+                        SnailSeatMask = ClubMenu.OpponentMask("snail"),
+                        SkunkSeatMask = ClubMenu.OpponentMask("skunk"),
+                        OwlSeatMask = ClubMenu.OpponentMask("owl"),
+                        FixtureKind = fixtureKind
                     };
+#if UNITY_EDITOR
+                    if (LiteDeterministicSeedForTest.HasValue)
+                    {
+                        var rng = new Random(LiteDeterministicSeedForTest.Value);
+                        var rngGate = new object();
+                        options.Environment = new LocalHostEnvironment
+                        {
+                            NextInt = bound => { lock (rngGate) { return rng.Next(bound); } },
+                            NextDouble = () => { lock (rngGate) { return rng.NextDouble(); } }
+                        };
+                    }
+#endif
+
+                    if (_productMatchLength.HasValue)
+                    {
+                        options.Rules = new MatchRuleConfig(_productMatchLength.Value,
+                            allowWestExtension: false);
+                        options.Ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
+                        options.RoundAiFactory = () => CreateProductRoundAi(fixtureKind);
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                        options.AiDecisionObserver = new LiteModelDiagnostics();
+#endif
+                    }
 
                     match = await LocalMatchCoordinator.OpenAsync(options, cancellationToken)
                         .ConfigureAwait(false);
                     Volatile.Write(ref _match, match);
                 }
 
+                if (_productMatchLength.HasValue)
+                    match.ConfigureNextRound(_nextCharacterId, false, _nextOpeningSelections);
+
                 // OpenRoundAsync returns the already-open round when the current
                 // session was not completed; after RecordRoundCompletionAsync it
                 // creates a new durable actor with the next roundId.
                 LocalMatchRound round = await match.OpenRoundAsync(cancellationToken).ConfigureAwait(false);
+                _nextOpeningSelections = null;
                 return new LocalTableTicketChannel(round.Channel, round.Ticket);
             }
             finally
@@ -264,7 +481,7 @@ namespace Mahjong.Unity.App
 
         public async Task<LocalMatchSnapshot> RecordRoundCompletionAsync(CancellationToken cancellationToken)
         {
-            if (!MatchModeEnabled)
+            if (!MatchModeEnabled && !ProductMatchActive)
             {
                 throw new InvalidOperationException("Match mode is not enabled for this process.");
             }
@@ -291,6 +508,9 @@ namespace Mahjong.Unity.App
             LocalTableRoom room = await GetOrOpenRoomAsync(cancellationToken).ConfigureAwait(false);
             LocalTableConnectionTicket ticket = room.CreatePlayerTicket(0);
             ITableChannel channel = await room.ConnectAsync(ticket, cancellationToken).ConfigureAwait(false);
+#if UNITY_EDITOR
+            if (_channelDecoratorForTest != null) channel = _channelDecoratorForTest(channel);
+#endif
             return new LocalTableTicketChannel(channel, ticket.Value);
         }
 
@@ -304,17 +524,71 @@ namespace Mahjong.Unity.App
                 ? room.CreateSpectatorTicket()
                 : room.CreatePlayerTicket(seatId);
             ITableChannel channel = await room.ConnectAsync(ticket, cancellationToken).ConfigureAwait(false);
+#if UNITY_EDITOR
+            if (_channelDecoratorForTest != null) channel = _channelDecoratorForTest(channel);
+#endif
             return new LocalTableTicketChannel(channel, ticket.Value);
         }
 
         public async Task CloseRoomAsync(CancellationToken cancellationToken)
         {
-            await _roomGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (!await _roomGate.WaitAsync(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false))
+                throw new TimeoutException("Local room is still opening; refusing to overlap another host.");
             try
             {
                 LocalTableRoom? room = _room;
+                if (room == null) return;
+                Task close = _roomCloseTask ??= BeginRoomDisposeAsync(room);
+                Task completed = await Task.WhenAny(close, Task.Delay(TimeSpan.FromSeconds(3), cancellationToken)).ConfigureAwait(false);
+                if (!ReferenceEquals(completed, close))
+                    throw new TimeoutException("Local room shutdown exceeded 3000 ms; the host remains quarantined.");
+                await close.ConfigureAwait(false);
                 _room = null;
-                if (room != null) await room.DisposeAsync().ConfigureAwait(false);
+                _roomCloseTask = null;
+            }
+            finally { _roomGate.Release(); }
+        }
+
+        private Task BeginRoomDisposeAsync(LocalTableRoom room)
+        {
+#if UNITY_EDITOR
+            if (_roomDisposeForTest != null)
+                return _roomDisposeForTest(() => room.DisposeAsync().AsTask());
+#endif
+            return room.DisposeAsync().AsTask();
+        }
+
+        /// <summary>Bind the next standalone Lite game to a fresh room and optional manual fixture.</summary>
+        public Task PrepareLocalLiteGameAsync(string? scenarioId, CancellationToken cancellationToken) =>
+            PrepareLocalLiteGameAsync(scenarioId, "player", cancellationToken);
+
+        public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, CancellationToken cancellationToken)
+            => await PrepareLocalLiteGameAsync(scenarioId, characterId, null, cancellationToken);
+
+        public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId, ShuffleTarget? target, CancellationToken cancellationToken)
+            => await PrepareLocalLiteGameAsync(scenarioId, characterId, target, null, cancellationToken);
+
+        public async Task PrepareLocalLiteGameAsync(string? scenarioId, string characterId,
+            ShuffleTarget? target, IReadOnlyList<ShuffleSelection?>? selections, CancellationToken cancellationToken)
+        {
+            if (scenarioId != null) LocalPlayerActionScenario.ValidateScenario(scenarioId);
+            if (!Mahjong.Domain.Cheat.PlayerCharacterIds.IsSupported(characterId)) throw new ArgumentOutOfRangeException(nameof(characterId));
+            if (target.HasValue && (!ShuffleTargetRules.IsDefined(target.Value) || scenarioId != null))
+                throw new ArgumentOutOfRangeException(nameof(target));
+            if (selections != null && (selections.Count != 4 || scenarioId != null || target.HasValue))
+                throw new ArgumentOutOfRangeException(nameof(selections));
+            await _roomGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (_room != null)
+                    throw new InvalidOperationException("The previous local room is still open; refusing to create a second host.");
+                Interlocked.Exchange(ref _playerActionScenario, null);
+                if (!_productMatchLength.HasValue)
+                    _roomId = "local-lite-" + Guid.NewGuid().ToString("N");
+                _nextScenario = scenarioId;
+                _nextCharacterId = characterId;
+                _nextOpeningShuffleTarget = target;
+                _nextOpeningSelections = selections;
             }
             finally { _roomGate.Release(); }
         }
@@ -331,14 +605,72 @@ namespace Mahjong.Unity.App
                     RoomId = _roomId,
                     RulesetVersion = 1,
                     OwnerInstanceId = _ownerInstanceId,
+                    PlayerCharacterId = _nextCharacterId,
+                    OpeningShuffleTarget = _nextOpeningShuffleTarget,
+                    OpeningSelections = _nextOpeningSelections,
+                    ConfirmSeatZeroDraw = _localLiteMode,
                     LeaseDuration = _leaseDuration,
                     AutoFlushInterval = TimeSpan.FromMilliseconds(500),
+                    Ai = new LocalAiOptions
+                    {
+                        ProfileId = ConfiguredProfile,
+                        AllowCheats = false
+                    },
                     SeatPlan = Volatile.Read(ref _privacyRoomModeEnabled) == 1
                         ? LocalTableSeatPlan.AllFourHumanSeats
                         : LocalTableSeatPlan.SingleHumanSeatZero
                 };
-                string? scenario = Volatile.Read(ref _playerActionScenario);
-                if (!string.IsNullOrEmpty(scenario)) LocalPlayerActionScenario.ConfigureHostOptions(options, scenario!);
+                string? scenario = _nextScenario ?? Interlocked.Exchange(ref _playerActionScenario, null);
+                _nextScenario = null;
+                _nextOpeningShuffleTarget = null;
+                _nextOpeningSelections = null;
+                if (_localLiteMode && string.IsNullOrEmpty(scenario))
+                {
+                    options.UseFourSecondTurns = true;
+                    options.CheatLifecycleMode = CheatLifecycleMode.RuntimeArming;
+                    options.RevealMarkedTileLocations = true;
+                    options.RevealLocalWallPositions = true;
+                }
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                // Normal local play uses the Domain's automatic normal/rinshan draw
+                // path. Keep explicit draw confirmation in scripted action fixtures.
+                if (_localLiteMode && string.IsNullOrEmpty(scenario))
+                    options.ConfirmSeatZeroDraw = false;
+#endif
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+                if (_localLiteMode && Volatile.Read(ref _privacyRoomModeEnabled) != 1 && !MatchModeEnabled && string.IsNullOrEmpty(scenario))
+                {
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        Interlocked.Exchange(ref LiteModelCalls[seat], 0);
+                        Interlocked.Exchange(ref LiteModelApplied[seat], 0);
+                        Interlocked.Exchange(ref LiteModelFallbacks[seat], 0);
+                        Interlocked.Exchange(ref LiteForcedSelected[seat], 0);
+                        Interlocked.Exchange(ref LiteForcedApplied[seat], 0);
+                        Interlocked.Exchange(ref LiteFallbackApplied[seat], 0);
+                    }
+                    options.Ai.DiscardDelay = LocalDiscardDelay;
+                    options.Ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
+                        Path.Combine(_localAiRoot, "python", "python.exe"),
+                        Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+                    options.AiDecisionObserver = new LiteModelDiagnostics();
+                }
+#endif
+                if (!string.IsNullOrEmpty(scenario))
+                {
+                    if (_localLiteMode)
+                    {
+                        string uniqueRoundId = "c04-" + scenario + "-lite-" + Guid.NewGuid().ToString("N");
+#if UNITY_EDITOR
+                        uniqueRoundId = LiteFixtureRoundIdForTest ?? uniqueRoundId;
+#endif
+                        LocalPlayerActionScenario.ConfigureHostOptions(options, scenario!, uniqueRoundId);
+                    }
+                    else
+                    {
+                        LocalPlayerActionScenario.ConfigureHostOptions(options, scenario!);
+                    }
+                }
                 cancellationToken.ThrowIfCancellationRequested();
                 _room = await LocalTableHost.OpenRoomAsync(options, cancellationToken).ConfigureAwait(false);
                 return _room;
@@ -346,7 +678,53 @@ namespace Mahjong.Unity.App
             finally { _roomGate.Release(); }
         }
 
-        private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource
+        private string ConfiguredProfile => _localLiteMode ? LocalAiProfiles.Basic : LocalAiProfiles.LegacyHeuristic;
+
+        private static readonly TimeSpan LocalDiscardDelay = TimeSpan.FromSeconds(2);
+
+        private LocalAiOptions CreateProductRoundAi(LocalMatchFixtureKind fixtureKind = LocalMatchFixtureKind.None)
+        {
+            var ai = new LocalAiOptions { ProfileId = ClubMenu.AiCheats ? LocalAiProfiles.RandomCheatBasic : ConfiguredProfile, AllowCheats = ClubMenu.AiCheats };
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            if (fixtureKind == LocalMatchFixtureKind.None)
+            {
+                ai.DiscardDelay = LocalDiscardDelay;
+                ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
+                    Path.Combine(_localAiRoot, "python", "python.exe"),
+                    Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+            }
+#endif
+            return ai;
+        }
+
+#if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private sealed class LiteModelDiagnostics : ILocalAiDecisionObserver
+        {
+            public void OnDecision(LocalAiDecisionRecord record)
+            {
+                if (record.Seat >= 0 && record.Seat < 4)
+                {
+                    if (record.ReasonCode == "ORDINARY_MODEL_CALLS" && long.TryParse(record.Detail, out long calls)) Interlocked.Add(ref LiteModelCalls[record.Seat], calls);
+                    if (record.ReasonCode == "ORDINARY_MODEL_APPLIED") Interlocked.Increment(ref LiteModelApplied[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_POLICY_FALLBACK") Interlocked.Increment(ref LiteModelFallbacks[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FORCED_SELECTED") Interlocked.Increment(ref LiteForcedSelected[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FORCED_APPLIED") Interlocked.Increment(ref LiteForcedApplied[record.Seat]);
+                    if (record.ReasonCode == "ORDINARY_FALLBACK_APPLIED") Interlocked.Increment(ref LiteFallbackApplied[record.Seat]);
+                }
+                if (record.ReasonCode == "ORDINARY_MODEL_INFERRED" || record.ReasonCode == "ORDINARY_MODEL_CALLS" || record.ReasonCode == "ORDINARY_MODEL_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_FORCED_SELECTED" || record.ReasonCode == "ORDINARY_FORCED_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_POLICY_FALLBACK" || record.ReasonCode == "ORDINARY_POLICY_STALE" ||
+                    record.ReasonCode == "ORDINARY_POLICY_NOT_APPLIED" || record.ReasonCode == "ORDINARY_FALLBACK_APPLIED" ||
+                    record.ReasonCode == "ORDINARY_FALLBACK_NOT_APPLIED")
+                    UnityEngine.Debug.Log("LOCAL_AI1300 seat=" + record.Seat + " version=" + record.StateVersion +
+                        " reason=" + record.ReasonCode + " detail=" + record.Detail +
+                        (record.ReasonCode == "ORDINARY_MODEL_INFERRED"
+                            ? " verified_model_sha256=9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0 verified_encoder_sha256=3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076" : string.Empty));
+            }
+        }
+#endif
+
+        private sealed class LocalTableTicketChannel : ITableChannel, ILocalTableTicketSource, ILocalWallPositionSource, ILocalFreshOpeningSource
         {
             private readonly ITableChannel _inner;
 
@@ -359,6 +737,20 @@ namespace Mahjong.Unity.App
             public string SessionTicket { get; }
 
             public bool IsOpen => _inner.IsOpen;
+            public bool IsInitialOpeningConnection => _inner is ILocalFreshOpeningSource source && source.IsInitialOpeningConnection;
+            public bool TryConsumeFreshOpening(out ulong version, out ulong sequence)
+            {
+                version = 0; sequence = 0;
+                return _inner is ILocalFreshOpeningSource source && source.TryConsumeFreshOpening(out version, out sequence);
+            }
+
+            public bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+                ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out Mahjong.Contracts.LocalWallPositionView? positions)
+            {
+                positions = null;
+                return _inner is ILocalWallPositionSource source && source.TryGetLocalWallPositions(sessionId, roundId,
+                    seat, bindingEpoch, stateVersion, eventSeq, streamVersion, projectionSeq, out positions);
+            }
 
             public Task OpenAsync(TableChannelConnectRequest request, CancellationToken cancellationToken) =>
                 _inner.OpenAsync(request, cancellationToken);

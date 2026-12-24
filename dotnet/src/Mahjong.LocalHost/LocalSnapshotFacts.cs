@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Mahjong.Contracts;
 using Mahjong.Domain;
 using Mahjong.Domain.Cheat;
+using Mahjong.Domain.Stacking;
 using Mahjong.TableRuntime;
 
 namespace Mahjong.LocalHost
@@ -30,6 +31,7 @@ namespace Mahjong.LocalHost
 
         private readonly LocalHostEnvironment _environment;
         private readonly ITableClock _clock;
+        private readonly CheatState _initialCheatState;
 
         internal Func<Mahjong.Domain.Rules.RoundSettlementCalculation?>? SettlementProvider { get; set; }
 
@@ -41,10 +43,14 @@ namespace Mahjong.LocalHost
 
         internal Func<int, bool>? RiichiFuritenProvider { get; set; }
 
-        public LocalSnapshotFacts(LocalHostEnvironment environment, ITableClock clock)
+        public LocalSnapshotFacts(
+            LocalHostEnvironment environment,
+            ITableClock clock,
+            LocalTableHostOptions? options = null)
         {
             _environment = environment;
             _clock = clock;
+            _initialCheatState = options == null ? InitialCheatState : CreateInitialCheatState(options);
         }
 
         public RoundStateMachine CreateInitialRound(LocalTableHostOptions options)
@@ -60,6 +66,38 @@ namespace Mahjong.LocalHost
                 0);
         }
 
+        internal ShuffleSeeThroughResolution ResolveOpening(LocalTableHostOptions options, string roundId, bool allowTargets)
+        {
+            var state = options.MatchCheatState ?? CreateInitialCheatState(options);
+            var selections = new ShuffleSelection?[4];
+            if (options.OpeningSelections != null)
+                for (int i = 0; i < 4; i++) selections[i] = options.OpeningSelections[i];
+            else if (options.OpeningShuffleTarget.HasValue)
+                selections[0] = new ShuffleSelection(options.OpeningShuffleTarget.Value);
+            var declarations = options.ConfirmedSeeThroughSeats?.Invoke(roundId) ?? Array.Empty<int>();
+            foreach (int seat in declarations)
+            {
+                if ((uint)seat > 3) throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Invalid see-through seat.");
+                selections[seat] = new ShuffleSelection(selections[seat]?.Target, seeThrough: true);
+            }
+            var ai = options.Ai;
+            if (allowTargets && ai.AllowOpeningShuffle && ai.AllowCheats &&
+                ai.ProfileId == LocalAiProfiles.RandomCheatBasic && ai.MaxSpendPerRound >= ShuffleSelection.TargetCost)
+            {
+                for (int seat = 0; seat < 4; seat++)
+                {
+                    if (options.SeatPlan.Contains(seat) || selections[seat] != null ||
+                        state.Ledger.BalanceOf(seat) - ShuffleSelection.TargetCost < ai.ReservePoints) continue;
+                    if (_environment.ResolveDouble() < 0.20)
+                        selections[seat] = new ShuffleSelection((ShuffleTarget)_environment.ResolveInt(6));
+                }
+            }
+            var resolution = ShuffleSeeThroughResolver.Resolve(selections, seeThroughEnabled: true);
+            options.MatchCheatState = resolution.SettleOpening(state, roundId);
+            options.OpeningResolved = true;
+            return resolution;
+        }
+
         public RoundStateMachine CreateRound(
             LocalTableHostOptions options,
             string roundId,
@@ -68,7 +106,9 @@ namespace Mahjong.LocalHost
             int roundNumber,
             int honba,
             IReadOnlyList<long> scores,
-            int riichiSticks)
+            int riichiSticks,
+            bool automaticFourWinds = false,
+            bool? automaticFourKans = null)
         {
             if (options == null)
             {
@@ -90,6 +130,19 @@ namespace Mahjong.LocalHost
             }
 
             RecordedRandomDraw wall = RecordedRandomDraw.Create(roundId + "-wall", order);
+            IReadOnlyList<SeatShufflePlan>? openingPlans = null;
+            var resolution = ResolveOpening(options, roundId, allowTargets: true);
+            openingPlans = resolution.EffectivePlans;
+            if (resolution.EffectiveCasterCount > 0)
+            {
+                ShuffleSynthesisResult shaped = ShuffleWallSynthesizer.ShapeAndRecord(
+                    roundId + "-opening-shuffle", order, _environment.ResolveDouble, dealerSeat,
+                    openingPlans, new ShuffleConfig(enabled: true, seeThroughEnabled: true));
+                if (!shaped.IsSuccess || shaped.Wall == null)
+                    throw new LocalTableException(LocalTableErrorKind.Unavailable,
+                        "Opening shuffle failed: " + shaped.Error?.Code);
+                wall = shaped.Wall;
+            }
             TilePositionMap dealt = TilePositionMap.CreateDealt(wall, dealerSeat);
             var spec = new RoundSpec(
                 roundId,
@@ -98,7 +151,10 @@ namespace Mahjong.LocalHost
                 roundNumber,
                 honba,
                 scores,
-                riichiSticks);
+                riichiSticks,
+                options.ConfirmSeatZeroDraw,
+                automaticFourWinds,
+                automaticFourKans ?? (options.CheatLifecycleMode == CheatLifecycleMode.RuntimeArming));
             return RoundStateMachine.CreateDealt(spec, dealt, RoundPhase.CheatWindow);
         }
 
@@ -119,7 +175,7 @@ namespace Mahjong.LocalHost
                     ? SeatControllerKind.LocalHuman
                     : SeatControllerKind.Computer;
             var registry = new ControlRegistry(new DisconnectPolicy(), controllers);
-            var clock = new DecisionClock(new DecisionClockConfig(20_000L, 3_000L, ReserveScope.Round));
+            var clock = new DecisionClock(ConfigureDecisionClock(options.UseFourSecondTurns));
             clock.BeginRound(round.RoundId, 0L);
             ulong utc = NowUtc();
             string boot = _environment.ResolveId();
@@ -169,6 +225,25 @@ namespace Mahjong.LocalHost
                 0L,
                 Array.Empty<TableEventRecord>(),
                 Array.Empty<TableCommandBinding>());
+        }
+
+        internal static DecisionClockConfig ConfigureDecisionClock(bool useFourSecondTurns) =>
+            useFourSecondTurns
+                ? new DecisionClockConfig(baseMillis: 4_000L, reserveMillis: 20_000L)
+                : new DecisionClockConfig(baseMillis: 20_000L, reserveMillis: 3_000L);
+
+        internal static CheatState CreateInitialCheatState(LocalTableHostOptions options)
+        {
+            if (options.MatchCheatState != null) return options.MatchCheatState;
+            CheatState state = CheatState.Initialize(
+                CheatEconomy,
+                options.PlayerCharacterId,
+                options.CheatLifecycleMode);
+            string id = options.PlayerCharacterId;
+            return state.WithTileMarks(options.CarriedTileMarks ?? LocalTableHostOptions.CreateMarks(
+                options.SnailSeatMask | (id == PlayerCharacterIds.Snail ? 1 : 0),
+                options.SkunkSeatMask | (id == PlayerCharacterIds.Skunk ? 1 : 0),
+                options.OwlSeatMask | (id == PlayerCharacterIds.Owl ? 1 : 0)));
         }
 
         public TableProjectionContextData Capture(TableProjectionContextRequest request)
@@ -225,6 +300,7 @@ namespace Mahjong.LocalHost
             }
             var publicFacts = new List<TableSeatPublicFacts>(4);
             var privateFacts = new List<TableSeatPrivateFacts>(4);
+            var concealedMeldFacts = new List<TablePublicConcealedMeldFact>();
             int[] discardCounters = new int[4];
             var projectionEvents = new List<(RoundEventType Type, int Seat, TileId? Tile)>();
             if (round.RoundId.StartsWith("c04-", StringComparison.Ordinal))
@@ -313,6 +389,8 @@ namespace Mahjong.LocalHost
 
                     if (meld.Kind == RoundMeldKind.ClosedKan)
                     {
+                        // The public projection gets only an identity-free placeholder.
+                        concealedMeldFacts.Add(new TablePublicConcealedMeldFact(seat));
                         melds.Add(new TableMeldFact(
                             ProtocolMeldType.ClosedKan,
                             tiles,
@@ -384,12 +462,13 @@ namespace Mahjong.LocalHost
                 round.RoundId,
                 request.StateVersion,
                 1UL,
-                InitialCheatState,
+                _initialCheatState,
                 publicFacts,
                 privateFacts,
                 session,
                 new TableProjectionPolicy(false, round.IsFinished, round.IsFinished),
-                BuildEventFacts(request));
+                BuildEventFacts(request),
+                concealedMeldFacts);
         }
 
         private IReadOnlyList<TableProjectionEventFact> BuildEventFacts(TableProjectionContextRequest request)

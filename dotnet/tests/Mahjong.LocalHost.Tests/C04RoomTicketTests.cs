@@ -17,6 +17,80 @@ namespace Mahjong.LocalHost.Tests
     public sealed class C04RoomTicketTests
     {
         [Fact]
+        public async Task ClosedKanKeepsOtherSeatsAndSpectatorsLiveWithoutExposingTileIds()
+        {
+            await using var harness = new P41Harness();
+            harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(new[] { 0, 1 });
+            LocalPlayerActionScenario.ConfigureHostOptions(harness.Options, LocalPlayerActionScenario.ClosedKan);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            CancellationToken ct = timeout.Token;
+
+            await using LocalTableRoom room = await LocalTableHost.OpenRoomAsync(harness.Options, ct);
+            await using RoomSession owner = await RoomSession.OpenPlayerAsync(room, 0, "kan-owner", ct);
+            await using RoomSession peer = await RoomSession.OpenPlayerAsync(room, 1, "kan-peer", ct);
+            await using RoomSession spectator = await RoomSession.OpenSpectatorAsync(room, "kan-spectator", ct);
+            var ownerEvents = new List<TableVisibleEvent>();
+            var peerEvents = new List<TableVisibleEvent>();
+            var spectatorEvents = new List<TableVisibleEvent>();
+            owner.Session.SnapshotChanged += (_, e) => ownerEvents.AddRange(e.VisibleEvents);
+            peer.Session.SnapshotChanged += (_, e) => peerEvents.AddRange(e.VisibleEvents);
+            spectator.Session.SnapshotChanged += (_, e) => spectatorEvents.AddRange(e.VisibleEvents);
+
+            async Task<ulong> SubmitAsync(ProtocolActionType kind, CancellationToken token)
+            {
+                while (owner.Session.PlayerSnapshot?.PrivateView?.Decision?.Actions.Any(
+                    candidate => candidate.ActionType == (uint)kind) != true)
+                    await owner.Session.PumpOnceAsync(token);
+
+                PlayerSnapshot before = owner.Session.PlayerSnapshot!;
+                var decision = before.PrivateView.Decision;
+                var action = decision.Actions.First(candidate => candidate.ActionType == (uint)kind);
+                BusinessPayload payload = CommandPayloadFactory.SubmitAction(
+                    before.RoundId, decision.DecisionId, decision.ControlEpoch, kind,
+                    tileIds: action.TileIds.ToArray(), optionId: action.OptionId);
+                var command = new ProtocolCommand(CommandKind.SubmitAction, payload,
+                    new RequestId("kan-stream-" + kind), owner.Session.Binding!.Scope.ScopeId,
+                    new StateVersion(before.StateVersion), new RoundId(before.RoundId),
+                    new DecisionId(decision.DecisionId), new ControlEpoch(decision.ControlEpoch));
+                Assert.True((await owner.Session.SubmitAsync(command, token)).Sent);
+                return checked(before.StateVersion + 1UL);
+            }
+
+            static async Task PumpPlayerAsync(TableSession session, ulong version, CancellationToken ct)
+            {
+                while (session.PlayerSnapshot!.StateVersion < version)
+                    await session.PumpOnceAsync(ct);
+                Assert.Equal(TableConnectionState.Ready, session.State);
+            }
+
+            ulong kanVersion = await SubmitAsync(ProtocolActionType.DeclareKan, ct);
+            await PumpPlayerAsync(owner.Session, kanVersion, ct);
+            await PumpPlayerAsync(peer.Session, kanVersion, ct);
+            await PumpUntilPublicVersionAsync(spectator.Session, kanVersion, ct);
+
+            TableVisibleEvent FindKan(List<TableVisibleEvent> events) =>
+                Assert.Single(events, item => item.Type == ProtocolEventType.KanDeclared &&
+                    item.CommandVersion == kanVersion && item.Seat == 0);
+            TableVisibleEvent ownKan = FindKan(ownerEvents);
+            Assert.Equal(ProtocolMeldType.ClosedKan, ownKan.Payload.KanType);
+            Assert.Equal(4, ownKan.TileIds.Count);
+            Assert.Equal(ownKan.TileIds.ToArray(), owner.Session.PlayerSnapshot!.PrivateView.OwnerMelds[0].TileIds.ToArray());
+            foreach (TableVisibleEvent redacted in new[] { FindKan(peerEvents), FindKan(spectatorEvents) })
+            {
+                Assert.Equal(ProtocolMeldType.ClosedKan, redacted.Payload.KanType);
+                Assert.Empty(redacted.TileIds);
+                Assert.Null(redacted.Payload.Meld);
+            }
+
+            ulong discardVersion = await SubmitAsync(ProtocolActionType.DiscardTile, ct);
+            await PumpPlayerAsync(peer.Session, discardVersion, ct);
+            await PumpUntilPublicVersionAsync(spectator.Session, discardVersion, ct);
+            Assert.Contains(peerEvents, item => item.Type == ProtocolEventType.TileDiscarded &&
+                item.CommandVersion == discardVersion && item.Seat == 0);
+        }
+
+        [Fact]
         public async Task Four_players_and_spectator_share_one_room_with_owner_scoped_snapshots()
         {
             await using var harness = new P41Harness();

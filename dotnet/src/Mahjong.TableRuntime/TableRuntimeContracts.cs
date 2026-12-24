@@ -115,6 +115,21 @@ namespace Mahjong.TableRuntime
         /// </summary>
         public Action<TableFuritenSnapshot>? FuritenCommitted { get; set; }
 
+        /// <summary>Trusted host-only seat request projection, invoked inside the actor capture.</summary>
+        public ITableAiRequestSource? AiRequestSource { get; set; }
+
+        /// <summary>Optional responder finder for authoritative offer-timeout tsumogiri discards.</summary>
+        public Func<RoundStateMachine, int, TileId, IReadOnlyList<int>>? DiscardEligibilityProvider { get; set; }
+
+        /// <summary>
+        /// Explicit opt-in for single-player/local owners to receive authorized mark area/seat/riverPosition
+        /// semantics on their own <see cref="TileMarkView"/>. Leaves P3.2a/remote redaction untouched when false.
+        /// </summary>
+        public bool RevealMarkedTileLocations { get; set; }
+
+        /// <summary>Local-only opt-in for identity-free physical wall slot positions.</summary>
+        public bool RevealLocalWallPositions { get; set; }
+
         internal void Validate()
         {
             if (string.IsNullOrWhiteSpace(RoomId))
@@ -364,11 +379,14 @@ namespace Mahjong.TableRuntime
     {
         OffTurnExpiry = 0,
         ImmediateExpiry = 1,
-        BeamExpiry = 2
+        BeamExpiry = 2,
+        RuntimeOfferTimeoutAndTsumogiri = 3
     }
 
     public sealed class TableCheatSystemJournal
     {
+        private readonly ReadOnlyCollection<int>? _discardEligibleSeats;
+
         public TableCheatSystemJournal(
             RoundCheatSystemAction action,
             int seat,
@@ -376,7 +394,8 @@ namespace Mahjong.TableRuntime
             long nowMillis,
             int roundOrdinal,
             SleeveBloomDrawKind lastDrawKind,
-            string? bootId = null)
+            string? bootId = null,
+            IReadOnlyList<int>? discardEligibleSeats = null)
         {
             if (!Enum.IsDefined(typeof(RoundCheatSystemAction), action))
             {
@@ -400,6 +419,9 @@ namespace Mahjong.TableRuntime
             RoundOrdinal = roundOrdinal;
             LastDrawKind = lastDrawKind;
             BootId = bootId ?? string.Empty;
+            _discardEligibleSeats = discardEligibleSeats == null
+                ? null
+                : new ReadOnlyCollection<int>(new List<int>(discardEligibleSeats));
         }
 
         public RoundCheatSystemAction Action { get; }
@@ -415,6 +437,8 @@ namespace Mahjong.TableRuntime
         public SleeveBloomDrawKind LastDrawKind { get; }
 
         public string BootId { get; }
+
+        public IReadOnlyList<int>? DiscardEligibleSeats => _discardEligibleSeats;
     }
 
     /// <summary>

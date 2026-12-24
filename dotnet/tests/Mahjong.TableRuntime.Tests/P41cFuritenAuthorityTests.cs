@@ -21,6 +21,42 @@ namespace Mahjong.TableRuntime.Tests
     /// </summary>
     public sealed class P41cFuritenAuthorityTests
     {
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task DiscardRespondersAreDerivedAfterAuthorityFence(bool hasResponder)
+        {
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            RoundStateMachine round = P31Fixtures.Dealt("round-1");
+            int calls = 0;
+            await using N2DurableHarness harness = await N2DurableHarness.CreateAsync(round,
+                configure: options => options.DiscardEligibilityProvider = (current, seat, tile) =>
+                {
+                    calls++;
+                    Assert.Same(round, current);
+                    Assert.Equal(round.CurrentSeat, seat);
+                    Assert.Equal(round.Tiles.DrawnTile!.Value.Tile, tile);
+                    return hasResponder ? new[] { (seat + 1) % 4 } : Array.Empty<int>();
+                });
+            TileId discard = round.Tiles.DrawnTile!.Value.Tile;
+            var submitted = RoundCommand.Discard(round.RoundId, round.CurrentSeat, discard, new[] { (round.CurrentSeat + 2) % 4 });
+            var stale = await harness.Actor.SubmitAsync(Envelope(harness, submitted, "discard-stale", 1UL), ct);
+            Assert.NotEqual(TableOperationStatus.Accepted, stale.Status);
+            Assert.Equal(0, calls);
+            var accepted = await harness.Actor.SubmitAsync(Envelope(harness, submitted, "discard-authority", 0UL), ct);
+            Assert.Equal(TableOperationStatus.Accepted, accepted.Status);
+            Assert.Equal(1, calls);
+            RoundStateMachine next = harness.Actor.GetRoundStateForHost();
+            if (hasResponder)
+            {
+                Assert.Equal(RoundPhase.ResponseWindow, next.Phase);
+                Assert.Contains((round.CurrentSeat + 1) % 4, next.Window!.EligibleSeats);
+                Assert.DoesNotContain((round.CurrentSeat + 2) % 4, next.Window.EligibleSeats);
+            }
+            else Assert.NotEqual(RoundPhase.ResponseWindow, next.Phase);
+            Assert.Equal(136, TilePositionMap.Validate(next.Tiles).AssignedCount);
+        }
+
         [Fact]
         public async Task PassOnAuthoritativeRonCandidateSetsTemporaryFuritenInTheCommit()
         {

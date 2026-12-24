@@ -137,7 +137,7 @@
   const PORTRAIT_SHEET = {
     octopus: 'roster', magpie: 'roster', fox: 'roster',
     monkey: 'roster', penguin: 'roster', panda: 'roster',
-    tiger: 'extra', crow: 'extra'
+    tiger: 'extra', crow: 'extra', snail: 'snail', skunk: 'skunk', owl: 'owl'
   };
 
 
@@ -185,6 +185,24 @@
       notes: ['当前规则下不启用额外一组']
     },
     {
+      id: 'snail', name: '蜗牛', en: 'SNAIL', trait: '一路留痕',
+      desc: '每次落汗多标记 1 张牌。花 10 点，选满 4 张手牌。',
+      affects: '落汗 · 每次 3 张 → 4 张',
+      notes: ['最多同时标记 3 组，共 12 张', '当局生效，之后两局仍可追踪']
+    },
+    {
+      id: 'skunk', name: '臭鼬', en: 'SKUNK', trait: '余味悠长',
+      desc: '落汗时，每张牌独立判定，有 50% 的概率多留一局。',
+      affects: '落汗 · 后续可追踪 2 局或 3 局',
+      notes: ['每次花 10 点选 3 张，最多同时标记 12 张', '左下角的 3 表示这张牌多留了一局', '被看破时，延长的标记也会清除']
+    },
+    {
+      id: 'owl', name: '猫头鹰', en: 'OWL', trait: '明察秋毫',
+      desc: '发牌前使用看破，每清除一张对手的落汗牌获得 2 点，每抵消一次偷天换日获得 10 点。',
+      affects: '看破 · 消耗 10 点，奖励可叠加',
+      notes: ['同一张实体牌只奖励一次，不计自己的标记', '例：看破 3 张落汗和 1 次偷天换日，净赚 6 点', '开启 AI 千术对局，让对手参与出千']
+    },
+    {
       id: 'crow', name: '乌鸦', en: 'CROW', trait: '折价',
       desc: '偷梁换柱的出千点费用减少 2 点。',
       affects: '偷梁换柱 · 10 → 8 点',
@@ -199,10 +217,11 @@
   const CHAR_CHEAT = {
     octopus: 'sleeveBloom', magpie: 'tileMark', fox: 'beamSwap',
     monkey: 'tileMark', penguin: 'sleeveBloom', panda: 'beamSwap',
-    tiger: 'tileMark', crow: 'beamSwap'
+    tiger: 'tileMark', crow: 'beamSwap', snail: 'tileMark', skunk: 'tileMark'
   };
 
   function charCheatLabel(charId) {
+    if (charId === 'owl') return { glyph: '眼', name: '看破' };
     if (charId === 'monkey' || charId === 'panda') return { glyph: '术', name: '三绝技' };
     const id = CHAR_CHEAT[charId];
     const c = id ? CHEAT_BY_ID[id] : null;
@@ -216,8 +235,8 @@
   const CHEATS = [
     {
       id: 'tileMark', name: '落汗', en: 'TILE_MARK', glyph: '汗', baseCost: 10,
-      desc: '在手牌中选择 3 张实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。',
-      notes: ['每局最多同时维持 12 张标记牌', '标记在对手手中仍可辨认牌面', '当局立即生效，另持续后续 2 局'],
+      desc: '从手牌中选择 3 张实体牌，蜗牛选 4 张。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。',
+      notes: ['每局最多同时维持 12 张标记牌', '标记在对手手中仍可辨认牌面', '当局生效，另持续 2 局。臭鼬的每张标记有 50% 概率延长 1 局'],
       warn: '思考超时仅禁止新施术，已施费用不退。'
     },
     {
@@ -568,7 +587,10 @@
     const round = state.round;
     const char = currentChar();
     const base = CHEAT_BY_ID[techId].baseCost;
-    if (techId === 'tileMark') return { cost: base, base: base, notes: [] };
+    if (techId === 'tileMark') {
+      return { cost: base, base: base, notes: markSize() === 4 ? ['一路留痕 · 每次标记 4 张'] :
+        isSkunk() ? ['余味悠长 · 每张有 50% 概率多留 1 局'] : [] };
+    }
     let cost = base;
     const notes = [];
 
@@ -601,6 +623,15 @@
     return { cost: Math.max(0, cost), base: base, notes: notes };
   }
 
+  function isSkunk() {
+    return (state.round ? state.round.seats[0].charId : state.characterId) === 'skunk';
+  }
+
+  function markSize() {
+    const owner = state.round ? state.round.seats[0].charId : state.characterId;
+    return owner === 'snail' ? 4 : 3;
+  }
+
   function maxMarks() {
     return 12;
   }
@@ -626,7 +657,41 @@
     return shuffled.slice(0, 3);
   }
 
-  function createRound(seed, previous) {
+  function resolveOpening(round, previous, seeThrough) {
+    const marked = new Set();
+    let blocked = 0;
+    for (const seat of round.seats.slice(1)) {
+      seat.marks = {};
+      const old = previous && previous.seats[seat.seat].marks;
+      for (const [id, left] of Object.entries(old || {})) {
+        if (left <= 0) continue;
+        if (seeThrough) marked.add(id);
+        else seat.marks[id] = left - 1;
+      }
+      if (!round.aiCheats || Math.random() >= 0.2) continue;
+      seat.points -= 30;
+      if (seeThrough) { blocked++; continue; }
+      // The demo uses one same-suit exchange from the live wall to model a target.
+      const suit = 'mps'[Math.floor(Math.random() * 3)];
+      const from = seat.hand.findIndex(t => t.c[0] !== suit);
+      const to = round.wall.findIndex(t => t.c[0] === suit);
+      if (from >= 0 && to >= 0) [seat.hand[from], round.wall[to]] = [round.wall[to], seat.hand[from]];
+    }
+    if (!seeThrough) return;
+    const hits = '落汗 ' + marked.size + ' 张，偷天换日 ' + blocked + ' 次';
+    round.points -= 10;
+    round.ledger.push({ tech: '看破', cost: 10, trait: hits });
+    const reward = round.seats[0].charId === 'owl' ? marked.size * 2 + blocked * 10 : 0;
+    if (reward) {
+      round.ledger.push({ tech: '明察秋毫', cost: -reward, trait: hits });
+      round.traitLog.push(hits + '，获得 ' + reward + ' 点');
+    }
+    round.points += reward;
+    round.seats[0].points = round.points;
+    round.logs.push({ text: '看破消耗 10 点 · ' + hits + ' · 奖励 ' + reward + ' 点', kind: 'trait' });
+  }
+
+  function createRound(seed, previous, seeThrough) {
     // Give each physical copy its identity before shuffling it into a new position.
     const wall = shuffle(buildWall().map(function (c, i) { return { c: c, u: i + 1 }; }), seed || (Date.now() & 0x7fffffff));
     const remaining = {};
@@ -649,6 +714,8 @@
     }
     const round = {
       index: previous ? previous.index + 1 : 1,
+      aiCheats: previous ? previous.aiCheats : !!$('#ai-cheats').checked,
+      seeThrough: !!seeThrough, ledger: [], traitLog: [],
       phase: 'playing',
       hand: [],
       drawn: null,
@@ -684,7 +751,7 @@
       }
     }
     round.hand = sortHand(round.hand);
-    logLine('发牌完成，庄家「' + currentChar().name + '」起手 13 张 + 摸牌 1 张。', '');
+    resolveOpening(round, previous, seeThrough);
     return round;
   }
 
@@ -829,7 +896,7 @@
           return '<li class="char-detail__row"><span class="dot dot--warn" aria-hidden="true"></span><span>' + esc(n) + '</span></li>';
         }).join('') +
         '<li class="char-detail__row"><span class="dot dot--warn" aria-hidden="true"></span>' +
-        '<span><b>边界：</b>角色只加强三大绝技或改变费用，没有独立的新技能。</span></li>' +
+        '<span><b>边界：</b>开局前选好角色，整场沿用同一特性。</span></li>' +
         '</ul>' +
         '<div class="char-detail__foot">' +
         '<button type="button" class="btn ' + (locked ? '' : 'btn--primary') + '" data-action="toggle-lock" data-id="' + c.id + '">' +
@@ -1212,8 +1279,8 @@
       return { ok: false, why: '出千点不足（需要 ' + priced.cost + ' 点，现有 ' + round.points + ' 点）。', priced: priced };
     }
     if (techId === 'tileMark') {
-      if (round.hand.concat(round.drawn || []).filter(t => round.remaining[t.u] == null).length < 3) return { ok: false, why: '手牌不足 3 张，无法标记。', priced: priced };
-      if (round.marks.length + 3 > maxMarks()) {
+      if (round.hand.concat(round.drawn || []).filter(t => round.remaining[t.u] == null).length < markSize()) return { ok: false, why: '可用手牌不足 ' + markSize() + ' 张。', priced: priced };
+      if (round.marks.length + markSize() > maxMarks()) {
         return { ok: false, why: '标记已达上限（' + maxMarks() + ' 张）。', priced: priced };
       }
     }
@@ -1237,10 +1304,11 @@
     if (!box) return;
     box.innerHTML = CHEATS.map(function (c) {
       const av = cheatAvailability(c.id);
-      const notes = av.priced.notes.length
-        ? '<span class="cheat-btn__cost">原价 ' + av.priced.base + ' · 本次 ' + av.priced.cost + ' 点</span>' +
-          '<span class="cheat-btn__id">' + esc(av.priced.notes.join('；')) + '</span>'
-        : '<span class="cheat-btn__cost">消耗 ' + av.priced.cost + ' 出千点</span>';
+      const price = av.priced.cost === av.priced.base
+        ? '消耗 ' + av.priced.cost + ' 出千点'
+        : '原价 ' + av.priced.base + ' · 本次 ' + av.priced.cost + ' 点';
+      const notes = '<span class="cheat-btn__cost">' + price + '</span>' +
+        (av.priced.notes.length ? '<span class="cheat-btn__id">' + esc(av.priced.notes.join('；')) + '</span>' : '');
       return '<button type="button" class="cheat-btn" data-action="open-cheat" data-cheat="' + c.id + '"' +
         (av.ok ? '' : ' disabled title="' + esc(av.why) + '"') + '>' +
         '<span class="cheat-btn__glyph" aria-hidden="true">' + esc(c.glyph) + '</span>' +
@@ -1320,7 +1388,7 @@
         '本地 PNG 只作场景层与角色肖像，<b>所有文字、牌面、状态与按钮均由 HTML/CSS/JS 绘制</b>。</li>' +
         '<li>房间、牌局、角色、结算数据全部由本地脚本生成，属于<b>演示模拟数据</b>，不来自任何服务器。</li>' +
         '<li>原型<b>不会发起任何网络请求</b>，也不包含用户账户、全自动撮合匹配、TLS/加密信道等未实现功能。</li>' +
-        '<li>动物角色为<b>原型提出的可选角色</b>，只加强三大绝技或改变费用，<b>尚未在真实游戏中落地</b>。</li>' +
+        '<li>角色可以强化绝技、改变费用或提升看破收益。</li>' +
         '<li>真实游戏侧仍以原有实现为准：三大绝技落汗 / 袖里藏花 / 偷梁换柱、单副牌 136 张物理守恒、独立出千点账户。</li>' +
         '<li>费用、标记上限等数值沿用原型假设，便于展示交互；与生产规则如有出入，以生产实现为准。</li>' +
         '</ul></div>';
@@ -1378,6 +1446,7 @@
     const round = state.round;
     const char = currentChar();
 
+    $('#next-see-through').checked = !!(round && round.seeThrough);
     const results = buildDemoResults(round);
     const winner = results[0];
 
@@ -1397,7 +1466,7 @@
     const ledgerRows = (round && round.ledger ? round.ledger : []).map(function (e) {
       return '<div class="ledger__row"><span>' + esc(e.tech) + '</span>' +
         '<span>' + esc(e.trait || '—') + '</span>' +
-        '<b>-' + e.cost + ' 点</b></div>';
+        '<b>' + (e.cost < 0 ? '+' : '−') + Math.abs(e.cost) + ' 点</b></div>';
     }).join('') || '<div class="ledger__row"><span>本局未使用出千绝技</span><span>—</span><b>0 点</b></div>';
 
     const totalCost = (round && round.ledger ? round.ledger : [])
@@ -1409,7 +1478,7 @@
 
     box.innerHTML =
       '<div class="settle-hero"><div>' +
-      '<div class="settle-hero__title">' + esc(winner.name) + ' 和了（演示）</div>' +
+      '<div class="settle-hero__title">' + esc(winner.name) + (winner.score > 0 ? ' 和了（演示）' : ' 本局结算（演示）') + '</div>' +
       '<div class="settle-hero__sub">东风战 第 ' + (round ? round.index : 1) + ' 局 · ' +
       esc(winner.yaku) + ' · ' + esc(winner.score) + ' 点</div></div>' +
       '<div><span class="tag tag--gold">演示模拟数据</span>' +
@@ -1422,7 +1491,7 @@
       '<div class="ledger"><h3 class="panel__title">出千账本 <span class="panel__sub">本局 ' + esc(char.name) +
       ' 的绝技使用与费用</span></h3>' +
       '<div class="ledger__rows">' + ledgerRows + '</div>' +
-      '<div class="ledger__total"><span>本局出千点合计消耗</span><b>' + totalCost + ' 点</b></div>' +
+      '<div class="ledger__total"><span>本局出千点净变化</span><b>' + (totalCost < 0 ? '+' : '') + (-totalCost) + ' 点</b></div>' +
       '<div class="ledger__total"><span>当前出千点余额</span><b>' + (round ? round.points : 0) + ' 点</b></div>' +
       '</div>';
   };
@@ -1438,8 +1507,8 @@
         charId: s.charId,
         score: score,
         yaku: isMe ? (round && round.phase === 'win' ? '立直 · 断幺九 · 门前清' : '未和了（演示数据）') : yakuPool[i % yakuPool.length],
-        points: s.points,
-        pointsDelta: s.points - 100
+        points: isMe ? round.points : s.points,
+        pointsDelta: (isMe ? round.points : s.points) - 100
       };
     });
     results.sort(function (a, b) { return b.score - a.score; });
@@ -1533,7 +1602,7 @@
     const foot = document.createElement('div');
     foot.innerHTML =
       '<button type="button" class="btn btn--ghost" data-action="close-modal">取消</button>' +
-      '<button type="button" class="btn btn--primary" data-action="confirm-tile-mark" disabled>确认落汗（3 张）</button>';
+      '<button type="button" class="btn btn--primary" data-action="confirm-tile-mark" disabled>确认落汗（' + markSize() + ' 张）</button>';
 
     function renderBody() {
       const priced = resolveCost('tileMark');
@@ -1550,20 +1619,20 @@
 
       body.innerHTML =
         '<div class="cast-legend"><span class="cast-legend__glyph" aria-hidden="true">汗</span>' +
-        '<span>落汗 · 从手牌中选 <strong>3 张</strong>实体牌留下微痕标记；标记上限 ' + maxMarks() +
+        '<span>落汗 · 从手牌中选 <strong>' + markSize() + ' 张</strong>实体牌留下微痕标记；标记上限 ' + maxMarks() +
         ' 张（当前 ' + round.marks.length + ' 张）。</span></div>' +
-        costPreviewHTML(priced, { extra: '已选 ' + selected.length + ' / 3' }) +
-        '<p class="note">从手牌中选择 <strong>3 张</strong>实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。' +
+        costPreviewHTML(priced, { extra: '已选 ' + selected.length + ' / ' + markSize() }) +
+        '<p class="note">从手牌中选择 <strong>' + markSize() + ' 张</strong>实体牌留下微痕标记。标记牌进入对手手牌时可识别牌面，打入牌河时精准定位。' +
         '标记上限 <strong>' + maxMarks() + '</strong> 张（当前 ' + round.marks.length + ' 张）。</p>' +
         '<div class="pick-grid pick-grid--mark">' + picks + '</div>' +
         '<p class="note note--warn">左下角数字代表之后还能看几局。显示 0 时本局仍可见，结算后清除。</p>';
       const confirmBtn = $('[data-action="confirm-tile-mark"]', foot);
-      if (confirmBtn) confirmBtn.disabled = selected.length !== 3;
+      if (confirmBtn) confirmBtn.disabled = selected.length !== markSize();
     }
 
     const overlay = openModal({
       title: '落汗 · TILE_MARK',
-      sub: '选择 3 张手牌留下微痕标记（演示模拟）',
+      sub: '选择 ' + markSize() + ' 张手牌留下微痕标记（演示模拟）',
       body: '<div id="tm-body"></div>',
       foot: ''
     });
@@ -1579,8 +1648,8 @@
       const uid = parseInt(btn.getAttribute('data-uid'), 10);
       const idx = selected.indexOf(uid);
       if (idx >= 0) selected.splice(idx, 1);
-      else if (selected.length < 3) selected.push(uid);
-      else { toast('最多只能选择 3 张牌。', 'warn'); return; }
+      else if (selected.length < markSize()) selected.push(uid);
+      else { toast('最多只能选择 ' + markSize() + ' 张牌。', 'warn'); return; }
       renderBody();
     });
 
@@ -1592,11 +1661,11 @@
     if (!round) return;
     const selected = $$('[data-action="toggle-mark-pick"][aria-checked="true"]', modalEl || document)
       .map(function (b) { return parseInt(b.getAttribute('data-uid'), 10); });
-    if (selected.length !== 3) { toast('请选择恰好 3 张牌。', 'warn'); return; }
+    if (selected.length !== markSize()) { toast('请选择恰好 ' + markSize() + ' 张牌。', 'warn'); return; }
 
-    if (new Set(selected).size !== 3 || round.marks.length + 3 > maxMarks() ||
+    if (new Set(selected).size !== markSize() || round.marks.length + markSize() > maxMarks() ||
         selected.some(id => round.remaining[id] != null || !round.hand.concat(round.drawn || []).some(t => t.u === id))) {
-      toast('请选择三张尚未标记的手牌。', 'warn'); return;
+      toast('请选择' + markSize() + ' 张尚未标记的手牌。', 'warn'); return;
     }
     const preview = resolveCost('tileMark');
     if (round.points < preview.cost) { toast('出千点不足。', 'warn'); return; }
@@ -1605,7 +1674,17 @@
 
     round.points -= priced.cost;
     round.usedCheats.push('tileMark');
-    selected.forEach(function (uid) { round.marks.push(uid); round.remaining[uid] = 2; });
+    let extended = 0;
+    selected.forEach(function (uid) {
+      const bonus = isSkunk() && Math.random() < 0.5;
+      round.marks.push(uid);
+      round.remaining[uid] = bonus ? 3 : 2;
+      if (bonus) extended++;
+    });
+    if (isSkunk()) {
+      priced.notes = extended ? ['余味悠长 · ' + extended + ' 张牌多留 1 局'] : [];
+      if (!extended) logLine('余味悠长 · 本次 3 张牌均保留后续 2 局。', '');
+    }
     // 落汗落点动画：水滴落在刚标记的实体牌上（降低动态效果时自动退化为静态标记）
     round.markPulse = selected.slice();
     round.ledger = round.ledger || [];
@@ -1614,7 +1693,7 @@
 
     const char = currentChar();
     if (priced.notes.length) {
-      priced.notes.forEach(function (n) { round.traitLog.push(n); });
+      priced.notes.forEach(function (n) { if (!round.traitLog.includes(n)) round.traitLog.push(n); });
       showBanner(char.id, priced.notes.join('；'));
       toast('角色特性触发：' + priced.notes.join('；'), 'trait');
       logLine('角色特性触发 · ' + priced.notes.join('；'), 'trait');
@@ -1631,7 +1710,7 @@
     later(function () { if (state.round) { state.round.markPulse = null; } }, 720);
     saveSession();
     announce('落汗成功，消耗 ' + priced.cost + ' 出千点，剩余 ' + round.points + ' 点。');
-    toast('落汗成功：已标记 3 张牌（-' + priced.cost + ' 点）。', 'cheat');
+    toast('落汗成功：已标记 ' + markSize() + ' 张牌（-' + priced.cost + ' 点）。', 'cheat');
     const btn = $('[data-action="open-cheat"][data-cheat="tileMark"]');
     if (btn) { btn.classList.remove('is-casting'); void btn.offsetWidth; btn.classList.add('is-casting'); }
   }
@@ -2016,6 +2095,7 @@
     round.turnSeat = 0;
     round.selected = null;
     renderTable();
+    saveSession();
     announce('轮到你，已摸牌 ' + tileInfo(round.drawn.c).name + '。');
     if (round.trust) {
       later(function () {
@@ -2074,6 +2154,14 @@
         }
         const draw = r.wall.shift();
         s.hand.push(draw);
+        if (r.aiCheats && !s.usedMark && s.points >= 10) {
+          const picks = s.hand.filter(t => s.marks[t.u] == null).slice(0, 3);
+          if (picks.length === 3 && Object.keys(s.marks).length <= 9) {
+            picks.forEach(t => { s.marks[t.u] = 2; });
+            s.usedMark = true;
+            s.points -= 10;
+          }
+        }
         const discard = s.hand.splice(Math.floor(Math.random() * s.hand.length), 1)[0];
         r.discards.push({ inst: discard, seat: seat });
         r.turnSeat = seat;
@@ -2156,10 +2244,7 @@
           return;
         }
         state.characterId = id;
-        if (round && round.seats[0]) {
-          round.seats[0].charId = id;
-          round.seats[0].name = '我（' + CHAR_BY_ID[id].name + '）';
-        }
+        // The existing match keeps its original character until a new game starts.
         RENDERERS.characters();
         saveSession();
         announce('已选择角色 ' + CHAR_BY_ID[id].name + '，' + CHAR_BY_ID[id].trait + '。');
@@ -2232,9 +2317,7 @@
           toast('仍有席位未准备。', 'warn');
           return;
         }
-        state.round = createRound(Date.now() & 0x7fffffff);
-        state.round.ledger = [];
-        state.round.traitLog = [];
+        state.round = createRound(Date.now() & 0x7fffffff, null, $('#see-through').checked);
         state.round.phase = 'myTurn';
         saveSession();
         navigate('table');
@@ -2324,9 +2407,7 @@
         break;
       case 'restart-round': {
         if (!state.room) return;
-        state.round = createRound(Date.now() & 0x7fffffff);
-        state.round.ledger = [];
-        state.round.traitLog = [];
+        state.round = createRound(Date.now() & 0x7fffffff, null, $('#see-through').checked);
         state.round.phase = 'myTurn';
         logLine('重开本局（演示）。', 'warn');
         renderTable();
@@ -2335,9 +2416,8 @@
         break;
       }
       case 'replay-round': {
-        state.round = createRound(Date.now() & 0x7fffffff, round);
-        state.round.ledger = [];
-        state.round.traitLog = [];
+        state.characterId = round.seats[0].charId;
+        state.round = createRound(Date.now() & 0x7fffffff, round, $('#next-see-through').checked);
         state.round.phase = 'myTurn';
         saveSession();
         navigate('table', { push: false });
@@ -2346,6 +2426,7 @@
       }
       case 'resume-table':
         if (!state.round) { toast('没有可继续的牌局。', 'warn'); return; }
+        state.characterId = state.round.seats[0].charId;
         state.round.phase = 'myTurn';
         navigate('table');
         break;

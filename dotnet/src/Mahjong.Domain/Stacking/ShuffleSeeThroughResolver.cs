@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
+using Mahjong.Domain.Cheat;
 
 namespace Mahjong.Domain.Stacking
 {
@@ -98,6 +100,65 @@ namespace Mahjong.Domain.Stacking
 
         /// <summary>冻结的看破席位集合（升序）。</summary>
         public IReadOnlyList<int> FrozenSeeThroughSeats { get; }
+
+        /// <summary>Apply the frozen opening once, before the deal becomes visible.</summary>
+        public CheatState SettleOpening(CheatState state, string roundId)
+        {
+            if (state == null) throw new ArgumentNullException(nameof(state));
+            if (string.IsNullOrWhiteSpace(roundId)) throw new ArgumentException(nameof(roundId));
+            var ledger = state.Ledger;
+            var marks = state.TileMarks;
+            string prefix = "opening-" + roundId + "-";
+            foreach (var original in OriginalPlans)
+            {
+                int seat = original.Seat;
+                int cost = original.Selection.Cost();
+                if (cost == 0) continue;
+                if (original.Selection.SeeThrough && !FrozenSeeThroughSeats.Contains(seat))
+                    throw new InvalidOperationException("See-through is disabled.");
+                if (original.Selection.Target.HasValue && !Charge(ShuffleSelection.TargetCost, "TOUTIANHUANRI")) return state;
+                if (original.Selection.SeeThrough && !Charge(ShuffleSelection.SeeThroughCost, "KANCHUAN")) return state;
+
+                bool Charge(int points, string reason)
+                {
+                    var charge = ledger.Apply(prefix + seat + "-" + reason, seat, -points, reason);
+                    if (!charge.Success) throw new InvalidOperationException("Opening charge failed: " + charge.Error);
+                    if (charge.Replayed) return false;
+                    ledger = charge.Ledger!;
+                    return true;
+                }
+            }
+
+            // Count from the same pre-clear snapshot for every owl, including simultaneous declarations.
+            foreach (int seat in FrozenSeeThroughSeats)
+            {
+                if (!marks.IsOwl(seat)) continue;
+                var tiles = new HashSet<int>();
+                int cancelled = 0;
+                foreach (var opponent in OriginalPlans)
+                {
+                    if (opponent.Seat == seat) continue;
+                    foreach (var tile in marks.MarkedTilesForSeat(opponent.Seat))
+                        tiles.Add(tile.Value);
+                    if (opponent.Selection.Target.HasValue &&
+                        !EffectivePlans[opponent.Seat].Selection.Target.HasValue) cancelled++;
+                }
+                Credit("OWL_TILE_MARK", 2 * tiles.Count);
+                Credit("OWL_SHUFFLE", 10 * cancelled);
+
+                void Credit(string reason, int amount)
+                {
+                    if (amount == 0) return;
+                    var earned = ledger.Apply(prefix + seat + "-" + reason, seat, amount, reason);
+                    if (!earned.Success) throw new InvalidOperationException("Owl reward failed: " + earned.Error);
+                    ledger = earned.Ledger!;
+                }
+            }
+
+            var cleared = marks.ApplySeeThrough(FrozenSeeThroughSeats);
+            if (!cleared.Success) throw new InvalidOperationException("Invalid see-through seats.");
+            return state.WithLedger(ledger).WithTileMarks(cleared.State);
+        }
 
         /// <summary>有效施术人数 n：有效方案中 target 非空的席位计数。</summary>
         public int EffectiveCasterCount

@@ -1898,6 +1898,8 @@ namespace Mahjong.Contracts.Wire
 
         private static void ValidateTileMark(TileMarkView mark)
         {
+            if (mark.RequiredTiles != 0 && mark.RequiredTiles != 3 && mark.RequiredTiles != 4)
+                throw new WireMalformedException("Invalid tile mark group size.");
             for (int i = 0; i < mark.SelectableTileIds.Count; i++)
             {
                 RequireTile(mark.SelectableTileIds[i], "tile_mark.selectable_tile_ids");
@@ -1911,6 +1913,8 @@ namespace Mahjong.Contracts.Wire
                 for (int t = 0; t < group.Tiles.Count; t++)
                 {
                     RequireTile(group.Tiles[t].TileId, "tile_mark.tile_id");
+                    if (group.Tiles[t].HasFutureRoundsRemaining && (uint)group.Tiles[t].FutureRoundsRemaining > 3)
+                        throw new WireMalformedException("Invalid tile mark duration.");
                     if (group.Tiles[t].Seat != ProtocolConstants.NoSeat)
                     {
                         RequireSeat(group.Tiles[t].Seat, "tile_mark.tile_seat");
@@ -1934,10 +1938,14 @@ namespace Mahjong.Contracts.Wire
 
             RequireTile(offer.FirstTileId, name + ".first_tile_id");
             RequireTile(offer.SecondTileId, name + ".second_tile_id");
+            if (offer.HasThirdTileId) RequireTile(offer.ThirdTileId, name + ".third_tile_id");
             if (offer.FirstTileId == offer.SecondTileId)
             {
                 throw StrictError(name + " candidates must be distinct.");
             }
+            if (offer.HasThirdTileId &&
+                (offer.ThirdTileId == offer.FirstTileId || offer.ThirdTileId == offer.SecondTileId))
+                throw StrictError(name + " candidates must be distinct.");
 
             if (offer.HasReservedTileId)
             {
@@ -2304,7 +2312,8 @@ namespace Mahjong.Contracts.Wire
 
         public static bool IsKnownCommandType(CommandType type)
         {
-            return (uint)type >= (uint)CommandType.CreateRoom && (uint)type <= (uint)CommandType.ResumeCursor;
+            return ((uint)type >= (uint)CommandType.CreateRoom && (uint)type <= (uint)CommandType.ResumeCursor) ||
+                   type == CommandType.ArmDrawCheat;
         }
 
         public static int CountTopLevelUnknownFields(ReadOnlySpan<byte> bytes, MessageDescriptor descriptor)

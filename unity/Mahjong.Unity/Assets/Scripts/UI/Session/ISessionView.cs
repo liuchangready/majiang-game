@@ -51,7 +51,8 @@ namespace Mahjong.Unity.UI.Session
             bool isFullBaseline = false,
             StreamCursor? cursor = null,
             TableVisibleEventBatch? visibleEventBatch = null,
-            long acceptanceSequence = 0)
+            long acceptanceSequence = 0,
+            LocalWallPositionView? localWallPositions = null)
         {
             Generation = generation;
             State = state;
@@ -80,6 +81,7 @@ namespace Mahjong.Unity.UI.Session
             // never clone or replace its identity from a later session read.
             VisibleEventBatch = visibleEventBatch ?? TableVisibleEventBatch.Empty;
             AcceptanceSequence = acceptanceSequence;
+            LocalWallPositions = localWallPositions;
         }
 
         public long Generation { get; }
@@ -107,6 +109,9 @@ namespace Mahjong.Unity.UI.Session
         /// still pending publication, not only one already dispatched.
         /// </summary>
         public long AcceptanceSequence { get; }
+
+        /// <summary>Optional local owner sidecar bound to this exact accepted snapshot.</summary>
+        public LocalWallPositionView? LocalWallPositions { get; }
     }
 
     /// <summary>
@@ -241,6 +246,12 @@ namespace Mahjong.Unity.UI.Session
     {
         SessionViewState Current { get; }
         event EventHandler<SessionViewState>? Changed;
+    }
+
+    /// <summary>Retries an exact local sidecar capture without changing the accepted wire snapshot.</summary>
+    public interface ILocalWallPositionRefresh
+    {
+        void TryRefreshLocalWallPositions();
     }
 
     /// <summary>

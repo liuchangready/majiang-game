@@ -419,10 +419,11 @@ ROUND_END --下一局(新实例/新roundId)--> STACKING
 |---|---|---|
 | 费用 | 配置 `cheatEconomy.costs["TILE_MARK"]`，固定为 10 | `TileMarkCost.kt:10-13`；`TileMarkViews.kt:171-176` |
 | 窗口 | 当前玩家、`CHEAT_WINDOW` 或 `DISCARD`、无响应窗口、非准备阶段、未立直 | `TileMarkSubmissionHandler.kt:92-95` |
-| 选择 | 恰好 3 张、互不重复、0..135、全部属于本人手牌、未重复标记 | `TileMarkSubmissionHandler.kt:97-106` |
-| 容量 | 最多 4 组，累计有效标记 <=12 张 | `:107-109` |
-| 过期 | `expiresAfterRoundOrdinal = createdRoundOrdinal + 2`。当局立即可见，后续两局继续有效；`completeRound` 过滤 `> dealtRoundOrdinal` | `TileMarkModels.kt:102-125`；`TileMarkState.kt:120-137`；测试 `TileMarkModelContractTest` |
-| 物理效果 | **不移动牌**；记录 3 张实体牌组，只对 owner 投影（含对手暗牌牌面/位置） | `TileMarkProjectionFactory`；`TileMarkViews.kt:19-50`；测试 `TileMarkAuthorityContractTest` |
+| 选择 | 普通角色恰好 3 张，蜗牛恰好 4 张。互不重复、0..135、全部属于本人手牌、未重复标记 | `TileMarkSubmissionHandler.kt:97-106` |
+| 容量 | 有效标记最多 12 张，按仍生效的实体牌计数。普通角色最多 4 组，蜗牛最多 3 组，臭鼬可保留部分到期的组 | `:107-109` |
+| 过期 | 每张牌当局及后续两局有效。臭鼬的每张牌独立有 50% 概率延至第 3 个后续局，结果随局保存。按牌结算到期，组的到期局为最后一张牌的到期局 | `TileMarkModels.kt:102-125`；`TileMarkState.kt:120-137`；测试 `TileMarkModelContractTest` |
+| 物理效果 | **不移动牌**；按角色记录 3 或 4 张实体牌，只对 owner 投影（含对手暗牌牌面/位置） | `TileMarkProjectionFactory`；`TileMarkViews.kt:19-50`；测试 `TileMarkAuthorityContractTest` |
+| 猫头鹰 · 明察秋毫 | 每清除一张对手落汗实体牌获 2 点，每抵消一次对手偷天换日获 10 点。先扣看破费，同一实体去重，排除自己。 | `ShuffleSeeThroughResolution.SettleOpening` |
 | 看破清标 | 准备阶段看破在发牌时结算：单人看破保留自己的组；两人及以上互相看破则所有组清除；非看破者的组清除 | `ApplicationCoordinator.kt:3002-3012`；`TileMarkState.kt:167-192` |
 | 死亡/终局 | 整场终局 `clearAll`；关闭/离开清标，不退款 | `MatchSession.kt:446,554,662`；`TileMarkState.kt:194-209` |
 

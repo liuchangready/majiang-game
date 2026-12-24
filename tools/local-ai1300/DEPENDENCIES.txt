@@ -1,0 +1,7 @@
+Local AI runtime check (Windows PowerShell):
+
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File diagnose-runtime.ps1
+
+Run this command from this directory. It checks the packaged 64-bit Python,
+model and encoder identities, starts the packaged inference worker, and closes
+it without sending any game data. A successful check prints DEPENDENCIES_OK.

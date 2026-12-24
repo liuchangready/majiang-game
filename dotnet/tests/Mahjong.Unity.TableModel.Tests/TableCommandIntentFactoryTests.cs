@@ -200,6 +200,67 @@ namespace Mahjong.Unity.TableModel.Tests
         }
 
         [Fact]
+        public void BeamSwapRejectsDrawnTileEvenIfMalformedOfferListsIt()
+        {
+            var clock = new ManualTableClock();
+            PlayerSnapshot snapshot = P43TestData.PlayerSnapshot();
+            snapshot.PrivateView.Cheat.BeamSwap.SelectableHandTileIds.Add(13);
+            PlayerTableViewState view = View(clock, snapshot);
+            var factory = new TableCommandIntentFactory(clock);
+            var error = Assert.Throws<TableIntentUnavailableException>(() =>
+                factory.CreateSubmitBeamSwapChoice(view, BeamSwapChoice.Swap, 13,
+                    view.Own!.Cheat!.BeamSwap!.Candidates[0], Owner()));
+            Assert.Equal("HAND_TILE_REQUIRED", error.Code);
+        }
+
+        [Fact]
+        public void BeamSwapDoesNotMatchMissingCandidateIdAgainstCurrentId()
+        {
+            var clock = new ManualTableClock();
+            PlayerSnapshot snapshot = P43TestData.PlayerSnapshot();
+            snapshot.PrivateView.Cheat.BeamSwap.Candidates[0].CandidateId = "candidate-a";
+            PlayerTableViewState view = View(clock, snapshot);
+            PlayerBeamSwapCandidateState current = view.Own!.Cheat!.BeamSwap!.Candidates[0];
+            var stale = new PlayerBeamSwapCandidateState(current.Slot, current.TileId,
+                current.SlotKind, current.SlotIndex);
+            var factory = new TableCommandIntentFactory(clock);
+            var error = Assert.Throws<TableIntentUnavailableException>(() =>
+                factory.CreateSubmitBeamSwapChoice(view, BeamSwapChoice.Swap, 1, stale, Owner()));
+            Assert.Equal("STALE_SLOT", error.Code);
+        }
+
+        [Fact]
+        public void SkunkTileCounterCanReachZeroBeforeTheRestOfItsGroup()
+        {
+            var snapshot = P43TestData.PlayerSnapshot();
+            var marks = snapshot.PrivateView.Cheat.TileMark;
+            marks.IsSkunk = true;
+            var group = marks.Groups[0];
+            group.FutureRoundsRemaining = 1;
+            group.Tiles[0].FutureRoundsRemaining = 0;
+            var view = View(new ManualTableClock(), snapshot);
+            var projected = view.Own!.Cheat!.TileMark!;
+            Assert.True(projected.IsSkunk);
+            Assert.Equal(0, projected.Groups[0].Tiles[0].FutureRoundsRemaining);
+            Assert.Equal(1, projected.Groups[0].FutureRoundsRemaining);
+        }
+
+        [Fact]
+        public void SnailRequiresFourSelectableTiles()
+        {
+            var clock = new ManualTableClock();
+            var snapshot = P43TestData.PlayerSnapshot();
+            snapshot.PrivateView.Cheat.TileMark.RequiredTiles = 4;
+            var view = View(clock, snapshot);
+            var factory = new TableCommandIntentFactory(clock);
+            Assert.Equal("TILE_MARK_REQUIRES_FOUR", Assert.Throws<TableIntentUnavailableException>(() =>
+                factory.CreateSubmitTileMark(view, new uint[] { 1, 2, 3 }, Owner())).Code);
+            var intent = factory.CreateSubmitTileMark(view, new uint[] { 4, 2, 1, 3 }, Owner());
+            Assert.Equal(new uint[] { 1, 2, 3, 4 },
+                Payload(intent).RequireRepeatedUInt32(CommandPayloadFields.TileMarkTileIds, "tileIds"));
+        }
+
+        [Fact]
         public void TileMarkRequiresExactlyThreeSelectableDistinctTiles()
         {
             var clock = new ManualTableClock();

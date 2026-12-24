@@ -18,7 +18,8 @@ namespace Mahjong.Domain
         SubmitSleeveBloomOffTurn = 3,
         SubmitSleeveBloomOffTurnChoice = 4,
         SubmitBeamSwap = 5,
-        SubmitBeamSwapChoice = 6
+        SubmitBeamSwapChoice = 6,
+        ArmDrawCheat = 7
     }
 
     /// <summary>Stable rejections added by the cheat execution bridge.</summary>
@@ -51,7 +52,12 @@ namespace Mahjong.Domain
             string? windowId,
             BeamSwapAction? action,
             TileId? handTile,
-            BeamSwapSlot? targetSlot)
+            BeamSwapSlot? targetSlot,
+            int? candidateIndex = null,
+            ArmedDrawCheatKind? armKind = null,
+            long? expectedArmRevision = null,
+            int? expectedTargetDrawOrdinal = null,
+            string? candidateId = null)
         {
             GroupId = groupId;
             Tiles = tiles == null
@@ -63,6 +69,11 @@ namespace Mahjong.Domain
             Action = action;
             HandTile = handTile;
             TargetSlot = targetSlot;
+            CandidateIndex = candidateIndex;
+            CandidateId = candidateId;
+            ArmKind = armKind;
+            ExpectedArmRevision = expectedArmRevision;
+            ExpectedTargetDrawOrdinal = expectedTargetDrawOrdinal;
         }
 
         public string? GroupId { get; }
@@ -81,6 +92,16 @@ namespace Mahjong.Domain
 
         public BeamSwapSlot? TargetSlot { get; }
 
+        public int? CandidateIndex { get; }
+
+        public string? CandidateId { get; }
+
+        public ArmedDrawCheatKind? ArmKind { get; }
+
+        public long? ExpectedArmRevision { get; }
+
+        public int? ExpectedTargetDrawOrdinal { get; }
+
         public static RoundCheatPayload TileMark(string groupId, IReadOnlyList<TileId> tiles)
         {
             if (string.IsNullOrWhiteSpace(groupId))
@@ -88,14 +109,14 @@ namespace Mahjong.Domain
                 throw new ArgumentException("Tile mark group id cannot be blank.", nameof(groupId));
             }
 
-            if (tiles == null || tiles.Count != TileMarkGroup.Size)
+            if (tiles == null || (tiles.Count != TileMarkGroup.Size && tiles.Count != TileMarkGroup.SnailSize))
             {
-                throw new ArgumentException("Tile mark requires exactly three physical tiles.", nameof(tiles));
+                throw new ArgumentException("Tile mark requires three or four physical tiles.", nameof(tiles));
             }
 
             var seen = new bool[TileId.Count];
-            var copy = new TileId[TileMarkGroup.Size];
-            for (int i = 0; i < TileMarkGroup.Size; i++)
+            var copy = new TileId[tiles.Count];
+            for (int i = 0; i < copy.Length; i++)
             {
                 TileId tile = tiles[i];
                 if (seen[tile.Value])
@@ -159,7 +180,9 @@ namespace Mahjong.Domain
             string offerId,
             BeamSwapAction action,
             TileId? handTile,
-            BeamSwapSlot? targetSlot)
+            BeamSwapSlot? targetSlot,
+            int? candidateIndex = null,
+            string? candidateId = null)
         {
             if (string.IsNullOrWhiteSpace(offerId))
             {
@@ -173,14 +196,14 @@ namespace Mahjong.Domain
 
             if (action == BeamSwapAction.Swap)
             {
-                if (!handTile.HasValue || !targetSlot.HasValue)
+                if (!handTile.HasValue || (!targetSlot.HasValue && !candidateIndex.HasValue && string.IsNullOrEmpty(candidateId)))
                 {
-                    throw new ArgumentException("A SWAP choice requires a hand tile and target slot.");
+                    throw new ArgumentException("A SWAP choice requires a hand tile and target slot or candidate id.");
                 }
             }
-            else if (handTile.HasValue || targetSlot.HasValue)
+            else if (handTile.HasValue || targetSlot.HasValue || candidateIndex.HasValue || !string.IsNullOrEmpty(candidateId))
             {
-                throw new ArgumentException("KEEP_ORIGINAL takes no hand tile or target slot.");
+                throw new ArgumentException("KEEP_ORIGINAL takes no hand tile, target slot, or candidate id.");
             }
 
             return new RoundCheatPayload(
@@ -191,7 +214,37 @@ namespace Mahjong.Domain
                 null,
                 action,
                 handTile,
-                targetSlot);
+                targetSlot,
+                candidateIndex,
+                null,
+                null,
+                null,
+                candidateId);
+        }
+
+        public static RoundCheatPayload ArmDrawCheat(
+            ArmedDrawCheatKind armKind,
+            long? expectedArmRevision = null,
+            int? expectedTargetDrawOrdinal = null)
+        {
+            if (!Enum.IsDefined(typeof(ArmedDrawCheatKind), armKind))
+            {
+                throw new ArgumentOutOfRangeException(nameof(armKind), armKind, "Unknown armed draw cheat kind.");
+            }
+
+            return new RoundCheatPayload(
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                armKind,
+                expectedArmRevision,
+                expectedTargetDrawOrdinal);
         }
 
         internal void ValidateFor(RoundCheatAction action)
@@ -199,8 +252,9 @@ namespace Mahjong.Domain
             switch (action)
             {
                 case RoundCheatAction.SubmitTileMark:
-                    if (GroupId == null || Tiles.Count != TileMarkGroup.Size || OfferId != null || Keep.HasValue ||
-                        WindowId != null || Action.HasValue || HandTile.HasValue || TargetSlot.HasValue)
+                    if (GroupId == null || (Tiles.Count != TileMarkGroup.Size && Tiles.Count != TileMarkGroup.SnailSize) || OfferId != null || Keep.HasValue ||
+                        WindowId != null || Action.HasValue || HandTile.HasValue || TargetSlot.HasValue ||
+                        CandidateIndex.HasValue || ArmKind.HasValue)
                     {
                         throw new ArgumentException("The payload does not match SubmitTileMark.");
                     }
@@ -209,7 +263,8 @@ namespace Mahjong.Domain
                 case RoundCheatAction.SubmitSleeveBloom:
                 case RoundCheatAction.SubmitBeamSwap:
                     if (GroupId != null || Tiles.Count != 0 || OfferId != null || Keep.HasValue ||
-                        WindowId != null || Action.HasValue || HandTile.HasValue || TargetSlot.HasValue)
+                        WindowId != null || Action.HasValue || HandTile.HasValue || TargetSlot.HasValue ||
+                        CandidateIndex.HasValue || ArmKind.HasValue)
                     {
                         throw new ArgumentException("The payload does not match an activation command.");
                     }
@@ -219,7 +274,7 @@ namespace Mahjong.Domain
                 case RoundCheatAction.SubmitSleeveBloomOffTurnChoice:
                     if (GroupId != null || Tiles.Count != 0 || string.IsNullOrWhiteSpace(OfferId) ||
                         !Keep.HasValue || WindowId != null || Action.HasValue ||
-                        HandTile.HasValue || TargetSlot.HasValue)
+                        HandTile.HasValue || TargetSlot.HasValue || CandidateIndex.HasValue || ArmKind.HasValue)
                     {
                         throw new ArgumentException("The payload does not match a sleeve bloom choice.");
                     }
@@ -228,7 +283,7 @@ namespace Mahjong.Domain
                 case RoundCheatAction.SubmitSleeveBloomOffTurn:
                     if (GroupId != null || Tiles.Count != 0 || OfferId != null || Keep.HasValue ||
                         string.IsNullOrWhiteSpace(WindowId) || Action.HasValue ||
-                        HandTile.HasValue || TargetSlot.HasValue)
+                        HandTile.HasValue || TargetSlot.HasValue || CandidateIndex.HasValue || ArmKind.HasValue)
                     {
                         throw new ArgumentException("The payload does not match SubmitSleeveBloomOffTurn.");
                     }
@@ -236,21 +291,30 @@ namespace Mahjong.Domain
                     break;
                 case RoundCheatAction.SubmitBeamSwapChoice:
                     if (GroupId != null || Tiles.Count != 0 || string.IsNullOrWhiteSpace(OfferId) ||
-                        Keep.HasValue || WindowId != null || !Action.HasValue)
+                        Keep.HasValue || WindowId != null || !Action.HasValue || ArmKind.HasValue)
                     {
                         throw new ArgumentException("The payload does not match SubmitBeamSwapChoice.");
                     }
 
                     if (Action.Value == BeamSwapAction.Swap &&
-                        (!HandTile.HasValue || !TargetSlot.HasValue))
+                        (!HandTile.HasValue || (!TargetSlot.HasValue && !CandidateIndex.HasValue && string.IsNullOrEmpty(CandidateId))))
                     {
-                        throw new ArgumentException("A SWAP choice requires a hand tile and target slot.");
+                        throw new ArgumentException("A SWAP choice requires a hand tile and target slot or candidate id.");
                     }
 
                     if (Action.Value == BeamSwapAction.KeepOriginal &&
-                        (HandTile.HasValue || TargetSlot.HasValue))
+                        (HandTile.HasValue || TargetSlot.HasValue || CandidateIndex.HasValue || !string.IsNullOrEmpty(CandidateId)))
                     {
-                        throw new ArgumentException("KEEP_ORIGINAL takes no hand tile or target slot.");
+                        throw new ArgumentException("KEEP_ORIGINAL takes no hand tile, target slot, or candidate id.");
+                    }
+
+                    break;
+                case RoundCheatAction.ArmDrawCheat:
+                    if (GroupId != null || Tiles.Count != 0 || OfferId != null || Keep.HasValue ||
+                        WindowId != null || Action.HasValue || HandTile.HasValue || TargetSlot.HasValue ||
+                        CandidateIndex.HasValue || CandidateId != null || !ArmKind.HasValue)
+                    {
+                        throw new ArgumentException("The payload does not match ArmDrawCheat.");
                     }
 
                     break;
@@ -509,7 +573,32 @@ namespace Mahjong.Domain
             RoundCheatCommand command,
             CheatTurnContext context,
             CheatEconomyConfig economy,
-            SleeveBloomConfig sleeveConfig)
+            SleeveBloomConfig sleeveConfig) =>
+            Prepare(round, cheat, command, context, economy, sleeveConfig, protectOffTurnThird: true);
+
+        /// <summary>
+        /// Prepares a cheat command using configurable off-turn third protection.
+        /// Passing <c>protectOffTurnThird: false</c> is reserved exclusively for legacy v5 journal recovery.
+        /// </summary>
+        public static RoundCheatPreparation Prepare(
+            RoundStateMachine round,
+            CheatState? cheat,
+            RoundCheatCommand command,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            bool protectOffTurnThird) =>
+            Prepare(round, cheat, command, context, economy, sleeveConfig, protectOffTurnThird, requireArmConcurrencyFences: true);
+
+        public static RoundCheatPreparation Prepare(
+            RoundStateMachine round,
+            CheatState? cheat,
+            RoundCheatCommand command,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            bool protectOffTurnThird,
+            bool requireArmConcurrencyFences)
         {
             if (round == null) throw new ArgumentNullException(nameof(round));
             if (command == null) throw new ArgumentNullException(nameof(command));
@@ -524,6 +613,17 @@ namespace Mahjong.Domain
             }
 
             CheatState before = cheat!;
+            if (before.LifecycleMode != CheatLifecycleMode.RuntimeArming &&
+                round.Spec.ConfirmSeatZeroDraw &&
+                command.Action == RoundCheatAction.SubmitSleeveBloomOffTurn)
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, CheatErrorCode.Disabled,
+                    "This table activates sleeve bloom on the player's confirmed draw.");
+
+            if (before.LifecycleMode != CheatLifecycleMode.RuntimeArming &&
+                round.Spec.ConfirmsDraw(command.Seat) &&
+                command.Action == RoundCheatAction.SubmitSleeveBloom)
+                return PrepareConfirmedSleeveDraw(round, before, command, context, economy, sleeveConfig, protectOffTurnThird);
+
             CheatTransition transition;
             switch (command.Action)
             {
@@ -545,7 +645,10 @@ namespace Mahjong.Domain
                     // second search; the rinshan path already carries full dead-wall evidence.
                     SleeveBloomActivationInput activationInput =
                         context.LastDrawKind == SleeveBloomDrawKind.Normal
-                            ? SleeveBloomActivationInput.FromAuthoritativeState(round.Tiles, before.SleeveBloom)
+                            ? SleeveBloomActivationInput.FromAuthoritativeState(
+                                round.Tiles,
+                                before.SleeveBloom,
+                                protectOffTurnThird)
                             : SleeveBloomActivationInput.Unspecified;
                     transition = CheatSubmission.ActivateSleeveBloomWithFrozenInput(
                         before,
@@ -555,7 +658,8 @@ namespace Mahjong.Domain
                         sleeveConfig,
                         command.Seat,
                         command.RequestId,
-                        activationInput);
+                        activationInput,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitSleeveBloomChoice:
                     transition = CheatSubmission.ChooseSleeveBloom(
@@ -564,7 +668,8 @@ namespace Mahjong.Domain
                         context,
                         command.Seat,
                         command.Payload.OfferId!,
-                        command.Payload.Keep!.Value);
+                        command.Payload.Keep!.Value,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitSleeveBloomOffTurn:
                     transition = CheatSubmission.ActivateOffTurnSleeveBloom(
@@ -575,7 +680,8 @@ namespace Mahjong.Domain
                         sleeveConfig,
                         command.Seat,
                         command.RequestId,
-                        command.Payload.WindowId!);
+                        command.Payload.WindowId!,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitSleeveBloomOffTurnChoice:
                     transition = CheatSubmission.ChooseOffTurnSleeveBloom(
@@ -594,7 +700,8 @@ namespace Mahjong.Domain
                         economy,
                         sleeveConfig,
                         command.RequestId,
-                        command.Seat);
+                        command.Seat,
+                        protectOffTurnThird);
                     break;
                 case RoundCheatAction.SubmitBeamSwapChoice:
                     transition = CheatSubmission.ChooseBeamSwap(
@@ -605,7 +712,20 @@ namespace Mahjong.Domain
                         command.Payload.OfferId!,
                         command.Payload.Action!.Value,
                         command.Payload.HandTile,
-                        command.Payload.TargetSlot);
+                        command.Payload.TargetSlot,
+                        command.Payload.CandidateIndex,
+                        command.Payload.CandidateId);
+                    break;
+                case RoundCheatAction.ArmDrawCheat:
+                    transition = CheatSubmission.ArmDrawCheat(
+                        before,
+                        context,
+                        economy,
+                        command.Seat,
+                        command.Payload.ArmKind!.Value,
+                        command.Payload.ExpectedArmRevision,
+                        command.Payload.ExpectedTargetDrawOrdinal,
+                        requireConcurrencyFences: requireArmConcurrencyFences);
                     break;
                 default:
                     return RoundCheatPreparation.Rejected(
@@ -615,6 +735,50 @@ namespace Mahjong.Domain
             }
 
             return Materialize(round, before, command, context, transition);
+        }
+
+        private static RoundCheatPreparation PrepareConfirmedSleeveDraw(
+            RoundStateMachine round,
+            CheatState cheat,
+            RoundCheatCommand command,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig config,
+            bool protectOffTurnThird)
+        {
+            if (round.Phase != RoundPhase.Draw && round.Phase != RoundPhase.KanDraw)
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, CheatErrorCode.WrongPhase,
+                    "Sleeve bloom must be confirmed before the draw.");
+
+            RoundPreparation draw = round.Prepare(RoundCommand.Draw(round.RoundId, command.Seat), cheat.SleeveBloom.IsProtectedTile);
+            if (!draw.IsReady)
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, CheatErrorCode.WrongPhase, draw.Error!.Message);
+
+            RoundStateMachine drawn = draw.Change!.NextState;
+            var drawnContext = new CheatTurnContext(command.Seat, drawn.Phase, false, drawn.RiichiDeclared,
+                CountDrawTurns(drawn), drawn.RoundId, context.RoundOrdinal, CheatSubmission.DrawKindOf(drawn.Tiles),
+                context.NowMillis, context.BootId);
+            CheatTransition activation = CheatSubmission.ActivateSleeveBloomWithFrozenInput(
+                cheat, drawn.Tiles, drawnContext, economy, config, command.Seat, command.RequestId,
+                SleeveBloomActivationInput.Unspecified, protectOffTurnThird, confirmedDraw: true);
+            if (!activation.Success)
+            {
+                if (activation.Error == CheatErrorCode.NoWallCandidate || activation.Error == CheatErrorCode.InsufficientFunds)
+                    return RoundCheatPreparation.Ready(new RoundCheatChange(draw.Change, cheat, Array.Empty<RoundCheatEvent>(),
+                        true, CheatErrorCode.None, string.Empty));
+
+                return RoundCheatPreparation.Rejected(RoundCheatErrorCode.CheatRejected, activation.Error, activation.Message!);
+            }
+
+            var events = new List<RoundEvent>(draw.Change.AddedEvents)
+            {
+                new RoundEvent(RoundEventType.CheatApplied, 0, command.Seat, null, "SubmitSleeveBloom:OK")
+            };
+            RoundPreparation composed = round.PrepareCheatComposed(drawn.Tiles, drawn.Phase, command.Seat, null, events);
+            var privateEvents = new List<RoundCheatEvent>(activation.Events.Count);
+            foreach (CheatEvent value in activation.Events) privateEvents.Add(Wrap(value, command, cheat, drawnContext));
+            return RoundCheatPreparation.Ready(new RoundCheatChange(composed.Change!, activation.State!, privateEvents,
+                true, CheatErrorCode.None, string.Empty));
         }
 
         /// <summary>
@@ -718,6 +882,12 @@ namespace Mahjong.Domain
                 {
                     events.Add(Wrap(expired.Events[i], command: null, cheat, discardContext));
                 }
+            }
+
+            if (drawState.IsFourWindsPending)
+            {
+                return RoundCheatPreparation.Ready(new RoundCheatChange(
+                    suppressed.Change, current, events, accepted: true, CheatErrorCode.None, string.Empty));
             }
 
             CheatTransition settled = CheatSubmission.SettleOffTurnForDraw(current, nextSeat);
@@ -902,7 +1072,8 @@ namespace Mahjong.Domain
             }
 
             if (deferAutomaticDraw != null &&
-                prepared.Change!.NextState.Phase == RoundPhase.Draw)
+                prepared.Change!.NextState.Phase == RoundPhase.Draw &&
+                !prepared.Change.NextState.IsFourWindsPending)
             {
                 int drawSeat = prepared.Change.NextState.CurrentSeat;
                 if (current.SleeveBloom.ReservationFor(drawSeat) != null ||
@@ -966,7 +1137,7 @@ namespace Mahjong.Domain
             }
 
             RoundStateMachine drawState = deferred.NextState;
-            if (drawState.Phase != RoundPhase.Draw)
+            if (drawState.Phase != RoundPhase.Draw || drawState.IsFourWindsPending)
             {
                 return RoundCheatPreparation.Rejected(
                     RoundCheatErrorCode.ContextMismatch,
@@ -1054,12 +1225,16 @@ namespace Mahjong.Domain
                     "Cheat execution is not configured.");
             }
 
-            if (round.IsFinished)
+            if (round.IsFinished || round.IsFourKansPending || round.IsFourWindsPending)
             {
                 return RoundCheatPreparation.Rejected(
                     RoundCheatErrorCode.RoundFinished,
                     CheatErrorCode.None,
-                    "The round is already finished.");
+                    round.IsFourKansPending
+                        ? "Four-kans abortive draw is pending; no cheat commands are allowed."
+                        : round.IsFourWindsPending
+                            ? "Four-winds abortive draw is pending; no cheat commands are allowed."
+                            : "The round is already finished.");
             }
 
             if (context.RoundId != round.RoundId ||
@@ -1071,6 +1246,12 @@ namespace Mahjong.Domain
                     RoundCheatErrorCode.ContextMismatch,
                     CheatErrorCode.None,
                     "The cheat context does not match the authoritative round.");
+            }
+
+            if (round.IsFourWindsPending)
+            {
+                return RoundCheatPreparation.Rejected(
+                    RoundCheatErrorCode.ContextMismatch, CheatErrorCode.None, "Four winds is pending settlement.");
             }
 
             CheatState current = cheat;
@@ -1224,6 +1405,258 @@ namespace Mahjong.Domain
             return Materialize(round, cheat, command: null, context, transition);
         }
 
+        /// <summary>
+        /// Runtime arming atomic post-command evaluator: handles riichi BeamSwap disarming,
+        /// round-end / four-winds / four-kans arming cleanup, and Normal / Rinshan draw triggers
+        /// in the exact same commit step as the round transition.
+        /// </summary>
+        public static RoundCheatPreparation? EvaluatePostRoundTransition(
+            RoundStateMachine priorRound,
+            RoundChange roundChange,
+            CheatState? cheat,
+            RoundCommand command,
+            CheatTurnContext preContext,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig)
+        {
+            if (priorRound == null) throw new ArgumentNullException(nameof(priorRound));
+            if (roundChange == null) throw new ArgumentNullException(nameof(roundChange));
+            if (command == null) throw new ArgumentNullException(nameof(command));
+            if (preContext == null) throw new ArgumentNullException(nameof(preContext));
+            if (economy == null) throw new ArgumentNullException(nameof(economy));
+            if (sleeveConfig == null) throw new ArgumentNullException(nameof(sleeveConfig));
+
+            if (cheat == null || cheat.LifecycleMode != CheatLifecycleMode.RuntimeArming)
+            {
+                return null;
+            }
+
+            RoundStateMachine nextState = roundChange.NextState;
+            CheatState current = cheat;
+            var privateEvents = new List<RoundCheatEvent>();
+
+            if (command.Action == RoundActionKind.DeclareRiichi &&
+                nextState.RiichiDeclared[command.Seat] &&
+                current.Arming.ArmedKind(command.Seat) == ArmedDrawCheatKind.BeamSwap)
+            {
+                DrawCheatArmingState cleared = current.Arming.WithClearedSeat(command.Seat, CheatSkipReasons.RiichiLocked);
+                current = current.WithArming(cleared);
+                privateEvents.Add(Wrap(
+                    CheatEvent.DrawCheatArmingChanged(command.Seat, ArmedDrawCheatKind.None, cleared.ArmRevision(command.Seat), CheatSkipReasons.RiichiLocked),
+                    command: null,
+                    cheat,
+                    preContext));
+            }
+
+            if (nextState.IsFinished || nextState.IsFourWindsPending || nextState.IsFourKansPending)
+            {
+                string clearReason = nextState.IsFourKansPending ? CheatSkipReasons.FourKansAbort : CheatSkipReasons.RoundEnded;
+                DrawCheatArmingState cleared = current.Arming.WithClearedAll(clearReason);
+                if (!ReferenceEquals(cleared, current.Arming))
+                {
+                    for (int seat = 0; seat < 4; seat++)
+                    {
+                        if (current.Arming.ArmedKind(seat) != ArmedDrawCheatKind.None)
+                        {
+                            privateEvents.Add(Wrap(
+                                CheatEvent.DrawCheatArmingChanged(seat, ArmedDrawCheatKind.None, cleared.ArmRevision(seat), clearReason),
+                                command: null,
+                                cheat,
+                                preContext));
+                        }
+                    }
+
+                    current = current.WithArming(cleared);
+                }
+            }
+            else
+            {
+                int drawingSeat = -1;
+                for (int i = roundChange.AddedEvents.Count - 1; i >= 0; i--)
+                {
+                    RoundEvent ev = roundChange.AddedEvents[i];
+                    if (ev.Type == RoundEventType.TileDrawn || ev.Type == RoundEventType.RinshanDrawn)
+                    {
+                        drawingSeat = ev.Seat;
+                        break;
+                    }
+                }
+
+                if (drawingSeat >= 0)
+                {
+                    CheatTurnContext postDrawContext = BuildPostDrawContext(nextState, current, preContext);
+                    CheatTransition triggered = CheatSubmission.EvaluateArmedDrawTrigger(
+                        current,
+                        nextState.Tiles,
+                        postDrawContext,
+                        economy,
+                        sleeveConfig,
+                        drawingSeat);
+                    if (triggered.Changed && triggered.State != null)
+                    {
+                        current = triggered.State;
+                        for (int i = 0; i < triggered.Events.Count; i++)
+                        {
+                            privateEvents.Add(Wrap(triggered.Events[i], command: null, cheat, postDrawContext));
+                        }
+                    }
+                }
+            }
+
+            if (ReferenceEquals(current, cheat) && privateEvents.Count == 0)
+            {
+                return null;
+            }
+
+            return RoundCheatPreparation.Ready(new RoundCheatChange(
+                roundChange,
+                current,
+                privateEvents,
+                accepted: true,
+                CheatErrorCode.None,
+                string.Empty));
+        }
+
+        /// <summary>
+        /// Runtime arming offer timeout: settles pending SleeveBloom (FIRST) or BeamSwap (KEEP_ORIGINAL)
+        /// without refund AND immediately tsumogiri-discards the drawn tile in the same atomic commit,
+        /// preserving response windows and evaluating any resulting next-seat armed draw.
+        /// </summary>
+        public static RoundCheatPreparation PrepareOfferTimeoutAndTsumogiri(
+            RoundStateMachine round,
+            CheatState? cheat,
+            CheatTurnContext context,
+            CheatEconomyConfig economy,
+            SleeveBloomConfig sleeveConfig,
+            int seat,
+            IReadOnlyList<int>? discardEligibleSeats)
+        {
+            if (round == null) throw new ArgumentNullException(nameof(round));
+            if (context == null) throw new ArgumentNullException(nameof(context));
+            if (economy == null) throw new ArgumentNullException(nameof(economy));
+            if (sleeveConfig == null) throw new ArgumentNullException(nameof(sleeveConfig));
+            if (cheat == null)
+            {
+                return RoundCheatPreparation.Rejected(
+                    RoundCheatErrorCode.NotConfigured,
+                    CheatErrorCode.None,
+                    "Cheat execution is not configured.");
+            }
+
+            if (seat < 0 || seat > 3)
+            {
+                return RoundCheatPreparation.Rejected(
+                    RoundCheatErrorCode.InvalidCommand,
+                    CheatErrorCode.InvalidSeat,
+                    "Seat must be 0..3.");
+            }
+
+            if (!round.Tiles.DrawnTile.HasValue || round.Tiles.DrawnTile.Value.Seat != seat)
+            {
+                return RoundCheatPreparation.Rejected(
+                    RoundCheatErrorCode.ContextMismatch,
+                    CheatErrorCode.NoDrawnTile,
+                    "Timed out offer seat has no tracked drawn tile.");
+            }
+
+            CheatState afterSettle = cheat;
+            var privateEvents = new List<RoundCheatEvent>();
+            if (afterSettle.SleeveBloom.ImmediateOffer?.Seat == seat)
+            {
+                CheatTransition expired = CheatSubmission.ExpireSleeveBloomImmediate(afterSettle, context, seat);
+                if (!expired.Changed || expired.State == null)
+                {
+                    return RoundCheatPreparation.Rejected(
+                        RoundCheatErrorCode.CheatRejected,
+                        expired.Error,
+                        expired.Message ?? "The immediate sleeve bloom offer did not expire.");
+                }
+
+                afterSettle = expired.State;
+                for (int i = 0; i < expired.Events.Count; i++)
+                {
+                    privateEvents.Add(Wrap(expired.Events[i], command: null, cheat, context));
+                }
+            }
+            else if (afterSettle.BeamSwap.Offer?.Seat == seat)
+            {
+                CheatTransition expired = CheatSubmission.ExpireBeamSwap(afterSettle, context, seat);
+                if (!expired.Changed || expired.State == null)
+                {
+                    return RoundCheatPreparation.Rejected(
+                        RoundCheatErrorCode.CheatRejected,
+                        expired.Error,
+                        expired.Message ?? "The beam swap offer did not expire.");
+                }
+
+                afterSettle = expired.State;
+                for (int i = 0; i < expired.Events.Count; i++)
+                {
+                    privateEvents.Add(Wrap(expired.Events[i], command: null, cheat, context));
+                }
+            }
+            else
+            {
+                return RoundCheatPreparation.Rejected(
+                    RoundCheatErrorCode.CheatRejected,
+                    CheatErrorCode.NoPendingOffer,
+                    "No pending cheat offer belongs to seat " + seat + ".");
+            }
+
+            TileId drawnTile = round.Tiles.DrawnTile.Value.Tile;
+            RoundCommand discardCommand = RoundCommand.Discard(round.RoundId, seat, drawnTile, discardEligibleSeats);
+            RoundPreparation preparedDiscard = round.Prepare(discardCommand);
+            if (!preparedDiscard.IsReady)
+            {
+                return RoundCheatPreparation.Rejected(
+                    RoundCheatErrorCode.ContextMismatch,
+                    CheatErrorCode.WrongPhase,
+                    preparedDiscard.Error!.Message);
+            }
+
+            RoundChange roundChange = preparedDiscard.Change!;
+            RoundCheatPreparation? postEval = EvaluatePostRoundTransition(
+                round,
+                roundChange,
+                afterSettle,
+                discardCommand,
+                context,
+                economy,
+                sleeveConfig);
+            CheatState finalCheat = postEval?.Change?.CheatState ?? afterSettle;
+            if (postEval?.Change != null)
+            {
+                for (int i = 0; i < postEval.Change.Events.Count; i++)
+                {
+                    privateEvents.Add(postEval.Change.Events[i]);
+                }
+            }
+
+            return RoundCheatPreparation.Ready(new RoundCheatChange(
+                roundChange,
+                finalCheat,
+                privateEvents,
+                accepted: true,
+                CheatErrorCode.None,
+                string.Empty));
+        }
+
+        private static CheatTurnContext BuildPostDrawContext(
+            RoundStateMachine nextState,
+            CheatState cheat,
+            CheatTurnContext prior) =>
+            new CheatTurnContext(
+                nextState.CurrentSeat,
+                nextState.Phase,
+                nextState.Window != null,
+                nextState.RiichiDeclared,
+                CountDrawTurns(nextState),
+                nextState.RoundId,
+                cheat.TileMarks.DealtRoundOrdinal,
+                CheatSubmission.DrawKindOf(nextState.Tiles),
+                prior.NowMillis,
+                prior.BootId);
+
         private static RoundCheatPreparation? Guard(
             RoundStateMachine round,
             CheatState? cheat,
@@ -1238,12 +1671,16 @@ namespace Mahjong.Domain
                     "Cheat execution is not configured.");
             }
 
-            if (round.IsFinished)
+            if (round.IsFinished || round.IsFourKansPending || round.IsFourWindsPending)
             {
                 return RoundCheatPreparation.Rejected(
                     RoundCheatErrorCode.RoundFinished,
                     CheatErrorCode.None,
-                    "The round is already finished.");
+                    round.IsFourKansPending
+                        ? "Four-kans abortive draw is pending; no cheat commands are allowed."
+                        : round.IsFourWindsPending
+                            ? "Four-winds abortive draw is pending; no cheat commands are allowed."
+                            : "The round is already finished.");
             }
 
             if (!string.Equals(command.RoundId, round.RoundId, StringComparison.Ordinal))
@@ -1379,7 +1816,13 @@ namespace Mahjong.Domain
 
                 if (offer != null)
                 {
-                    resultTile = keep == SleeveBloomKeep.Second ? offer.SecondTile : offer.FirstTile;
+                    resultTile = keep switch
+                    {
+                        SleeveBloomKeep.First => offer.FirstTile,
+                        SleeveBloomKeep.Second => offer.SecondTile,
+                        SleeveBloomKeep.Third => offer.ThirdTile,
+                        _ => null
+                    };
                 }
             }
 

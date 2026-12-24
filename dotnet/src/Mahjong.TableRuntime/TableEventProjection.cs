@@ -211,6 +211,19 @@ namespace Mahjong.TableRuntime
             CheatTargetSlot = cheatTargetSlot;
         }
 
+        // A committed kan record contains one meld anchor, not a complete event payload.
+        // The contract mapper resolves the owner's full meld and the projection redacts the anchor for other seats.
+        internal TableEventProjectionInput(TableEventRecord kan, uint anchorTile)
+            : this(ProtocolEventType.KanDeclared, kan.Seq, kan.CommandVersion, (uint)kan.Ordinal, kan.Seat, new[] { anchorTile })
+        {
+            if (kan.Type != RoundEventType.KanDeclared)
+            {
+                throw new ArgumentException("Expected a committed kan event.", nameof(kan));
+            }
+
+            IsClosedKan = string.Equals(kan.Detail, "CLOSED_KAN", StringComparison.Ordinal);
+        }
+
         public ProtocolEventType Type { get; }
 
         public EventSeq EventSeq { get; }
@@ -805,13 +818,7 @@ namespace Mahjong.TableRuntime
                         (uint)record.Ordinal,
                         record.Seat);
                 case RoundEventType.KanDeclared:
-                    return new TableEventProjectionInput(
-                        ProtocolEventType.KanDeclared,
-                        record.Seq,
-                        record.CommandVersion,
-                        (uint)record.Ordinal,
-                        record.Seat,
-                        new[] { RequireTile(record) });
+                    return new TableEventProjectionInput(record, RequireTile(record));
                 case RoundEventType.TsumoWin:
                     return new TableEventProjectionInput(
                         ProtocolEventType.TsumoWin,
@@ -844,7 +851,8 @@ namespace Mahjong.TableRuntime
                         record.CommandVersion,
                         (uint)record.Ordinal,
                         ProtocolConstants.NoSeat,
-                        publicReasonCode: "ABORTIVE_DRAW");
+                        publicReasonCode: string.Equals(record.Detail, "FOUR_WINDS", StringComparison.Ordinal)
+                            ? "FOUR_WINDS" : "ABORTIVE_DRAW");
                 case RoundEventType.RoundEnded:
                     return new TableEventProjectionInput(
                         ProtocolEventType.RoundEnded,

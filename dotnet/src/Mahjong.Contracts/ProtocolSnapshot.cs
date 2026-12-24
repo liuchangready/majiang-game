@@ -980,7 +980,14 @@ namespace Mahjong.Contracts
             SleeveBloomReservationView? reservation,
             string? windowId,
             BeamSwapView? beamSwap,
-            ShufflePreparationView? preparation)
+            ShufflePreparationView? preparation,
+            uint armedCheatKind = 0U,
+            ulong armRevision = 0UL,
+            uint completedDrawOrdinal = 0U,
+            uint nextDrawOrdinal = 1U,
+            uint targetDrawOrdinal = 0U,
+            string? cheatSkipReason = null,
+            uint cheatLifecycleMode = 0U)
         {
             if (cheatPoints < 0)
             {
@@ -1039,6 +1046,13 @@ namespace Mahjong.Contracts
             WindowId = SnapshotValidation.OptionalString(windowId);
             OwnerBeamSwap = beamSwap;
             Preparation = preparation;
+            ArmedCheatKind = armedCheatKind;
+            ArmRevision = armRevision;
+            CompletedDrawOrdinal = completedDrawOrdinal;
+            NextDrawOrdinal = nextDrawOrdinal;
+            TargetDrawOrdinal = targetDrawOrdinal;
+            CheatSkipReason = SnapshotValidation.OptionalString(cheatSkipReason);
+            CheatLifecycleMode = cheatLifecycleMode;
         }
 
         public long CheatPoints { get; }
@@ -1071,6 +1085,20 @@ namespace Mahjong.Contracts
 
         /// <summary>Null when the source projection does not carry preparation detail.</summary>
         public ShufflePreparationView? Preparation { get; }
+
+        public uint ArmedCheatKind { get; }
+
+        public ulong ArmRevision { get; }
+
+        public uint CompletedDrawOrdinal { get; }
+
+        public uint NextDrawOrdinal { get; }
+
+        public uint TargetDrawOrdinal { get; }
+
+        public string CheatSkipReason { get; }
+
+        public uint CheatLifecycleMode { get; }
     }
 
     /// <summary>
@@ -1099,6 +1127,42 @@ namespace Mahjong.Contracts
 
         /// <summary>Independent control-event sequence captured with this snapshot.</summary>
         public long ControlVersion { get; }
+    }
+
+    /// <summary>Opt-in local owner wall positions; never carries unmarked tile identities.</summary>
+    public sealed class LocalWallPositionView
+    {
+        public LocalWallPositionView(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount, int? dealtRoundOrdinal = null)
+        {
+            if (start > endExclusive || endExclusive > 122 || rinshanPointer > 4 || replacementCount > 4)
+                throw new ArgumentOutOfRangeException(nameof(start));
+            if (dealtRoundOrdinal.HasValue && dealtRoundOrdinal.Value <= 0) throw new ArgumentOutOfRangeException(nameof(dealtRoundOrdinal));
+            if (occupiedSlots == null) throw new ArgumentNullException(nameof(occupiedSlots));
+            var copy = new List<uint>(occupiedSlots.Count);
+            uint previous = 0;
+            for (int i = 0; i < occupiedSlots.Count; i++)
+            {
+                uint slot = occupiedSlots[i];
+                if (slot < start || slot >= endExclusive || (i > 0 && slot <= previous))
+                    throw new ArgumentException("Wall positions must be unique, sorted and in range.", nameof(occupiedSlots));
+                copy.Add(slot);
+                previous = slot;
+            }
+            Start = start;
+            EndExclusive = endExclusive;
+            OccupiedSlots = copy.AsReadOnly();
+            RinshanPointer = rinshanPointer;
+            ReplacementCount = replacementCount;
+            DealtRoundOrdinal = dealtRoundOrdinal;
+        }
+
+        public uint Start { get; }
+        public uint EndExclusive { get; }
+        public IReadOnlyList<uint> OccupiedSlots { get; }
+        public uint RinshanPointer { get; }
+        public uint ReplacementCount { get; }
+        /// <summary>Local owner-only authority fact, captured at the same projection watermark.</summary>
+        public int? DealtRoundOrdinal { get; }
     }
 
     public sealed class PrivatePlayerView
@@ -1140,7 +1204,8 @@ namespace Mahjong.Contracts
             PrivateCheatView? cheat,
             IReadOnlyList<uint>? sleeveTiles,
             IReadOnlyList<MeldView>? ownerMelds,
-            PlayerControlView? control = null)
+            PlayerControlView? control = null,
+            LocalWallPositionView? localWallPositions = null)
         {
             SnapshotValidation.Seat(seat, nameof(seat));
             _closedTiles = SnapshotValidation.CopyTileIds(closedTiles, nameof(closedTiles), 14);
@@ -1194,6 +1259,7 @@ namespace Mahjong.Contracts
             Decision = decision;
             Cheat = cheat;
             Control = control;
+            LocalWallPositions = localWallPositions;
         }
 
         public int Seat { get; }
@@ -1216,6 +1282,8 @@ namespace Mahjong.Contracts
         /// snapshot; null means unavailable. It is never part of a public board.
         /// </summary>
         public PlayerControlView? Control { get; }
+
+        public LocalWallPositionView? LocalWallPositions { get; }
 
         /// <summary>Owner-only sleeve-zone identities; never part of a public board.</summary>
         public IReadOnlyList<uint> SleeveTiles => _sleeveTiles;

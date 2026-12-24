@@ -417,7 +417,8 @@ namespace Mahjong.Unity.TableModel.Tests
             long generation = 1,
             ulong connectionEpoch = 1,
             ulong ownerEpoch = 3,
-            string scopeId = ScopeId)
+            string scopeId = ScopeId,
+            Mahjong.Contracts.LocalWallPositionView? localWallPositions = null)
         {
             return new SessionViewState(
                 generation,
@@ -427,7 +428,8 @@ namespace Mahjong.Unity.TableModel.Tests
                 publicSnapshot,
                 room,
                 null,
-                null);
+                null,
+                localWallPositions: localWallPositions);
         }
 
         public static PublicSnapshot PublicSnapshot(

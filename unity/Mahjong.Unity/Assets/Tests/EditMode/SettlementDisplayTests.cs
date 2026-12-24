@@ -1,5 +1,7 @@
 #nullable enable
+using System;
 using System.Collections.Generic;
+using Mahjong.Unity.UI;
 using NUnit.Framework;
 using Mahjong.Client;
 using Mahjong.Contracts.Wire;
@@ -25,6 +27,121 @@ namespace Mahjong.Unity.Tests.EditMode
     [TestFixture]
     public sealed class SettlementDisplayTests
     {
+        [Test]
+        public void ShowdownDisclosesOnlyConfirmedSeatsAndKeepsTheDisplayedOrder()
+        {
+            var board = new PublicBoardView { RoundWind=1, DealerSeat=0 };
+            var own = new PlayerPrivateView { Seat=0 };
+            uint[] hand={8,4,12,16,20,24,28,32,36,40,44,48,52};
+            own.ClosedTiles.Add(hand);
+            var draw=new RoundSettlementView("r",WinKind.Draw,-1,-1,0,0,0,0,
+                Array.Empty<SettlementYakuItem>(),null,"EXHAUSTIVE_DRAW",new[]{0,1,3},
+                Array.Empty<PointTransferItem>(),Array.Empty<SeatScoreItem>());
+            var shown=new Dictionary<int,IReadOnlyList<uint>>();
+            for(int s=0;s<4;s++)shown[s]=hand;
+            ClubSettlementData Make(string id) => new ClubSettlementData(draw,0,board,own,
+                new LocalLiteRoundSettlementSummary(id,new long[4],new long[4]).WithRevealedFaces(shown),
+                null,false,null,null,false);
+            var data=Make("r");
+            Assert.AreEqual(3,data.Showdown.Count);
+            Assert.IsNull(data.Showdown.Hands[2]);
+            Assert.AreEqual(2,data.Showdown.Hands[0][0]);
+            Assert.AreEqual(0,Make("other").Showdown.Count);
+            Assert.Greater(data.Showdown.Starts[1],data.Showdown.Starts[3]);
+            Assert.AreEqual(0,Mahjong.Unity.UI.Prototype.V3Showdown.Angle(0));
+            Assert.AreEqual(Math.PI*.5,Mahjong.Unity.UI.Prototype.V3Showdown.Angle(.8f),.00001);
+        }
+
+        [Test]
+        public void DrawWithNoReadySeatsDoesNotExposeAnyHands()
+        {
+            var draw=new RoundSettlementView("r",WinKind.Draw,-1,-1,0,0,0,0,
+                Array.Empty<SettlementYakuItem>(),null,"EXHAUSTIVE_DRAW",Array.Empty<int>(),
+                Array.Empty<PointTransferItem>(),Array.Empty<SeatScoreItem>());
+            var shown=new Dictionary<int,IReadOnlyList<uint>>{{1,new uint[]{4,8,9,12,13,16,76,77,92,96,48,52,56}}};
+            var summary=new LocalLiteRoundSettlementSummary("r",new long[4],new long[4]).WithRevealedFaces(shown);
+            var data=new ClubSettlementData(draw,0,new PublicBoardView(),null,summary,null,false,null,null);
+            Assert.AreEqual(0,data.Showdown.Count);
+            Assert.AreEqual(0,data.Showdown.Duration);
+        }
+
+        [Test]
+        public void ShowdownRevealsOnlyTheWinnerEvenWithExtraReadyHands()
+        {
+            foreach (var kind in new[]{WinKind.Ron,WinKind.ChankanRon,WinKind.Tsumo})
+                CheckWinnerOnly(kind);
+        }
+
+        private static void CheckWinnerOnly(WinKind kind)
+        {
+            int loser=kind == WinKind.Tsumo ? -1 : 2;
+            var win = new RoundSettlementView("r",kind,1,loser,30,5,30,8000,
+                Array.Empty<SettlementYakuItem>(),null,"",Array.Empty<int>(),
+                Array.Empty<PointTransferItem>(),Array.Empty<SeatScoreItem>());
+            uint[] hand={4,8,9,12,13,16,76,77,92,96,48,52,56};
+            var shown=new Dictionary<int,IReadOnlyList<uint>>{{0,hand},{1,hand},{2,hand},{3,hand}};
+            var summary=new LocalLiteRoundSettlementSummary("r",new long[4],new long[4],1,loser).WithRevealedFaces(shown);
+            var data=new ClubSettlementData(win,0,new PublicBoardView(),null,summary,null,false,null,null);
+            Assert.AreEqual(3,data.Showdown.Winner);
+            Assert.AreEqual(loser,data.Showdown.Source);
+            Assert.AreEqual(1,data.Showdown.Count);
+            Assert.IsNotNull(data.Showdown.Hands[3]);
+            Assert.AreEqual(14,data.Tiles.Count);
+            Assert.AreEqual(1,data.Tiles[0].face);
+            Assert.IsTrue(data.Tiles[13].win);
+            Assert.IsNull(data.Showdown.Hands[0]);
+            Assert.IsNull(data.Showdown.Hands[1]);
+            Assert.IsNull(data.Showdown.Hands[2]);
+        }
+
+        [Test]
+        public void ClubSettlementSeparatesYakumanAndDoraFromOrdinaryHan()
+        {
+            var round = new RoundSettlementView("east", WinKind.Tsumo, 0, -1, 28, 0, 0, 48000,
+                Array.Empty<SettlementYakuItem>(), null, "", Array.Empty<int>(),
+                Array.Empty<PointTransferItem>(), Array.Empty<SeatScoreItem>());
+            var summary = new LocalLiteRoundSettlementSummary("east", new long[]{73000,9000,9000,9000},
+                new long[]{48000,-16000,-16000,-16000}, 0)
+                .WithWinDisplay(new (string, int)[]{("TENHOU",0)}, 0, "YAKUMAN");
+            var result = new ClubSettlementData(round,0,null,null,summary,null,false,null,null);
+            Assert.AreEqual("天和", result.Lines[0].name);
+            Assert.AreEqual("YAKUMAN", result.Cap);
+            Assert.AreEqual(48000, result.Deltas[0]);
+            Assert.AreEqual(9000, result.Scores[1]);
+            var other = new LocalLiteRoundSettlementSummary("south",summary.FinalScores,summary.TotalDeltas,0)
+                .WithWinDisplay(new (string,int)[]{("TANYAO",1),("DORA",2)},3,"");
+            var ignored = new ClubSettlementData(round,0,null,null,other,null,false,null,null);
+            Assert.IsEmpty(ignored.Lines);
+            Assert.IsNull(ignored.Scores[0]);
+        }
+
+        [Test]
+        public void ClubSettlementShowsOnlyTheOwnersClosedTilesAndPublicWinningTile()
+        {
+            var board = new PublicBoardView { RoundWind=1, RoundNumber=0, DealerSeat=3 };
+            var player = new PlayerPublicView { Seat=0 };
+            var pon = new MeldView { CalledTileId=0, FromSeat=3 };
+            pon.TileIds.Add(new uint[]{0,1,2});
+            player.Melds.Add(pon);
+            board.Players.Add(player);
+            var own = new PlayerPrivateView { Seat=0 };
+            own.ClosedTiles.Add(new uint[]{5,4,15,14,12,21,26,24,31,34});
+            var round = new RoundSettlementView("east",WinKind.Ron,0,3,30,5,30,8000,
+                new[]{new SettlementYakuItem("CHINITSU","清一色",5)},null,"",Array.Empty<int>(),
+                Array.Empty<PointTransferItem>(),Array.Empty<SeatScoreItem>());
+            var result = new ClubSettlementData(round,0,board,own,null,null,false,null,null);
+            Assert.AreEqual(14,result.Tiles.Count);
+            Assert.AreEqual(1,result.Tiles[0].face);
+            Assert.IsTrue(result.Tiles[10].win);
+            Assert.AreEqual(7,result.Tiles[10].face);
+            Assert.IsTrue(result.Tiles[11].called);
+            Assert.AreEqual("南",result.Wind(0));
+            var hidden = new ClubSettlementData(round,1,board,own,null,null,false,null,null);
+            for (int i=0;i<10;i++) Assert.AreEqual(-1,hidden.Tiles[i].face);
+            Assert.AreEqual(7,hidden.Tiles[10].face);
+            Assert.IsEmpty(hidden.Board.Hand);
+        }
+
         private TableSessionBinding CreateBinding(string sessionId, string roomId = "room_101", ProtocolRole role = ProtocolRole.Spectator, int seat = -1)
         {
             return new TableSessionBinding(
@@ -140,6 +257,28 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
+        public void SettlementModelExtractor_ConflictingEventSequenceFailsClosed()
+        {
+            var snapshot = new PublicSnapshot
+            {
+                SessionId = "sess_conflict",
+                RoundId = "round_conflict",
+                View = new PublicMatchView { SettlementRoundId = "round_conflict" }
+            };
+            var settled = new PublicEventEnvelope { EventSeq = 106, CommandVersion = 59, EventOrdinal = 2,
+                ScoreSettled = new ScoreSettled() };
+            settled.ScoreSettled.Payments.Add(new PaymentView { FromSeat = 1, ToSeat = 0, Amount = 1300 });
+            settled.ScoreSettled.NewScores.Add(new ScoreView { Seat = 0, Score = 26300 });
+            var conflict = settled.Clone();
+            conflict.ScoreSettled.Payments[0].Amount = 1400;
+            snapshot.View.SettlementEvents.Add(settled);
+            snapshot.View.SettlementEvents.Add(conflict);
+            var state = new SessionViewState(1, TableConnectionState.Ready,
+                CreateBinding("sess_conflict"), null, snapshot, null, null, null);
+            Assert.IsNull(SettlementModelExtractor.ExtractRound(state));
+        }
+
+        [Test]
         public void SettlementModelExtractor_ExtractRound_TsumoWin()
         {
             var publicSnap = new PublicSnapshot
@@ -180,6 +319,11 @@ namespace Mahjong.Unity.Tests.EditMode
             scoreEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 2, Score = 23700 });
             scoreEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 3, Score = 23700 });
             publicSnap.View.SettlementEvents.Add(scoreEnv);
+
+            // Retransmission of whole events must not duplicate their contents;
+            // the three distinct payer transfers inside ScoreSettled remain intact.
+            publicSnap.View.SettlementEvents.Add(tsumoEnv.Clone());
+            publicSnap.View.SettlementEvents.Add(scoreEnv.Clone());
 
             var state = new SessionViewState(
                 generation: 1,
@@ -377,6 +521,60 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.AreEqual(4, match.Rankings[3].Rank);
             Assert.AreEqual(3, match.Rankings[3].Seat);
             Assert.AreEqual(12000, match.Rankings[3].FinalScore);
+        }
+
+        [Test]
+        public void SettlementModelExtractor_NonLiteRemoteSpectatorAndPlayer_LeavesNewScoresEmptyUntilScoreSettled()
+        {
+            foreach (var role in new[] { ProtocolRole.Spectator, ProtocolRole.Player })
+            {
+                int seat = role == ProtocolRole.Spectator ? -1 : 0;
+                var snap = new PublicSnapshot
+                {
+                    SessionId = "sess_remote",
+                    RoundId = "r-remote-1",
+                    View = new PublicMatchView
+                    {
+                        SettlementRoundId = "r-remote-1",
+                        Board = new PublicBoardView(),
+                        Session = new PublicSessionSummary { Finished = true }
+                    }
+                };
+                for (int s = 0; s < 4; s++)
+                {
+                    snap.View.Board.Scores.Add(new ScoreView { Seat = s, Score = 25000 });
+                    snap.View.Session.FinalScores.Add(new ScoreView { Seat = s, Score = 20000 + s * 2000 });
+                }
+                snap.View.SettlementEvents.Add(new PublicEventEnvelope
+                {
+                    RonWin = new RonWin { Winner = 1, Loser = 2, Han = 2, Fu = 30, Score = 2000 }
+                });
+
+                var beforeSettled = new SessionViewState(
+                    1, TableConnectionState.Ready, CreateBinding("sess_remote", role: role, seat: seat),
+                    null, snap, null, null, null);
+                var roundBefore = SettlementModelExtractor.ExtractRound(beforeSettled);
+                Assert.IsNotNull(roundBefore);
+                Assert.AreEqual(0, roundBefore!.NewScores.Count,
+                    $"Role {role}: NewScores must remain empty before ScoreSettled arrives.");
+
+                var settledEnv = new PublicEventEnvelope { ScoreSettled = new ScoreSettled() };
+                settledEnv.ScoreSettled.Payments.Add(new PaymentView { FromSeat = 2, ToSeat = 1, Amount = 2000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 0, Score = 25000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 1, Score = 27000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 2, Score = 23000 });
+                settledEnv.ScoreSettled.NewScores.Add(new ScoreView { Seat = 3, Score = 25000 });
+                snap.View.SettlementEvents.Add(settledEnv);
+
+                var afterSettled = new SessionViewState(
+                    2, TableConnectionState.Ready, CreateBinding("sess_remote", role: role, seat: seat),
+                    null, snap, null, null, null);
+                var roundAfter = SettlementModelExtractor.ExtractRound(afterSettled);
+                Assert.IsNotNull(roundAfter);
+                Assert.AreEqual(4, roundAfter!.NewScores.Count);
+                Assert.AreEqual(27000, roundAfter.NewScores[1].Score);
+                Assert.AreEqual(23000, roundAfter.NewScores[2].Score);
+            }
         }
     }
 }

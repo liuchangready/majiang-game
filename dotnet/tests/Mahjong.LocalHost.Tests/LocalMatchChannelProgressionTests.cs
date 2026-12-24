@@ -28,6 +28,157 @@ namespace Mahjong.LocalHost.Tests
     public sealed class LocalMatchChannelProgressionTests
     {
         [Fact]
+        public async Task RecordBeforeTerminalIsExplicitRejectionWithoutMutation()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            var options = new LocalMatchHostOptions
+            {
+                SaveDirectory = Path.Combine(harness.Root, "early-record-rejection"),
+                MatchId = "early-record-rejection",
+                OwnerInstanceId = "early-record-owner",
+                LeaseDuration = TimeSpan.FromMinutes(5),
+                Environment = harness.Options.Environment,
+                Rules = new MatchRuleConfig(MatchLength.Tonpuusen, handsPerWind: 2, allowWestExtension: false)
+            };
+            await using LocalMatchCoordinator match = await LocalMatchCoordinator.OpenAsync(options, ct);
+            LocalMatchRound round = await match.OpenRoundAsync(ct);
+            TableSession session = await OpenSessionAsync(round, ct);
+            try
+            {
+                var before = match.Snapshot;
+                var rejection = await Assert.ThrowsAsync<InvalidOperationException>(() => match.RecordRoundCompletionAsync(ct));
+                Assert.Equal(true, rejection.Data[LocalRoundRecordFailure.NotTerminalMarker]);
+                Assert.Equal(before.RoundId, match.Snapshot.RoundId);
+                Assert.Equal(before.Ordinal, match.Snapshot.Ordinal);
+                Assert.Empty(match.Snapshot.Records);
+                Assert.True(round.Channel.IsOpen);
+            }
+            finally { await session.CloseAsync("EARLY_RECORD_TEST", CancellationToken.None); }
+        }
+
+        [Theory]
+        [InlineData(false,0)]
+        [InlineData(true,0)]
+        [InlineData(false,1)]
+        [InlineData(true,1)]
+        [InlineData(false,2)]
+        [InlineData(true,2)]
+        public async Task RealRecordedPayment(bool tsumo,int recover)
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            string root = Path.Combine(harness.Root, "match-channel-progression");
+            var options = new LocalMatchHostOptions
+            {
+                SaveDirectory = root,
+                MatchId = "channel-progression",
+                OwnerInstanceId = "channel-progression-owner",
+                LeaseDuration = TimeSpan.FromMinutes(5),
+                Environment = harness.Options.Environment,
+                Rules = new MatchRuleConfig(MatchLength.Tonpuusen, handsPerWind: 2, allowWestExtension: false)
+            };
+            options.RoundFactory = (state, _) => BuildRiichiWinRound(
+                state.CurrentRoundId,
+                state.Scores,
+                state.RiichiSticks, tsumo);
+
+            string firstRoundId;
+            LocalMatchCoordinator match = await LocalMatchCoordinator.OpenAsync(options, ct);
+            try
+            {
+                LocalMatchRound round = await match.OpenRoundAsync(ct);
+                firstRoundId = round.RoundId;
+                TableSession session = await OpenSessionAsync(round, ct);
+                ProtocolCommand? ronCommand = null;
+                PlayerSnapshot? terminalState = null;
+                using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                pumpCts.CancelAfter(TimeSpan.FromSeconds(60));
+                Task pump = PumpAsync(session, pumpCts.Token);
+                try
+                {
+                    await WaitReadyAsync(session, pumpCts.Token);
+                    if (tsumo)
+                    {
+                        var self=await WaitForActionAsync(session,ProtocolActionType.DeclareTsumo,pumpCts.Token);
+                        ronCommand=await SubmitActionAsync(session,self,self.PrivateView.Decision!,ProtocolActionType.DeclareTsumo,"pay-tsumo",null,null,pumpCts.Token);
+                    }
+                    else {
+                    PlayerSnapshot riichi = await WaitForActionAsync(session, ProtocolActionType.DeclareRiichi, pumpCts.Token);
+                    await SubmitActionAsync(
+                        session,
+                        riichi,
+                        riichi.PrivateView.Decision!,
+                        ProtocolActionType.DeclareRiichi,
+                        "channel-riichi",
+                        new uint[] { 132u },
+                        riichi.PrivateView.Decision!.Actions.First(
+                            a => a.ActionType == (uint)ProtocolActionType.DeclareRiichi).OptionId,
+                        pumpCts.Token);
+                    PlayerSnapshot ron = await WaitForActionAsync(session, ProtocolActionType.DeclareRon, pumpCts.Token);
+                    ronCommand = await SubmitActionAsync(
+                        session,
+                        ron,
+                        ron.PrivateView.Decision!,
+                        ProtocolActionType.DeclareRon,
+                        "channel-ron",
+                        null,
+                        null,
+                        pumpCts.Token);
+}
+                    await WaitForPhaseAsync(session, WireGamePhase.RoundEnd, pumpCts.Token);
+                    terminalState = session.PlayerSnapshot!;
+                }
+                finally
+                {
+                    pumpCts.Cancel();
+                    try { await pump; } catch { }
+                }
+                Assert.NotNull(ronCommand); Assert.NotNull(terminalState);
+
+                Assert.False(match.TryGetRecordedWinPayments(firstRoundId,out _,out _,out _));
+                for (int recovery = 0; recovery < recover; recovery++) {
+                    await session.CloseAsync("REVIEW_CLOSE_BEFORE_RECORD", CancellationToken.None);
+                    round=await match.OpenRoundAsync(ct);
+                    session=await OpenSessionAsync(round,ct);
+                    using var second=CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    second.CancelAfter(TimeSpan.FromSeconds(20));
+                    var pumping=PumpAsync(session,second.Token);
+                    try { await WaitReadyAsync(session,second.Token); await WaitForPhaseAsync(session,WireGamePhase.RoundEnd,second.Token); }
+                    finally {second.Cancel();try{await pumping;}catch(OperationCanceledException){}}
+                }
+                var record=await match.RecordRoundCompletionAsync(ct);
+                Assert.Single(record.Records);
+                var totals = record.Records[0].FinalScores; Assert.Equal(firstRoundId, record.Records[0].RoundId); Assert.Equal(4, totals.Count);
+                Assert.False(match.TryGetRecordedWinPayments("wrong",out _,out _,out _));
+                bool found=match.TryGetRecordedWinPayments(firstRoundId,out var winner,out var loser,out var deltas);
+                var expected=tsumo?new long[]{96000,-32000,-32000,-32000}:new long[]{13000,-12000,0,0};
+                Assert.True(found && winner==0 && loser==(tsumo?-1:1) && deltas.SequenceEqual(expected),
+                  $"tsumo={tsumo} recovered={recover} totals={string.Join(",",totals)} lookup={found} winner={winner} loser={loser} deltas={string.Join(",",deltas)}");
+                Assert.Equal(tsumo ? 0L : 1000L, LocalTableRoom.GetWinStickAward(winner, deltas));
+                Assert.Null(LocalTableRoom.GetWinStickAward(-1, deltas));
+                Assert.Null(LocalTableRoom.GetWinStickAward(0, new long[] { 1, -1, 1, -1 }));
+                Assert.Null(LocalTableRoom.GetWinStickAward(0, new long[] { 12001, -12000, 0, 0 }));
+                await session.CloseAsync("REVIEW_COMPLETE", CancellationToken.None);
+                if (record.Finished)
+                {
+                    Assert.True(tsumo);
+                    await Assert.ThrowsAsync<LocalTableException>(() => match.OpenRoundAsync(ct));
+                }
+                else
+                {
+                    var next = await match.OpenRoundAsync(ct);
+                    Assert.NotEqual(firstRoundId, next.RoundId);
+                    Assert.False(match.TryGetRecordedWinPayments(firstRoundId, out _, out _, out _));
+                }
+                await match.DisposeAsync();
+                await using var cold = await LocalMatchCoordinator.OpenAsync(options, ct);
+                Assert.Single(cold.Snapshot.Records);
+                Assert.False(cold.TryGetRecordedWinPayments(firstRoundId, out _, out _, out _),
+                    "Cold recovery without persisted payment facts must not invent transfers.");
+            } finally { await match.DisposeAsync(); }
+        }
+        [Fact]
         public async Task RecordCompletionKeepsChannelOpenAndClosedRoundCanRecoverSameRound()
         {
             await using var harness = new P41Harness();
@@ -571,18 +722,18 @@ namespace Mahjong.LocalHost.Tests
         private static RoundStateMachine BuildRiichiWinRound(
             string roundId,
             IReadOnlyList<long> scores,
-            int riichiSticks)
+            int riichiSticks, bool isKokushi = false)
         {
             const int Dealer = 0;
             var specific = new Dictionary<int, int>();
-            int[] seat0Tiles = { 0, 4, 8, 12, 16, 20, 24, 28, 32, 44, 45, 72, 73, 132 };
+            int[] seat0Tiles = isKokushi ? new int[] { 0,32,36,68,72,104,108,112,116,120,124,128,132,1 } : new int[] { 0,4,8,12,16,20,24,28,32,44,45,72,73,132 };
             int[] seat0Slots = { 0, 1, 2, 3, 16, 17, 18, 19, 32, 33, 34, 35, 48, 52 };
             for (int i = 0; i < seat0Slots.Length; i++)
             {
                 specific[seat0Slots[i]] = seat0Tiles[i];
             }
 
-            specific[53] = 46;
+            if (!isKokushi) specific[53] = 46;
             var used = new HashSet<int>(specific.Values);
             var remaining = new Queue<int>(Enumerable.Range(0, TileId.Count).Where(id => !used.Contains(id)));
             var order = new int[TileId.Count];

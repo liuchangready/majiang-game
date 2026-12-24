@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Mahjong.Domain;
 using Mahjong.Domain.Cheat;
+using Mahjong.Domain.Stacking;
 using Xunit;
 
 namespace Mahjong.Domain.Tests
@@ -23,6 +24,77 @@ namespace Mahjong.Domain.Tests
             }
 
             return new TileMarkGroup(id, seat, tiles, roundId, roundOrdinal);
+        }
+
+        [Fact]
+        public void OwlRewardsOnlyOpponentCopiesAndSuppressedTargetsAfterPaying()
+        {
+            var marks = new TileMarkState(owlSeatMask: 1).RegisterDealtRound("r1").State;
+            marks = marks.AddGroup(Group("mine", 0, "r1", 1, 0, 1, 2)).State;
+            marks = marks.AddGroup(Group("other", 1, "r1", 1, 3, 4, 5)).State;
+            var state = CheatTestBench.InitialState().WithTileMarks(marks);
+            var opening = ShuffleSeeThroughResolver.Resolve(new ShuffleSelection?[]
+            {
+                new ShuffleSelection(seeThrough: true), new ShuffleSelection(ShuffleTarget.ChinitsuMan), null, null
+            }, true);
+            var next = opening.SettleOpening(state, "r2");
+            Assert.Equal(46, next.Ledger.BalanceOf(0));
+            Assert.Equal(10, next.Ledger.BalanceOf(1));
+            Assert.Equal("mine", Assert.Single(next.TileMarks.Groups).GroupId);
+            Assert.Same(next, opening.SettleOpening(next, "r2"));
+            Assert.Equal(2, state.TileMarks.Groups.Count);
+            Assert.Throws<InvalidOperationException>(() => opening.SettleOpening(
+                CheatTestBench.InitialState(9).WithTileMarks(marks), "r2"));
+            var noOwl = opening.SettleOpening(CheatTestBench.InitialState(), "r2");
+            Assert.Equal(30, noOwl.Ledger.BalanceOf(0));
+        }
+
+        [Fact]
+        public void SimultaneousOwlsCountBeforeClearingAndDoNotCountTheirOwnPlans()
+        {
+            var marks = new TileMarkState(owlSeatMask: 3).RegisterDealtRound("r1").State;
+            marks = marks.AddGroup(Group("a", 0, "r1", 1, 0, 1, 2)).State;
+            marks = marks.AddGroup(Group("b", 1, "r1", 1, 3, 4, 5)).State;
+            var opening = ShuffleSeeThroughResolver.Resolve(new ShuffleSelection?[]
+            {
+                new ShuffleSelection(ShuffleTarget.Daisangen, true), new ShuffleSelection(seeThrough: true),
+                new ShuffleSelection(ShuffleTarget.Kokushi), new ShuffleSelection(ShuffleTarget.ChinitsuPin)
+            }, true);
+            var next = opening.SettleOpening(CheatTestBench.InitialState().WithTileMarks(marks), "r2");
+            Assert.Equal(26, next.Ledger.BalanceOf(0));
+            Assert.Equal(66, next.Ledger.BalanceOf(1));
+            Assert.Empty(next.TileMarks.Groups);
+            Assert.Equal(0, opening.EffectiveCasterCount);
+        }
+
+        [Fact]
+        public void SkunkRollsPerTileOnceAndOnlyKeepsExtendedCopiesForTheThirdRound()
+        {
+            var state = new TileMarkState(skunkSeatMask: 1, skunkSeed: 0).RegisterDealtRound("r1").State;
+            for (int i = 0; i < 12; i += 3)
+            {
+                var request = Group("g" + i, 0, "r1", 1, i, i + 1, i + 2);
+                state = state.AddGroup(request).State;
+                Assert.Same(state, state.AddGroup(request).State);
+            }
+            Assert.Equal(5, state.Groups[0].ExtendedMask);
+            Assert.Equal(3, state.Groups[0].ExpiryAt(1));
+            Assert.Equal(4, state.Groups[0].ExpiryAt(2));
+            for (int i = 1; i <= 3; i++)
+            {
+                Assert.Equal(12, state.MarkedTilesForSeat(0).Count);
+                state = state.CompleteRound("r" + i).State.RegisterDealtRound("r" + (i + 1)).State;
+            }
+            Assert.Equal(8, state.MarkedTilesForSeat(0).Count);
+            Assert.DoesNotContain(new TileId(1), state.MarkedTilesForSeat(0));
+            Assert.Contains(new TileId(2), state.MarkedTilesForSeat(0));
+            var refill = state.AddGroup(Group("new", 0, "r4", 4, 1, 3, 7));
+            Assert.True(refill.Success);
+            Assert.Equal(5, refill.State.Groups.Count);
+            Assert.Equal(11, refill.State.MarkedTilesForSeat(0).Count);
+            Assert.False(refill.State.AddGroup(Group("extra", 0, "r4", 4, 12, 13, 14)).Success);
+            Assert.Empty(state.CompleteRound("r4").State.Groups);
+            Assert.Single(refill.State.CompleteRound("r4").State.Groups);
         }
 
         [Fact]
@@ -373,6 +445,33 @@ namespace Mahjong.Domain.Tests
             Assert.Single(once.Ledger.Entries);
             Assert.Single(once.TileMarks.Groups);
             Assert.Equal(30, once.Ledger.BalanceOf(0));
+        }
+
+        [Fact]
+        public void SnailRequiresFourAndPaysTenPerGroupUpToTwelve()
+        {
+            var map = CheatTestBench.CraftedOpening();
+            var state = CheatTestBench.InitialState().WithTileMarks(
+                new TileMarkState(1).RegisterDealtRound(CheatTestBench.RoundId).State);
+            var context = CheatTestBench.Context(0, RoundPhase.CheatWindow, SleeveBloomDrawKind.DealExtra);
+            var economy = CheatTestBench.Economy();
+            Assert.Equal(3, state.TileMarks.RequiredTiles(1));
+            Assert.False(CheatSubmission.ApplyTileMark(state, map, context, economy, 0,
+                "short", "short", HandTiles(map, 0, 0, 1, 2)).Success);
+            for (int i = 0; i < 3; i++)
+            {
+                int n = 4 * i;
+                var result = CheatSubmission.ApplyTileMark(state, map, context, economy, 0,
+                    "req" + i, "group" + i, HandTiles(map, 0, n, n + 1, n + 2, n + 3));
+                Assert.True(result.Success, result.Message);
+                state = result.State!;
+                Assert.Equal(30 - i * 10, state.Ledger.BalanceOf(0));
+                Assert.Equal(n + 4, state.TileMarks.MarkedTilesForSeat(0).Count);
+            }
+            var overflow = CheatSubmission.ApplyTileMark(state, map, context, economy, 0,
+                "extra", "extra", HandTiles(map, 0, 0, 1, 12, 13));
+            Assert.Equal(CheatErrorCode.MarkCapacityExceeded, overflow.Error);
+            Assert.Null(overflow.State);
         }
 
         [Fact]

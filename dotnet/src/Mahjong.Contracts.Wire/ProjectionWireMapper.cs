@@ -660,7 +660,14 @@ namespace Mahjong.Contracts.Wire
             var view = new PrivateCheatView
             {
                 CheatPoints = source.CheatPoints,
-                WindowId = RequireOptionalId(source.WindowId, "cheat.window_id")
+                WindowId = RequireOptionalId(source.WindowId, "cheat.window_id"),
+                ArmedCheatKind = source.ArmedCheatKind,
+                ArmRevision = source.ArmRevision,
+                CompletedDrawOrdinal = source.CompletedDrawOrdinal,
+                NextDrawOrdinal = source.NextDrawOrdinal,
+                TargetDrawOrdinal = source.TargetDrawOrdinal,
+                CheatSkipReason = source.CheatSkipReason ?? string.Empty,
+                CheatLifecycleMode = source.CheatLifecycleMode
             };
 
             for (int i = 0; i < source.Ledger.Count; i++)
@@ -715,7 +722,7 @@ namespace Mahjong.Contracts.Wire
 
         private static TileMarkView MapTileMark(Contracts.TileMarkView source)
         {
-            var view = new TileMarkView();
+            var view = new TileMarkView { RequiredTiles = source.RequiredTiles, IsSkunk = source.IsSkunk };
             for (int i = 0; i < source.SelectableTileIds.Count; i++)
             {
                 view.SelectableTileIds.Add(RequireTile(source.SelectableTileIds[i], "tile_mark.selectable_tile_ids"));
@@ -735,13 +742,16 @@ namespace Mahjong.Contracts.Wire
                 for (int t = 0; t < group.Tiles.Count; t++)
                 {
                     Contracts.MarkedTileView tile = group.Tiles[t];
-                    mapped.Tiles.Add(new MarkedTileView
+                    var marked = new MarkedTileView
                     {
                         TileId = RequireTile(tile.TileId, "tile_mark.tile_id"),
                         Area = tile.Area ?? string.Empty,
                         Seat = tile.Seat,
                         RiverPosition = tile.RiverPosition
-                    });
+                    };
+                    if (tile.FutureRoundsRemaining.HasValue)
+                        marked.FutureRoundsRemaining = tile.FutureRoundsRemaining.Value;
+                    mapped.Tiles.Add(marked);
                 }
 
                 view.Groups.Add(mapped);
@@ -762,8 +772,16 @@ namespace Mahjong.Contracts.Wire
                 DeadlineRemainingMs = source.DeadlineRemainingMs,
                 WindowId = source.WindowId ?? string.Empty,
                 CreatedTurnNumber = source.CreatedTurnNumber,
-                DrawKind = MapSleeveBloomDrawKind(source.DrawKind)
+                DrawKind = MapSleeveBloomDrawKind(source.DrawKind),
+                FirstCanTsumo = source.FirstCanTsumo,
+                FirstCanClosedKan = source.FirstCanClosedKan,
+                SecondCanTsumo = source.SecondCanTsumo,
+                SecondCanClosedKan = source.SecondCanClosedKan,
+                ThirdCanTsumo = source.ThirdCanTsumo,
+                ThirdCanClosedKan = source.ThirdCanClosedKan
             };
+            if (source.ThirdTileId.HasValue)
+                view.ThirdTileId = RequireTile(source.ThirdTileId.Value, "sleeve_bloom.third_tile_id");
             if (source.ReservedTileId.HasValue)
             {
                 view.ReservedTileId = RequireTile(source.ReservedTileId.Value, "sleeve_bloom.reserved_tile_id");
@@ -788,7 +806,8 @@ namespace Mahjong.Contracts.Wire
                 {
                     Slot = candidate.Slot,
                     SlotKind = MapBeamSlotKind(candidate.SlotKind),
-                    SlotIndex = candidate.SlotIndex
+                    SlotIndex = candidate.SlotIndex,
+                    CandidateId = candidate.CandidateId ?? string.Empty
                 };
                 if (candidate.TileId.HasValue)
                 {

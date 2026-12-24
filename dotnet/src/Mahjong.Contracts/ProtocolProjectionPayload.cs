@@ -198,7 +198,14 @@ namespace Mahjong.Contracts
             string? windowId,
             uint? reservedTileId,
             uint createdTurnNumber,
-            ProjectionSleeveBloomDrawKind drawKind)
+            ProjectionSleeveBloomDrawKind drawKind,
+            uint? thirdTileId = null,
+            bool firstCanTsumo = false,
+            bool firstCanClosedKan = false,
+            bool secondCanTsumo = false,
+            bool secondCanClosedKan = false,
+            bool thirdCanTsumo = false,
+            bool thirdCanClosedKan = false)
         {
             OfferId = ProtocolText.RequireId(offerId, nameof(offerId));
             if (mode == ProjectionSleeveBloomMode.Unspecified)
@@ -213,6 +220,12 @@ namespace Mahjong.Contracts
 
             FirstTileId = ProjectionPayloadValidation.Tile(firstTileId, nameof(firstTileId));
             SecondTileId = ProjectionPayloadValidation.Tile(secondTileId, nameof(secondTileId));
+            if (thirdTileId.HasValue)
+            {
+                ThirdTileId = ProjectionPayloadValidation.Tile(thirdTileId.Value, nameof(thirdTileId));
+                if (ThirdTileId == FirstTileId || ThirdTileId == SecondTileId)
+                    throw new ArgumentException("Sleeve-bloom candidates must be distinct.", nameof(thirdTileId));
+            }
             if (FirstTileId == SecondTileId)
             {
                 throw new ArgumentException("Sleeve-bloom candidates must be distinct.", nameof(secondTileId));
@@ -226,11 +239,6 @@ namespace Mahjong.Contracts
             if (!hasDeadline && deadlineRemainingMs != 0)
             {
                 throw new ArgumentException("A remaining deadline requires HasDeadline.", nameof(deadlineRemainingMs));
-            }
-
-            if (mode == ProjectionSleeveBloomMode.Immediate && hasDeadline)
-            {
-                throw new ArgumentException("An immediate sleeve-bloom offer has no deadline.", nameof(hasDeadline));
             }
 
             string window = ProjectionPayloadValidation.OptionalId(windowId);
@@ -256,6 +264,12 @@ namespace Mahjong.Contracts
             ReservedTileId = reservedTileId;
             CreatedTurnNumber = createdTurnNumber;
             DrawKind = drawKind;
+            FirstCanTsumo = firstCanTsumo;
+            FirstCanClosedKan = firstCanClosedKan;
+            SecondCanTsumo = secondCanTsumo;
+            SecondCanClosedKan = secondCanClosedKan;
+            ThirdCanTsumo = thirdCanTsumo;
+            ThirdCanClosedKan = thirdCanClosedKan;
         }
 
         public string OfferId { get; }
@@ -265,6 +279,8 @@ namespace Mahjong.Contracts
         public uint FirstTileId { get; }
 
         public uint SecondTileId { get; }
+
+        public uint? ThirdTileId { get; }
 
         /// <summary>False when the source offer has no deadline (an immediate offer).</summary>
         public bool HasDeadline { get; }
@@ -279,6 +295,18 @@ namespace Mahjong.Contracts
         public uint CreatedTurnNumber { get; }
 
         public ProjectionSleeveBloomDrawKind DrawKind { get; }
+
+        public bool FirstCanTsumo { get; }
+
+        public bool FirstCanClosedKan { get; }
+
+        public bool SecondCanTsumo { get; }
+
+        public bool SecondCanClosedKan { get; }
+
+        public bool ThirdCanTsumo { get; }
+
+        public bool ThirdCanClosedKan { get; }
     }
 
     public sealed class SleeveBloomReservationView
@@ -299,13 +327,14 @@ namespace Mahjong.Contracts
 
     public sealed class MarkedTileView
     {
-        public MarkedTileView(uint tileId, string? area, int seat, uint riverPosition)
+        public MarkedTileView(uint tileId, string? area, int seat, uint riverPosition, int? futureRoundsRemaining = null)
         {
             TileId = ProjectionPayloadValidation.Tile(tileId, nameof(tileId));
             Area = area ?? string.Empty;
             ProjectionPayloadValidation.SeatOrNoSeat(seat, nameof(seat));
             Seat = seat;
             RiverPosition = riverPosition;
+            FutureRoundsRemaining = futureRoundsRemaining;
         }
 
         public uint TileId { get; }
@@ -317,6 +346,7 @@ namespace Mahjong.Contracts
         public int Seat { get; }
 
         public uint RiverPosition { get; }
+        public int? FutureRoundsRemaining { get; }
     }
 
     public sealed class TileMarkGroupView
@@ -367,8 +397,11 @@ namespace Mahjong.Contracts
 
         public TileMarkView(
             IReadOnlyList<uint>? selectableTileIds,
-            IReadOnlyList<TileMarkGroupView>? groups)
+            IReadOnlyList<TileMarkGroupView>? groups, int requiredTiles = 3, bool isSkunk = false)
         {
+            if (requiredTiles != 3 && requiredTiles != 4) throw new ArgumentOutOfRangeException(nameof(requiredTiles));
+            RequiredTiles = requiredTiles;
+            IsSkunk = isSkunk;
             _selectableTileIds = ProjectionPayloadValidation.Tiles(selectableTileIds, nameof(selectableTileIds), 14, allowEmpty: true);
             _groups = ProjectionPayloadValidation.Items(groups, nameof(groups), 12);
             for (int i = 0; i < _groups.Count; i++)
@@ -382,12 +415,15 @@ namespace Mahjong.Contracts
 
         public IReadOnlyList<uint> SelectableTileIds => _selectableTileIds;
 
+        public int RequiredTiles { get; }
+        public bool IsSkunk { get; }
+
         public IReadOnlyList<TileMarkGroupView> Groups => _groups;
     }
 
     public sealed class BeamSwapCandidateView
     {
-        public BeamSwapCandidateView(uint slot, ProjectionBeamSwapSlotKind slotKind, uint slotIndex, uint? tileId)
+        public BeamSwapCandidateView(uint slot, ProjectionBeamSwapSlotKind slotKind, uint slotIndex, uint? tileId, string? candidateId = null)
         {
             if (slotKind == ProjectionBeamSwapSlotKind.Unspecified)
             {
@@ -398,6 +434,7 @@ namespace Mahjong.Contracts
             SlotKind = slotKind;
             SlotIndex = slotIndex;
             TileId = tileId.HasValue ? ProjectionPayloadValidation.Tile(tileId.Value, nameof(tileId)) : (uint?)null;
+            CandidateId = candidateId ?? string.Empty;
         }
 
         /// <summary>Legacy numeric slot field; it carries <see cref="SlotIndex"/>.</summary>
@@ -408,6 +445,8 @@ namespace Mahjong.Contracts
         public uint SlotIndex { get; }
 
         public uint? TileId { get; }
+
+        public string CandidateId { get; }
     }
 
     public sealed class BeamSwapView

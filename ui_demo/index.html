@@ -117,7 +117,7 @@
                 <span class="mcard__icon" aria-hidden="true">☗</span>
                 <span class="mcard__body">
                   <span class="mcard__label">动物图鉴</span>
-                  <span class="mcard__sub">8 位角色 · 绝技与特性</span>
+                  <span class="mcard__sub">11 位角色 · 绝技与特性</span>
                 </span>
                 <span class="mcard__art" aria-hidden="true"><span class="portrait portrait--magpie portrait--face"></span></span>
                 <span class="mcard__arrow" aria-hidden="true">›</span>
@@ -173,7 +173,7 @@
           <ul class="mode-card__list">
             <li>4 人东风战 · 14 张手牌</li>
             <li>出千点初始 100 · 三绝技各 10 点</li>
-            <li>动物角色可随时更换</li>
+            <li>新开牌局前可更换角色</li>
           </ul>
           <button type="button" class="btn btn--primary" data-action="mode-solo">进入单机流程</button>
         </article>
@@ -201,7 +201,7 @@
       <div class="page-head">
         <button type="button" class="btn btn--ghost" data-action="back">← 返回</button>
         <h2 class="page-title" id="char-title" tabindex="-1">动物角色选择</h2>
-        <p class="page-note">角色只<b>加强三大绝技</b>或<b>改变费用</b>，不会获得任何独立新技能。</p>
+        <p class="page-note">角色特性可强化绝技、改变费用或增加看破收益。</p>
       </div>
       <div class="cloud-rule" aria-hidden="true"></div>
       <div class="char-layout">
@@ -260,6 +260,10 @@
         <section class="panel panel--seats" aria-labelledby="seat-title">
           <h3 class="panel__title" id="seat-title">席位</h3>
           <ul class="seat-list" id="seat-list"></ul>
+          <div class="opening-options">
+            <label><input type="checkbox" id="see-through"> 开局看破（10 点）</label>
+            <label><input type="checkbox" id="ai-cheats"> AI 千术对局</label>
+          </div>
           <div class="room-actions">
             <button type="button" class="btn" id="btn-ready" data-action="toggle-ready">准备</button>
             <button type="button" class="btn btn--primary" id="btn-start" data-action="start-match">开始对战</button>
@@ -411,6 +415,7 @@
       <div class="cloud-rule" aria-hidden="true"></div>
       <div id="settlement-body" class="settlement-body"></div>
       <div class="settle-actions">
+        <label class="opening-options"><input type="checkbox" id="next-see-through"> 下一局看破（10 点）</label>
         <button type="button" class="btn btn--primary" data-action="replay-round">进入下一局</button>
         <button type="button" class="btn" data-action="goto-characters">更换角色</button>
         <button type="button" class="btn btn--ghost" data-action="goto-menu">返回主菜单</button>

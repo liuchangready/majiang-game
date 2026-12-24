@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Mahjong.Client;
@@ -162,7 +163,12 @@ namespace Mahjong.LocalHost
             {
                 PlayerSnapshot snapshot = RequireSnapshot(session, "discard");
                 var board = snapshot.PublicView?.Board;
-                if (board != null && board.CurrentSeat == seatId)
+                bool canPass = snapshot.PrivateView.Decision?.Actions.Any(a => a.ActionType == (uint)ProtocolActionType.Pass) == true;
+                if (board != null && canPass && (board.Phase == GamePhase.ResponseWindow || board.Phase == GamePhase.ChankanWindow))
+                {
+                    await SubmitActionAsync(session, ProtocolActionType.Pass, null, cancellationToken).ConfigureAwait(false);
+                }
+                else if (board != null && board.CurrentSeat == seatId)
                 {
                     if (board.Phase == GamePhase.CheatWindow || board.Phase == GamePhase.Discard)
                     {
@@ -180,10 +186,6 @@ namespace Mahjong.LocalHost
                             exception.Message.IndexOf("STALE_STATE_VERSION", StringComparison.Ordinal) >= 0)
                         {
                         }
-                    }
-                    else if (board.Phase == GamePhase.ResponseWindow || board.Phase == GamePhase.ChankanWindow)
-                    {
-                        await SubmitActionAsync(session, ProtocolActionType.Pass, null, cancellationToken).ConfigureAwait(false);
                     }
                 }
                 await Task.Delay(15, cancellationToken).ConfigureAwait(false);
@@ -212,9 +214,15 @@ namespace Mahjong.LocalHost
                     return snapshot;
                 }
 
-                if (snapshot.PublicView?.Board != null && snapshot.PublicView.Board.CurrentSeat == seatId)
+                var board = snapshot.PublicView?.Board;
+                bool canPass = snapshot.PrivateView.Decision?.Actions.Any(a => a.ActionType == (uint)ProtocolActionType.Pass) == true;
+                if (board != null && canPass && (board.Phase == GamePhase.ResponseWindow || board.Phase == GamePhase.ChankanWindow))
                 {
-                    switch (snapshot.PublicView.Board.Phase)
+                    await SubmitActionAsync(session, ProtocolActionType.Pass, null, cancellationToken).ConfigureAwait(false);
+                }
+                else if (board != null && board.CurrentSeat == seatId)
+                {
+                    switch (board.Phase)
                     {
                         case GamePhase.CheatWindow:
                         case GamePhase.Discard:
@@ -224,18 +232,13 @@ namespace Mahjong.LocalHost
                             await SubmitActionAsync(session, ProtocolActionType.DiscardTile, new[] { tile }, cancellationToken)
                                 .ConfigureAwait(false);
                             break;
-                        case GamePhase.ResponseWindow:
-                        case GamePhase.ChankanWindow:
-                            await SubmitActionAsync(session, ProtocolActionType.Pass, null, cancellationToken)
-                                .ConfigureAwait(false);
-                            break;
                     }
                 }
 
                 await Task.Delay(15, cancellationToken).ConfigureAwait(false);
             }
 
-            throw new TimeoutException("Seat zero did not reach a legal CheatWindow through public commands.");
+            throw new TimeoutException("Seat " + seatId + " did not reach a legal CheatWindow through public commands.");
         }
 
         private static async Task<PlayerSnapshot> SubmitActionAsync(
@@ -260,7 +263,7 @@ namespace Mahjong.LocalHost
                     session.Binding!.Scope.ScopeId,
                     new StateVersion(before.StateVersion),
                     new RoundId(before.RoundId),
-                    decisionId: null,
+                    decisionId: string.IsNullOrEmpty(before.PrivateView.Decision?.DecisionId) ? (DecisionId?)null : new DecisionId(before.PrivateView.Decision.DecisionId),
                     controlEpoch: new ControlEpoch(before.PrivateView.Control?.ControlEpoch ?? 0UL));
                 try
                 {

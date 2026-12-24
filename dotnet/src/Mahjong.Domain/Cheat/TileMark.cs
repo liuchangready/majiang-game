@@ -19,7 +19,8 @@ namespace Mahjong.Domain.Cheat
         TileOverlap = 9,
         InvalidSeat = 10,
         InvalidKeepSeats = 11,
-        InvalidRoundId = 12
+        InvalidRoundId = 12,
+        InvalidGroupSize = 13
     }
 
     /// <summary>Result of a tile-mark state transition; failures carry no state and mutate nothing.</summary>
@@ -46,13 +47,13 @@ namespace Mahjong.Domain.Cheat
     }
 
     /// <summary>
-    /// One immutable cross-round tile-mark group: exactly three distinct physical tiles owned
-    /// by one seat, created in a registered round and expiring after two further dealt
-    /// rounds (V4 <c>TileMarkGroup</c>, RULE-CONTRACT §7.2).
+    /// One use of tile marking, containing only its still-active physical tiles.
+    /// Skunk extensions can outlast the other tiles in the same group by one round.
     /// </summary>
     public sealed class TileMarkGroup : IEquatable<TileMarkGroup>
     {
         public const int Size = 3;
+        public const int SnailSize = 4;
         public const int MaxTiles = 12;
         public const int MaxGroups = MaxTiles / Size;
         public const int FutureRounds = 2;
@@ -60,7 +61,7 @@ namespace Mahjong.Domain.Cheat
 
         private readonly ReadOnlyCollection<TileId> _tileIds;
 
-        public TileMarkGroup(string groupId, int ownerSeat, IReadOnlyList<TileId> tileIds, string createdRoundId, int createdRoundOrdinal)
+        public TileMarkGroup(string groupId, int ownerSeat, IReadOnlyList<TileId> tileIds, string createdRoundId, int createdRoundOrdinal, int extendedMask = 0)
         {
             if (string.IsNullOrWhiteSpace(groupId))
             {
@@ -72,14 +73,17 @@ namespace Mahjong.Domain.Cheat
                 throw new ArgumentOutOfRangeException(nameof(ownerSeat), ownerSeat, "Owner seat must be 0..3.");
             }
 
-            if (tileIds == null || tileIds.Count != Size)
+            if (tileIds == null || tileIds.Count < 1 || tileIds.Count > SnailSize ||
+                extendedMask < 0 || extendedMask >= (1 << tileIds.Count) ||
+                (tileIds.Count < Size && extendedMask != (1 << tileIds.Count) - 1) ||
+                (tileIds.Count == SnailSize && extendedMask != 0))
             {
-                throw new ArgumentException("A tile mark group holds exactly three tiles.", nameof(tileIds));
+                throw new ArgumentException("Invalid tile mark size or extension mask.", nameof(tileIds));
             }
 
             var seen = new bool[TileId.Count];
-            var copy = new TileId[Size];
-            for (int i = 0; i < Size; i++)
+            var copy = new TileId[tileIds.Count];
+            for (int i = 0; i < copy.Length; i++)
             {
                 TileId tile = tileIds[i];
                 if (seen[tile.Value])
@@ -96,7 +100,7 @@ namespace Mahjong.Domain.Cheat
                 throw new ArgumentException("Created round id cannot be blank.", nameof(createdRoundId));
             }
 
-            const int maxOrdinal = int.MaxValue - FutureRounds;
+            int maxOrdinal = int.MaxValue - FutureRounds - (extendedMask == 0 ? 0 : 1);
             if (createdRoundOrdinal < 1 || createdRoundOrdinal > maxOrdinal)
             {
                 throw new ArgumentOutOfRangeException(
@@ -110,7 +114,8 @@ namespace Mahjong.Domain.Cheat
             _tileIds = new ReadOnlyCollection<TileId>(copy);
             CreatedRoundId = createdRoundId;
             CreatedRoundOrdinal = createdRoundOrdinal;
-            ExpiresAfterRoundOrdinal = createdRoundOrdinal + FutureRounds;
+            ExtendedMask = extendedMask;
+            ExpiresAfterRoundOrdinal = createdRoundOrdinal + FutureRounds + (extendedMask == 0 ? 0 : 1);
         }
 
         public string GroupId { get; }
@@ -126,13 +131,30 @@ namespace Mahjong.Domain.Cheat
         /// <summary>Last visible dealt round, inclusive. Removed when that round settles.</summary>
         public int ExpiresAfterRoundOrdinal { get; }
 
+        /// <summary>One bit per tile, in TileIds order. The group expires with its last tile.</summary>
+        public int ExtendedMask { get; }
+
+        public int ExpiryAt(int index) =>
+            CreatedRoundOrdinal + FutureRounds + ((ExtendedMask >> index) & 1);
+
+        internal TileMarkGroup? AfterSettlement(int ordinal)
+        {
+            if (ordinal >= ExpiresAfterRoundOrdinal) return null;
+            if (ordinal < CreatedRoundOrdinal + FutureRounds) return this;
+            var live = new List<TileId>();
+            for (int i = 0; i < TileIds.Count; i++)
+                if (ExpiryAt(i) > ordinal) live.Add(TileIds[i]);
+            return new TileMarkGroup(GroupId, OwnerSeat, live, CreatedRoundId, CreatedRoundOrdinal,
+                (1 << live.Count) - 1);
+        }
+
         public bool Equals(TileMarkGroup? other) =>
             other != null &&
             GroupId == other.GroupId &&
             OwnerSeat == other.OwnerSeat &&
             CreatedRoundId == other.CreatedRoundId &&
             CreatedRoundOrdinal == other.CreatedRoundOrdinal &&
-            ExpiresAfterRoundOrdinal == other.ExpiresAfterRoundOrdinal &&
+            ExtendedMask == other.ExtendedMask &&
             TileIdsEqual(_tileIds, other._tileIds);
 
         private static bool TileIdsEqual(ReadOnlyCollection<TileId> left, ReadOnlyCollection<TileId> right)
@@ -160,6 +182,7 @@ namespace Mahjong.Domain.Cheat
             int hash = GroupId.GetHashCode(StringComparison.Ordinal);
             hash = hash * 31 + OwnerSeat;
             hash = hash * 31 + CreatedRoundOrdinal;
+            hash = hash * 31 + ExtendedMask;
             for (int i = 0; i < _tileIds.Count; i++)
             {
                 hash = hash * 31 + _tileIds[i].Value;
@@ -188,8 +211,18 @@ namespace Mahjong.Domain.Cheat
             int dealtRoundOrdinal,
             string[] dealtRoundIds,
             string[] settledRoundIds,
-            TileMarkGroup[] groups)
+            TileMarkGroup[] groups,
+            int snailSeatMask, int skunkSeatMask, ulong skunkSeed, int owlSeatMask)
         {
+            if (snailSeatMask < 0 || snailSeatMask > 15) throw new ArgumentOutOfRangeException(nameof(snailSeatMask));
+            if ((uint)skunkSeatMask > 15 || (skunkSeatMask & snailSeatMask) != 0)
+                throw new ArgumentOutOfRangeException(nameof(skunkSeatMask));
+            if ((uint)owlSeatMask > 15 || (owlSeatMask & (snailSeatMask | skunkSeatMask)) != 0)
+                throw new ArgumentOutOfRangeException(nameof(owlSeatMask));
+            OwlSeatMask = owlSeatMask;
+            SkunkSeatMask = skunkSeatMask;
+            SkunkSeed = skunkSeatMask == 0 ? 0 : skunkSeed;
+            SnailSeatMask = snailSeatMask;
             Version = version;
             DealtRoundOrdinal = dealtRoundOrdinal;
             _dealtRoundIds = new ReadOnlyCollection<string>(dealtRoundIds);
@@ -197,8 +230,47 @@ namespace Mahjong.Domain.Cheat
             _groups = new ReadOnlyCollection<TileMarkGroup>(groups);
         }
 
-        public TileMarkState()
-            : this(0, 0, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<TileMarkGroup>())
+        /// <summary>One bit per seat, pinned by the host at match creation.</summary>
+        // Character assignment outlives the last visible mark in the match.
+        public bool HasMatchData => Groups.Count > 0 || (SnailSeatMask | SkunkSeatMask | OwlSeatMask) != 0;
+        public int SnailSeatMask { get; }
+        public int SkunkSeatMask { get; }
+        public int OwlSeatMask { get; }
+        public bool IsOwl(int seat) => (OwlSeatMask & (1 << seat)) != 0;
+        public ulong SkunkSeed { get; }
+        public bool IsSkunk(int seat) => (SkunkSeatMask & (1 << seat)) != 0;
+
+        // SplitMix64 keyed by the host seed and physical tile. Retries and reordered
+        // submissions in the same round cannot change an individual tile's roll.
+        private static int ExtensionMask(ulong seed, TileMarkGroup group)
+        {
+            int mask = 0;
+            for (int i = 0; i < group.TileIds.Count; i++)
+            {
+                ulong key = ((ulong)group.CreatedRoundOrdinal << 10) |
+                    ((ulong)group.OwnerSeat << 8) | (uint)group.TileIds[i].Value;
+                unchecked
+                {
+                    ulong z = seed + key * 0x9e3779b97f4a7c15UL;
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
+                    mask |= (int)((z ^ (z >> 31)) & 1) << i;
+                }
+            }
+            return mask;
+        }
+
+        public int RequiredTiles(int seat)
+        {
+            if ((uint)seat > 3) throw new ArgumentOutOfRangeException(nameof(seat));
+            return SizeFor(SnailSeatMask, seat);
+        }
+
+        private static int SizeFor(int mask, int seat) =>
+            (mask & (1 << seat)) != 0 ? TileMarkGroup.SnailSize : TileMarkGroup.Size;
+
+        public TileMarkState(int snailSeatMask = 0, int skunkSeatMask = 0, ulong skunkSeed = 0, int owlSeatMask = 0)
+            : this(0, 0, Array.Empty<string>(), Array.Empty<string>(), Array.Empty<TileMarkGroup>(), snailSeatMask, skunkSeatMask, skunkSeed, owlSeatMask)
         {
         }
 
@@ -212,7 +284,8 @@ namespace Mahjong.Domain.Cheat
             int dealtRoundOrdinal,
             IReadOnlyList<string> dealtRoundIds,
             IReadOnlyList<string> settledRoundIds,
-            IReadOnlyList<TileMarkGroup> groups)
+            IReadOnlyList<TileMarkGroup> groups,
+            int snailSeatMask = 0, int skunkSeatMask = 0, ulong skunkSeed = 0, int owlSeatMask = 0)
         {
             if (version < 0)
             {
@@ -261,7 +334,6 @@ namespace Mahjong.Domain.Cheat
             }
 
             var groupCopy = new TileMarkGroup[groups.Count];
-            var perSeatGroups = new int[4];
             var perSeatTiles = new int[4];
             var marked = new HashSet<int>[4];
             for (int seat = 0; seat < 4; seat++)
@@ -277,10 +349,13 @@ namespace Mahjong.Domain.Cheat
                     throw new ArgumentException("Mark group owner seat is invalid.", nameof(groups));
                 }
 
-                if (++perSeatGroups[group.OwnerSeat] > TileMarkGroup.MaxGroups)
-                {
-                    throw new ArgumentException("A seat cannot own more than four mark groups.", nameof(groups));
-                }
+                int required = SizeFor(snailSeatMask, group.OwnerSeat);
+                bool skunk = (skunkSeatMask & (1 << group.OwnerSeat)) != 0;
+                bool lastRound = skunk && settled.Length >= group.CreatedRoundOrdinal + TileMarkGroup.FutureRounds;
+                if ((lastRound ? group.TileIds.Count > required : group.TileIds.Count != required) ||
+                    group.ExtendedMask != (skunk ? ExtensionMask(skunkSeed, group) : 0) ||
+                    (lastRound && group.ExtendedMask != (1 << group.TileIds.Count) - 1))
+                    throw new ArgumentException("Invalid tile marks for seat or round.", nameof(groups));
 
                 perSeatTiles[group.OwnerSeat] += group.TileIds.Count;
                 if (perSeatTiles[group.OwnerSeat] > TileMarkGroup.MaxTiles)
@@ -307,7 +382,7 @@ namespace Mahjong.Domain.Cheat
                 groupCopy[i] = group;
             }
 
-            return new TileMarkState(version, dealtRoundOrdinal, dealt, settled, groupCopy);
+            return new TileMarkState(version, dealtRoundOrdinal, dealt, settled, groupCopy, snailSeatMask, skunkSeatMask, skunkSeed, owlSeatMask);
         }
 
         public long Version { get; }
@@ -414,7 +489,7 @@ namespace Mahjong.Domain.Cheat
                 DealtRoundOrdinal + 1,
                 nextDealt,
                 SnapshotSettled(),
-                SnapshotGroups()));
+                SnapshotGroups(), SnailSeatMask, SkunkSeatMask, SkunkSeed, OwlSeatMask));
         }
 
         /// <summary>
@@ -451,6 +526,15 @@ namespace Mahjong.Domain.Cheat
                 return TileMarkTransition.Failed(this, TileMarkError.RoundOrdinalMismatch);
             }
 
+            if (group.TileIds.Count != RequiredTiles(group.OwnerSeat))
+                return TileMarkTransition.Failed(this, TileMarkError.InvalidGroupSize);
+
+            if (IsSkunk(group.OwnerSeat))
+                group = new TileMarkGroup(group.GroupId, group.OwnerSeat, group.TileIds, group.CreatedRoundId,
+                    group.CreatedRoundOrdinal, ExtensionMask(SkunkSeed, group));
+            else if (group.ExtendedMask != 0)
+                return TileMarkTransition.Failed(this, TileMarkError.InvalidGroupSize);
+
             int existingIndex = IndexOfGroup(group.GroupId);
             if (existingIndex >= 0)
             {
@@ -478,7 +562,7 @@ namespace Mahjong.Domain.Cheat
                 }
             }
 
-            if (seatGroups >= TileMarkGroup.MaxGroups)
+            if (!IsSkunk(group.OwnerSeat) && seatGroups >= TileMarkGroup.MaxTiles / group.TileIds.Count)
             {
                 return TileMarkTransition.Failed(this, TileMarkError.GroupLimitExceeded);
             }
@@ -508,7 +592,7 @@ namespace Mahjong.Domain.Cheat
                 DealtRoundOrdinal,
                 SnapshotDealt(),
                 SnapshotSettled(),
-                nextGroups));
+                nextGroups, SnailSeatMask, SkunkSeatMask, SkunkSeed, OwlSeatMask));
         }
 
         /// <summary>
@@ -545,10 +629,8 @@ namespace Mahjong.Domain.Cheat
             var nextGroups = new TileMarkGroup[_groups.Count];
             for (int i = 0; i < _groups.Count; i++)
             {
-                if (_groups[i].ExpiresAfterRoundOrdinal > DealtRoundOrdinal)
-                {
-                    nextGroups[survivors++] = _groups[i];
-                }
+                var live = _groups[i].AfterSettlement(DealtRoundOrdinal);
+                if (live != null) nextGroups[survivors++] = live;
             }
 
             Array.Resize(ref nextGroups, survivors);
@@ -557,7 +639,7 @@ namespace Mahjong.Domain.Cheat
                 DealtRoundOrdinal,
                 SnapshotDealt(),
                 nextSettled,
-                nextGroups));
+                nextGroups, SnailSeatMask, SkunkSeatMask, SkunkSeed, OwlSeatMask));
         }
 
         /// <summary>Clears every group of one seat; rounds and settlement history are untouched.</summary>
@@ -607,7 +689,7 @@ namespace Mahjong.Domain.Cheat
                 DealtRoundOrdinal,
                 SnapshotDealt(),
                 SnapshotSettled(),
-                Array.Empty<TileMarkGroup>()));
+                Array.Empty<TileMarkGroup>(), SnailSeatMask, SkunkSeatMask, SkunkSeed, OwlSeatMask));
         }
 
         private TileMarkTransition ClearExcept(IReadOnlyCollection<int> seats, bool invert)
@@ -650,7 +732,7 @@ namespace Mahjong.Domain.Cheat
                 DealtRoundOrdinal,
                 SnapshotDealt(),
                 SnapshotSettled(),
-                nextGroups));
+                nextGroups, SnailSeatMask, SkunkSeatMask, SkunkSeed, OwlSeatMask));
         }
 
         private int IndexOfGroup(string groupId)

@@ -334,7 +334,12 @@ namespace Mahjong.Unity.Table
                     visibility,
                     source.OwnerSeat,
                     source.Seat,
-                    source.TileId));
+                    source.TileId,
+                    source.Payload.Meld,
+                    source.Payload.KanType,
+                    source.Payload.LoserSeat ?? source.Payload.FromSeat,
+                    source.Payload.IsChankan,
+                    source.CommandVersion));
             }
 
             return ClientVisibleEventMapping.AcceptedMapping(context, animated, stateOnly);

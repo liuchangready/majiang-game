@@ -11,6 +11,24 @@ namespace Mahjong.TableRuntime.Tests
     public sealed class TableProjectionContractMapperTests
     {
         [Fact]
+        public void local_wall_projection_requires_separate_opt_in_through_contract_and_wire()
+        {
+            RoundStateMachine round = P31Fixtures.Dealt("local-wall-wire");
+            CheatState cheat = V32Fixtures.Cheat();
+            TableProjectionContext context = V32Fixtures.Context(round);
+            context.RevealLocalWallPositions = true;
+            PlayerSnapshotView source = TableVisibilityProjection.ProjectPlayerSnapshot(round, cheat, 0, context);
+            TableOwnerPrivateView owner = TableVisibilityProjection.ProjectOwnerPrivate(round, cheat, 0, context);
+            var time = new TableProjectionTimeContext(1200);
+            var omitted = TableProjectionContractMapper.MapPlayerSnapshot(source, owner, time);
+            Assert.Null(omitted.Private.LocalWallPositions);
+            var enabled = TableProjectionContractMapper.MapPlayerSnapshot(source, owner, time, revealLocalWallPositions: true);
+            Assert.NotNull(enabled.Private.LocalWallPositions);
+            Assert.Null(Mahjong.Contracts.Wire.PlayerPrivateView.Descriptor.FindFieldByName("local_wall_positions"));
+            Assert.Null(Mahjong.Contracts.Wire.PublicSnapshot.Descriptor.FindFieldByName("local_wall_positions"));
+        }
+
+        [Fact]
         public void real_p3_2a_public_and_owner_projection_maps_to_contracts_payloads()
         {
             RoundStateMachine round = P31Fixtures.Dealt("round-1");

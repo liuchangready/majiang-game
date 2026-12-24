@@ -33,7 +33,8 @@ namespace Mahjong.Contracts
         JoinSpectator = 24,
         ResumeSpectator = 25,
         ResumePublic = 26,
-        ResumeCursor = 27
+        ResumeCursor = 27,
+        ArmDrawCheat = 40
     }
 
     /// <summary>V4's 13 legal action types, kept numerically stable.</summary>
@@ -59,7 +60,8 @@ namespace Mahjong.Contracts
     {
         Unspecified = 0,
         First = 1,
-        Second = 2
+        Second = 2,
+        Third = 3
     }
 
     public enum BeamSwapChoice
@@ -222,6 +224,11 @@ namespace Mahjong.Contracts
         public const ushort WindowId = 4;
         public const ushort HandTileId = 3;
         public const ushort TargetSlot = 4;
+        public const ushort CandidateIndex = 5;
+        public const ushort TargetSlotKind = 6;
+        public const ushort CandidateId = 7;
+        public const ushort ExpectedArmRevision = 5;
+        public const ushort ExpectedTargetDrawOrdinal = 6;
         public const ushort ExpectedControlEpoch = 1;
 
         /// <summary>Dedicated Claim/Release control round id tag (avoids tag 1).</summary>
@@ -331,7 +338,7 @@ namespace Mahjong.Contracts
                     RequireString(document, CommandPayloadFields.RoundIdField, "roundId");
                     RequireString(document, CommandPayloadFields.DecisionIdField, "decisionId");
                     RequireUInt64(document, CommandPayloadFields.ControlEpochField, "controlEpoch");
-                    RequireTileIds(document, CommandPayloadFields.TileMarkTileIds, "tileIds", 3, 3);
+                    RequireTileIds(document, CommandPayloadFields.TileMarkTileIds, "tileIds", 3, 4);
                     break;
                 case CommandKind.SubmitSleeveBloom:
                 case CommandKind.SubmitBeamSwap:
@@ -349,9 +356,11 @@ namespace Mahjong.Contracts
                 case CommandKind.SubmitSleeveBloomOffTurnChoice:
                     RequireString(document, CommandPayloadFields.OfferId, "offerId");
                     uint bloomChoice = RequireUInt32(document, CommandPayloadFields.Choice, "choice");
-                    if (bloomChoice != (uint)SleeveBloomChoice.First && bloomChoice != (uint)SleeveBloomChoice.Second)
+                    if (bloomChoice != (uint)SleeveBloomChoice.First &&
+                        bloomChoice != (uint)SleeveBloomChoice.Second &&
+                        bloomChoice != (uint)SleeveBloomChoice.Third)
                     {
-                        throw new CommandValidationException("sleeve bloom choice must be FIRST or SECOND.");
+                        throw new CommandValidationException("sleeve bloom choice must be FIRST, SECOND, or THIRD.");
                     }
 
                     break;
@@ -366,9 +375,31 @@ namespace Mahjong.Contracts
                     if (beamChoice == (uint)BeamSwapChoice.Swap)
                     {
                         OptionalUInt32(document, CommandPayloadFields.HandTileId, "handTileId", 0, 135, required: true);
-                        OptionalUInt32(document, CommandPayloadFields.TargetSlot, "targetSlot", 0, 135, required: true);
+                        bool hasSlot = document.HasField(CommandPayloadFields.TargetSlot);
+                        bool hasCand = document.HasField(CommandPayloadFields.CandidateIndex) ||
+                                       document.HasField(CommandPayloadFields.CandidateId);
+                        if (!hasSlot && !hasCand)
+                        {
+                            throw new CommandValidationException("beam swap SWAP requires targetSlot, candidateIndex, or candidateId.");
+                        }
+
+                        OptionalUInt32(document, CommandPayloadFields.TargetSlot, "targetSlot", 0, 135, required: false);
+                        OptionalUInt32(document, CommandPayloadFields.CandidateIndex, "candidateIndex", 0, 127, required: false);
+                        OptionalUInt32(document, CommandPayloadFields.TargetSlotKind, "targetSlotKind", 1, 3, required: false);
+                        OptionalString(document, CommandPayloadFields.CandidateId, "candidateId");
                     }
 
+                    break;
+                case CommandKind.ArmDrawCheat:
+                    RequireString(document, CommandPayloadFields.RoundIdField, "roundId");
+                    uint armKind = RequireUInt32(document, CommandPayloadFields.Choice, "armKind");
+                    if (armKind > 2)
+                    {
+                        throw new CommandValidationException("armKind must be 0 (None), 1 (SleeveBloom), or 2 (BeamSwap).");
+                    }
+
+                    RequireUInt64(document, CommandPayloadFields.ExpectedArmRevision, "expectedArmRevision");
+                    OptionalUInt32(document, CommandPayloadFields.ExpectedTargetDrawOrdinal, "expectedTargetDrawOrdinal", 0, int.MaxValue, required: true);
                     break;
                 case CommandKind.NextRound:
                     RequireString(document, CommandPayloadFields.RoundIdField, "roundId");
@@ -670,7 +701,10 @@ namespace Mahjong.Contracts
             string offerId,
             BeamSwapChoice choice,
             uint? handTileId = null,
-            uint? targetSlot = null)
+            uint? targetSlot = null,
+            uint? candidateIndex = null,
+            uint? targetSlotKind = null,
+            string? candidateId = null)
         {
             var writer = new CanonicalPayloadWriter((ushort)CommandKind.SubmitBeamSwapChoice);
             writer.WriteString(CommandPayloadFields.OfferId, offerId);
@@ -683,6 +717,43 @@ namespace Mahjong.Contracts
             if (targetSlot.HasValue)
             {
                 writer.WriteUInt32(CommandPayloadFields.TargetSlot, targetSlot.Value);
+            }
+
+            if (candidateIndex.HasValue)
+            {
+                writer.WriteUInt32(CommandPayloadFields.CandidateIndex, candidateIndex.Value);
+            }
+
+            if (targetSlotKind.HasValue)
+            {
+                writer.WriteUInt32(CommandPayloadFields.TargetSlotKind, targetSlotKind.Value);
+            }
+
+            if (!string.IsNullOrEmpty(candidateId))
+            {
+                writer.WriteString(CommandPayloadFields.CandidateId, candidateId);
+            }
+
+            return writer.Build();
+        }
+
+        public static BusinessPayload ArmDrawCheat(
+            string roundId,
+            uint armedCheatKind,
+            ulong? expectedArmRevision = null,
+            uint? expectedTargetDrawOrdinal = null)
+        {
+            var writer = new CanonicalPayloadWriter((ushort)CommandKind.ArmDrawCheat);
+            writer.WriteString(CommandPayloadFields.RoundIdField, roundId);
+            writer.WriteUInt32(CommandPayloadFields.Choice, armedCheatKind);
+            if (expectedArmRevision.HasValue)
+            {
+                writer.WriteUInt64(CommandPayloadFields.ExpectedArmRevision, expectedArmRevision.Value);
+            }
+
+            if (expectedTargetDrawOrdinal.HasValue)
+            {
+                writer.WriteUInt32(CommandPayloadFields.ExpectedTargetDrawOrdinal, expectedTargetDrawOrdinal.Value);
             }
 
             return writer.Build();

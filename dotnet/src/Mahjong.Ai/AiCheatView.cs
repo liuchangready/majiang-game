@@ -511,7 +511,7 @@ namespace Mahjong.Ai
     }
 
     /// <summary>
-    /// V4 <c>TileMarkGroupView</c> as immutable facts: exactly three marked physical tiles,
+    /// V4 <c>TileMarkGroupView</c> as immutable facts: three or four marked physical tiles,
     /// created at a dealt-round ordinal and effective through ordinal + 2. V5 additionally
     /// rejects duplicate physical tiles inside the group (the authoritative group already
     /// guarantees this; accepting duplicates would only make a malformed projection look
@@ -555,14 +555,14 @@ namespace Mahjong.Ai
                 throw new ArgumentNullException(nameof(tiles));
             }
 
-            if (tiles.Count != 3)
+            if (tiles.Count != 3 && tiles.Count != 4)
             {
-                throw new ArgumentException("A tile-mark group must contain exactly three tiles.", nameof(tiles));
+                throw new ArgumentException("A tile-mark group must contain three or four tiles.", nameof(tiles));
             }
 
-            var copy = new AiMarkedTileFacts[3];
+            var copy = new AiMarkedTileFacts[tiles.Count];
             var seen = new HashSet<int>();
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < copy.Length; i++)
             {
                 AiMarkedTileFacts tile = tiles[i] ??
                     throw new ArgumentException("Tile-mark group cannot contain null.", nameof(tiles));
@@ -701,6 +701,8 @@ namespace Mahjong.Ai
             {
                 AiTileMarkGroupFacts group = activeGroups[i]?.DeepCopy() ??
                     throw new ArgumentException("activeGroups cannot contain null.", nameof(activeGroups));
+                if (i > 0 && group.Tiles.Count != groups[0].Tiles.Count)
+                    throw new ArgumentException("A seat cannot mix tile-mark sizes.", nameof(activeGroups));
                 for (int t = 0; t < group.Tiles.Count; t++)
                 {
                     if (!groupTileIds.Add(group.Tiles[t].TileId))
@@ -714,10 +716,10 @@ namespace Mahjong.Ai
                 groups[i] = group;
             }
 
-            if (activeTileCount != groups.Length * 3)
+            if (activeTileCount != groupTileIds.Count)
             {
                 throw new ArgumentException(
-                    "activeTileCount must equal three times the active group count.",
+                    "activeTileCount must equal the number of marked tiles.",
                     nameof(activeTileCount));
             }
 

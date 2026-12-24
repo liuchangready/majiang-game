@@ -42,6 +42,9 @@ namespace Mahjong.LocalHost
         private readonly LocalTableDriver _driver;
         private readonly LocalTableRoom? _room;
         private readonly bool _ownsAuthority;
+        internal bool WasFreshlyCreated { get; private set; }
+        internal ulong FreshStateVersion { get; private set; }
+        internal ulong FreshEventSeq { get; private set; }
         private readonly LocalTableConnectionTicket? _roomTicket;
         private readonly LocalViewerRole _role;
         private readonly AsyncFrameQueue _outbound = new AsyncFrameQueue();
@@ -150,8 +153,10 @@ namespace Mahjong.LocalHost
             bool[] riichiFuriten = store.LoadRiichiFuriten();
             try
             {
-                var facts = new LocalSnapshotFacts(environment, clock);
+                bool freshAuthority = !store.Exists;
+                var facts = new LocalSnapshotFacts(environment, clock, options);
                 TableActor actor;
+                ulong freshVersion = 0, freshEvents = 0;
                 if (store.Exists)
                 {
                     TableCheckpoint checkpoint = await store.LoadCheckpointAsync(options.RoomId, cancellationToken)
@@ -187,16 +192,14 @@ namespace Mahjong.LocalHost
                 }
                 else
                 {
-                    RoundStateMachine round = options.InitialRound ?? facts.CreateInitialRound(options);
-                    if (options.MatchCheatState != null && options.ConfirmedSeeThroughSeats != null)
-                    {
-                        var result = options.MatchCheatState.TileMarks.ApplySeeThrough(
-                            options.ConfirmedSeeThroughSeats(round.RoundId));
-                        if (!result.Success)
-                            throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Invalid see-through seats.");
-                        options.MatchCheatState = options.MatchCheatState.WithTileMarks(result.State);
-                    }
+                    options.MatchCheatState ??= LocalSnapshotFacts.CreateInitialCheatState(options);
+                    RoundStateMachine round = options.InitialRound ?? options.FreshRound?.Invoke() ?? facts.CreateInitialRound(options);
+                    // A prebuilt fixture skips wall shaping but still resolves confirmed see-through.
+                    if (!options.OpeningResolved)
+                        facts.ResolveOpening(options, round.RoundId, allowTargets: false);
                     TableCheckpoint checkpoint = facts.CreateInitialCheckpoint(options, round);
+                    freshVersion = checkpoint.StateVersion.Value;
+                    freshEvents = checkpoint.LastEventSeq.Value;
                     SeatControllerKind[] controllers = ControllersFromSeatPlan(options);
                     room?.InitializeControl(controllers, alreadyStarted: false);
                     await store.CreateRoomAsync(checkpoint, cancellationToken).ConfigureAwait(false);
@@ -227,6 +230,9 @@ namespace Mahjong.LocalHost
                     pendingCapture,
                     room,
                     ownsAuthority: true);
+                runtime.WasFreshlyCreated = freshAuthority;
+                runtime.FreshStateVersion = freshVersion;
+                runtime.FreshEventSeq = freshEvents;
                 if (pendingCapture)
                 {
                     try
@@ -274,6 +280,9 @@ namespace Mahjong.LocalHost
             _riichiFuriten = authority._riichiFuriten;
             _room = room;
             _ownsAuthority = false;
+            WasFreshlyCreated = authority.WasFreshlyCreated;
+            FreshStateVersion = authority.FreshStateVersion;
+            FreshEventSeq = authority.FreshEventSeq;
             _roomTicket = ticket;
             _role = ticket.Role;
             _seat = ticket.SeatId;
@@ -287,6 +296,20 @@ namespace Mahjong.LocalHost
         internal LocalViewerRole RoleForRoom => _role;
         internal string TicketValueForRoom => _roomTicket?.Value ?? string.Empty;
         internal bool IsSessionOpenForRoom { get { lock (_gate) return _sessionOpen; } }
+
+        internal bool TryGetLocalWallPositions(string sessionId, string roundId, int seat, ulong bindingEpoch,
+            ulong stateVersion, ulong eventSeq, ulong streamVersion, ulong projectionSeq, out LocalWallPositionView? positions)
+        {
+            positions = null;
+            lock (_gate)
+            {
+                if (!_options.RevealLocalWallPositions || _disposed || !_sessionOpen || _role != LocalViewerRole.Player ||
+                    _seat != seat || _bindingEpoch != bindingEpoch || !string.Equals(_sessionId, sessionId, StringComparison.Ordinal))
+                    return false;
+                return _options.WallPositionCache.TryGet(sessionId, roundId, seat, bindingEpoch, stateVersion,
+                    eventSeq, streamVersion, projectionSeq, out positions);
+            }
+        }
 
         private static RoundStateMachine RestoreRound(TableCheckpoint checkpoint)
         {
@@ -389,7 +412,7 @@ namespace Mahjong.LocalHost
         {
             var controllers = new Dictionary<int, SeatControllerKind>(4);
             for (int seat = 0; seat < 4; seat++) controllers[seat] = initialControllers[seat];
-            var initialCheat = options.MatchCheatState ?? LocalSnapshotFacts.InitialCheatState;
+            var initialCheat = options.MatchCheatState ?? LocalSnapshotFacts.CreateInitialCheatState(options);
             var actorOptions = new TableActorOptions
             {
                 RoomId = options.RoomId,
@@ -400,10 +423,17 @@ namespace Mahjong.LocalHost
                 InitialStateVersion = checkpoint.StateVersion,
                 InitialTimingVersion = checkpoint.TimingVersion,
                 InitialControllers = controllers,
-                DecisionClockConfig = new DecisionClockConfig(20_000L, 3_000L, ReserveScope.Round),
+                DecisionClockConfig = LocalSnapshotFacts.ConfigureDecisionClock(store.UsesFourSecondTurns),
                 CheatEconomy = LocalSnapshotFacts.CheatEconomy,
                 SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
                 InitialCheatState = initialCheat,
+                AiRequestSource = options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy
+                    ? new LocalMortalRequestSource(round, store.MortalOpeningDealerDraw(checkpoint, round)) : null,
+                DiscardEligibilityProvider = (discardRound, actingSeat, discardedTile) =>
+                    LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
+                        discardRound, actingSeat, discardedTile, temporaryFuriten, riichiFuriten),
+                RevealMarkedTileLocations = options.RevealMarkedTileLocations,
+                RevealLocalWallPositions = options.RevealLocalWallPositions,
                 FuritenCommitted = snapshot =>
                 {
                     for (int seat = 0; seat < 4; seat++)
@@ -434,7 +464,7 @@ namespace Mahjong.LocalHost
 
             var streamOptions = new TableStreamOptions
             {
-                Encoder = new ContractsStreamFrameEncoder(new LocalStreamContractCodec()),
+                Encoder = new ContractsStreamFrameEncoder(new LocalStreamContractCodec(options.WallPositionCache)),
                 MaxQueuedFrames = 128,
                 TerminationSink = new DebugTerminationSink()
             };
@@ -460,7 +490,9 @@ namespace Mahjong.LocalHost
         }
 
         internal Mahjong.Domain.RoundResult? CurrentRoundResult => _actor.GetRoundResult();
-        internal TileMarkState TerminalMarks => _actor.GetTerminalMarksForHost();
+        internal Mahjong.Domain.Rules.RoundSettlementCalculation? CurrentSettlementCalculation => _actor.LastSettlementCalculation;
+        internal Mahjong.Domain.Cheat.TileMarkState? GetSettledTileMarkState() => _actor.GetSettledTileMarkState();
+        internal IReadOnlyList<TileId> SettledHand(int seat) => _actor.GetSeatHandTileIds(seat);
         internal TableActor ActorForTest => _actor;
 
         internal async Task<LocalRoundSummary> GetRoundSummaryAsync(CancellationToken cancellationToken)
@@ -574,6 +606,7 @@ namespace Mahjong.LocalHost
             lock (_gate)
             {
                 _sessionOpen = false;
+                _options.WallPositionCache.Remove(_sessionId);
                 _streamGeneration++;
                 _outbound.Fail(new TableChannelClosedException(ProtocolErrorCode.LocalClosed, false));
                 _pendingSyncCorrelation = null;
@@ -589,6 +622,7 @@ namespace Mahjong.LocalHost
             lock (_gate)
             {
                 _sessionOpen = false;
+                _options.WallPositionCache.Remove(_sessionId);
                 _streamGeneration++;
                 _outbound.Fail(new TableChannelClosedException(ProtocolErrorCode.LocalClosed, false));
                 _pendingSyncCorrelation = null;
@@ -1061,6 +1095,7 @@ namespace Mahjong.LocalHost
         {
             TableStreamContractFrame contract = frame.Contract ??
                 throw new InvalidOperationException("The local loopback stream has no contract projection.");
+            _options.WallPositionCache.Capture(contract);
             bool spectator = _role == LocalViewerRole.Spectator;
             var response = new SyncResponse
             {
@@ -1092,6 +1127,7 @@ namespace Mahjong.LocalHost
         {
             TableStreamContractFrame contract = frame.Contract ??
                 throw new InvalidOperationException("The local loopback stream has no contract projection.");
+            _options.WallPositionCache.Capture(contract);
             return new Envelope
             {
                 ProtocolMajor = ProtocolConstants.Major,
@@ -1197,7 +1233,8 @@ namespace Mahjong.LocalHost
             }
 
             string? pendingDecision = _actor.GetPendingDecisionId(_seat);
-            if (await RejectStaleDecisionAsync(
+            if (kind != CommandKind.ArmDrawCheat &&
+                await RejectStaleDecisionAsync(
                     envelope,
                     kind,
                     requestId,
@@ -1347,7 +1384,8 @@ namespace Mahjong.LocalHost
                    kind == CommandKind.SubmitSleeveBloomOffTurn ||
                    kind == CommandKind.SubmitSleeveBloomOffTurnChoice ||
                    kind == CommandKind.SubmitBeamSwap ||
-                   kind == CommandKind.SubmitBeamSwapChoice;
+                   kind == CommandKind.SubmitBeamSwapChoice ||
+                   kind == CommandKind.ArmDrawCheat;
         }
 
         private async Task<TableOperationResult> SubmitCheatAsync(
@@ -1426,18 +1464,59 @@ namespace Mahjong.LocalHost
                     TileId? handTile = document.HasField(CommandPayloadFields.HandTileId)
                         ? new TileId(unchecked((int)document.RequireUInt32(CommandPayloadFields.HandTileId, "handTileId")))
                         : (TileId?)null;
+                    int? candidateIndex = document.HasField(CommandPayloadFields.CandidateIndex)
+                        ? unchecked((int)document.RequireUInt32(CommandPayloadFields.CandidateIndex, "candidateIndex"))
+                        : (int?)null;
+                    string? candidateId = document.HasField(CommandPayloadFields.CandidateId)
+                        ? document.RequireString(CommandPayloadFields.CandidateId, "candidateId")
+                        : null;
                     BeamSwapSlot? slot = null;
                     if (document.HasField(CommandPayloadFields.TargetSlot))
                     {
-                        slot = BeamSwapSlot.Wall(unchecked((int)document.RequireUInt32(CommandPayloadFields.TargetSlot, "targetSlot")));
+                        int rawSlot = unchecked((int)document.RequireUInt32(CommandPayloadFields.TargetSlot, "targetSlot"));
+                        uint slotKind = document.HasField(CommandPayloadFields.TargetSlotKind)
+                            ? document.RequireUInt32(CommandPayloadFields.TargetSlotKind, "targetSlotKind")
+                            : 1U;
+                        slot = slotKind switch
+                        {
+                            2U => BeamSwapSlot.DeadWall(rawSlot),
+                            3U => BeamSwapSlot.Replacement(rawSlot),
+                            _ => BeamSwapSlot.Wall(rawSlot)
+                        };
                     }
 
                     cheatPayload = RoundCheatPayload.BeamSwapChoice(
                         document.RequireString(CommandPayloadFields.OfferId, "offerId"),
                         beamAction,
                         handTile,
-                        slot);
+                        slot,
+                        candidateIndex,
+                        candidateId);
                     break;
+                case CommandKind.ArmDrawCheat:
+                {
+                    action = RoundCheatAction.ArmDrawCheat;
+                    uint armChoice = document.RequireUInt32(CommandPayloadFields.Choice, "choice");
+                    ArmedDrawCheatKind armedKind = armChoice switch
+                    {
+                        (uint)ArmedDrawCheatKind.None => ArmedDrawCheatKind.None,
+                        (uint)ArmedDrawCheatKind.SleeveBloom => ArmedDrawCheatKind.SleeveBloom,
+                        (uint)ArmedDrawCheatKind.BeamSwap => ArmedDrawCheatKind.BeamSwap,
+                        _ => throw new LocalCommandException(ProtocolErrorCode.MalformedMessage, "Invalid armed cheat kind.")
+                    };
+                    if (!document.HasField(CommandPayloadFields.ExpectedArmRevision) ||
+                        !document.HasField(CommandPayloadFields.ExpectedTargetDrawOrdinal))
+                    {
+                        throw new LocalCommandException(
+                            ProtocolErrorCode.MalformedMessage,
+                            "ArmDrawCheat requires expectedArmRevision and expectedTargetDrawOrdinal.");
+                    }
+
+                    long? expectedArmRev = unchecked((long)document.RequireUInt64(CommandPayloadFields.ExpectedArmRevision, "expectedArmRevision"));
+                    int? expectedTargetOrdinal = unchecked((int)document.RequireUInt32(CommandPayloadFields.ExpectedTargetDrawOrdinal, "expectedTargetDrawOrdinal"));
+                    cheatPayload = RoundCheatPayload.ArmDrawCheat(armedKind, expectedArmRev, expectedTargetOrdinal);
+                    break;
+                }
                 default:
                     throw new LocalCommandException(ProtocolErrorCode.MalformedMessage, "Unsupported cheat command.");
             }
@@ -1459,7 +1538,13 @@ namespace Mahjong.LocalHost
 
         private static SleeveBloomKeep MapKeep(uint choice)
         {
-            return choice == (uint)SleeveBloomChoice.First ? SleeveBloomKeep.First : SleeveBloomKeep.Second;
+            return choice switch
+            {
+                (uint)SleeveBloomChoice.First => SleeveBloomKeep.First,
+                (uint)SleeveBloomChoice.Second => SleeveBloomKeep.Second,
+                (uint)SleeveBloomChoice.Third => SleeveBloomKeep.Third,
+                _ => throw new InvalidDataException("Sleeve-bloom choice is invalid.")
+            };
         }
 
         private async Task<TableOperationResult> SubmitSettlementAsync(
@@ -2674,6 +2759,7 @@ namespace Mahjong.LocalHost
                 case CommandKind.SubmitSleeveBloomOffTurnChoice: return "SUBMIT_SLEEVE_BLOOM_OFFTURN_CHOICE";
                 case CommandKind.SubmitBeamSwap: return "SUBMIT_BEAM_SWAP";
                 case CommandKind.SubmitBeamSwapChoice: return "SUBMIT_BEAM_SWAP_CHOICE";
+                case CommandKind.ArmDrawCheat: return "ARM_DRAW_CHEAT";
                 default: return "SUBMIT_ACTION";
             }
         }
@@ -2983,6 +3069,9 @@ namespace Mahjong.LocalHost
     internal sealed class LocalStreamContractCodec : ITableStreamContractCodec
     {
         public static Exception? LastEncodeException;
+        private readonly LocalWallPositionCache _wallCache;
+
+        public LocalStreamContractCodec(LocalWallPositionCache wallCache) { _wallCache = wallCache; }
 
         public byte[] Encode(TableStreamContractFrame frame)
         {
@@ -3026,6 +3115,8 @@ namespace Mahjong.LocalHost
                         "The local codec could not decode its own output: " + decoded.ErrorCode,
                         decoded.ErrorCode);
                 }
+
+                _wallCache.Capture(frame);
 
                 return bytes;
             }

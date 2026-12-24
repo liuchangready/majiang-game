@@ -85,6 +85,19 @@ namespace Mahjong.Unity.Table
         Replacement = 3
     }
 
+    public enum PlayerArmedDrawCheatKind
+    {
+        None = 0,
+        SleeveBloom = 1,
+        BeamSwap = 2
+    }
+
+    public enum PlayerCheatLifecycleMode
+    {
+        Legacy = 0,
+        RuntimeArming = 1
+    }
+
     public enum PlayerActionKind
     {
         Unknown = 0,
@@ -492,7 +505,7 @@ namespace Mahjong.Unity.Table
 
     public sealed class PlayerMarkedTileState
     {
-        public PlayerMarkedTileState(uint tileId, string area, int seat, uint riverPosition)
+        public PlayerMarkedTileState(uint tileId, string area, int seat, uint riverPosition, int? futureRoundsRemaining = null)
         {
             if (tileId > 135)
             {
@@ -503,6 +516,7 @@ namespace Mahjong.Unity.Table
             Area = area ?? string.Empty;
             Seat = seat;
             RiverPosition = riverPosition;
+            FutureRoundsRemaining = futureRoundsRemaining;
         }
 
         public uint TileId { get; }
@@ -512,6 +526,7 @@ namespace Mahjong.Unity.Table
         public int Seat { get; }
 
         public uint RiverPosition { get; }
+        public int? FutureRoundsRemaining { get; }
     }
 
     public sealed class PlayerTileMarkGroupState
@@ -522,7 +537,7 @@ namespace Mahjong.Unity.Table
             string createdRoundId,
             int createdRoundOrdinal,
             int expiresAfterRoundOrdinal,
-            int futureRoundsRemaining)
+            int futureRoundsRemaining = 0)
         {
             GroupId = groupId ?? string.Empty;
             Tiles = PlayerTableCopy.ReadOnly(tiles);
@@ -550,8 +565,11 @@ namespace Mahjong.Unity.Table
         public PlayerTileMarkState(
             string roundId,
             IReadOnlyList<uint> selectableTileIds,
-            IReadOnlyList<PlayerTileMarkGroupState> groups)
+            IReadOnlyList<PlayerTileMarkGroupState> groups, int requiredTiles = 3, bool isSkunk = false)
         {
+            if (requiredTiles != 3 && requiredTiles != 4) throw new ArgumentOutOfRangeException(nameof(requiredTiles));
+            RequiredTiles = requiredTiles;
+            IsSkunk = isSkunk;
             RoundId = roundId ?? string.Empty;
             SelectableTileIds = PlayerTableCopy.UInt32List(selectableTileIds);
             Groups = PlayerTableCopy.ReadOnly(groups);
@@ -560,6 +578,9 @@ namespace Mahjong.Unity.Table
         public string RoundId { get; }
 
         public IReadOnlyList<uint> SelectableTileIds { get; }
+
+        public int RequiredTiles { get; }
+        public bool IsSkunk { get; }
 
         public IReadOnlyList<PlayerTileMarkGroupState> Groups { get; }
     }
@@ -572,24 +593,38 @@ namespace Mahjong.Unity.Table
             string mode,
             uint? firstTileId,
             uint? secondTileId,
+            uint? thirdTileId,
             PlayerCountdown? countdown,
             string windowId,
             uint? reservedTileId,
             uint createdTurnNumber,
             PlayerSleeveBloomDrawKind drawKind,
-            bool hasDeadline)
+            bool hasDeadline,
+            bool firstCanTsumo = false,
+            bool firstCanClosedKan = false,
+            bool secondCanTsumo = false,
+            bool secondCanClosedKan = false,
+            bool thirdCanTsumo = false,
+            bool thirdCanClosedKan = false)
         {
             RoundId = roundId ?? string.Empty;
             OfferId = offerId ?? string.Empty;
             Mode = mode ?? string.Empty;
             FirstTileId = firstTileId;
             SecondTileId = secondTileId;
+            ThirdTileId = thirdTileId;
             Countdown = countdown;
             WindowId = windowId ?? string.Empty;
             ReservedTileId = reservedTileId;
             CreatedTurnNumber = createdTurnNumber;
             DrawKind = drawKind;
             HasDeadline = hasDeadline;
+            FirstCanTsumo = firstCanTsumo;
+            FirstCanClosedKan = firstCanClosedKan;
+            SecondCanTsumo = secondCanTsumo;
+            SecondCanClosedKan = secondCanClosedKan;
+            ThirdCanTsumo = thirdCanTsumo;
+            ThirdCanClosedKan = thirdCanClosedKan;
         }
 
         public string RoundId { get; }
@@ -602,6 +637,8 @@ namespace Mahjong.Unity.Table
 
         public uint? SecondTileId { get; }
 
+        public uint? ThirdTileId { get; }
+
         public PlayerCountdown? Countdown { get; }
 
         public string WindowId { get; }
@@ -613,6 +650,18 @@ namespace Mahjong.Unity.Table
         public PlayerSleeveBloomDrawKind DrawKind { get; }
 
         public bool HasDeadline { get; }
+
+        public bool FirstCanTsumo { get; }
+
+        public bool FirstCanClosedKan { get; }
+
+        public bool SecondCanTsumo { get; }
+
+        public bool SecondCanClosedKan { get; }
+
+        public bool ThirdCanTsumo { get; }
+
+        public bool ThirdCanClosedKan { get; }
 
         public bool IsOffTurn => string.Equals(Mode, "OFF_TURN", StringComparison.Ordinal);
     }
@@ -643,12 +692,18 @@ namespace Mahjong.Unity.Table
 
     public sealed class PlayerBeamSwapCandidateState
     {
-        public PlayerBeamSwapCandidateState(uint slot, uint? tileId, PlayerBeamSwapSlotKind slotKind, uint slotIndex)
+        public PlayerBeamSwapCandidateState(
+            uint slot,
+            uint? tileId,
+            PlayerBeamSwapSlotKind slotKind,
+            uint slotIndex,
+            string candidateId = "")
         {
             Slot = slot;
             TileId = tileId;
             SlotKind = slotKind;
             SlotIndex = slotIndex;
+            CandidateId = candidateId ?? string.Empty;
         }
 
         public uint Slot { get; }
@@ -658,6 +713,8 @@ namespace Mahjong.Unity.Table
         public PlayerBeamSwapSlotKind SlotKind { get; }
 
         public uint SlotIndex { get; }
+
+        public string CandidateId { get; }
     }
 
     public sealed class PlayerBeamSwapState
@@ -750,7 +807,14 @@ namespace Mahjong.Unity.Table
             PlayerSleeveBloomReservationState? sleeveBloomReservation,
             PlayerBeamSwapState? beamSwap,
             PlayerPreparationState? preparation,
-            string windowId)
+            string windowId,
+            PlayerArmedDrawCheatKind armedCheatKind = PlayerArmedDrawCheatKind.None,
+            ulong armRevision = 0,
+            uint completedDrawOrdinal = 0,
+            uint nextDrawOrdinal = 1,
+            uint? targetDrawOrdinal = null,
+            string cheatSkipReason = "",
+            PlayerCheatLifecycleMode lifecycleMode = PlayerCheatLifecycleMode.Legacy)
         {
             RoundId = roundId ?? string.Empty;
             CheatPoints = cheatPoints;
@@ -762,6 +826,13 @@ namespace Mahjong.Unity.Table
             BeamSwap = beamSwap;
             Preparation = preparation;
             WindowId = windowId ?? string.Empty;
+            ArmedCheatKind = armedCheatKind;
+            ArmRevision = armRevision;
+            CompletedDrawOrdinal = completedDrawOrdinal;
+            NextDrawOrdinal = nextDrawOrdinal;
+            TargetDrawOrdinal = targetDrawOrdinal;
+            CheatSkipReason = cheatSkipReason ?? string.Empty;
+            LifecycleMode = lifecycleMode;
         }
 
         public string RoundId { get; }
@@ -783,6 +854,20 @@ namespace Mahjong.Unity.Table
         public PlayerPreparationState? Preparation { get; }
 
         public string WindowId { get; }
+
+        public PlayerArmedDrawCheatKind ArmedCheatKind { get; }
+
+        public ulong ArmRevision { get; }
+
+        public uint CompletedDrawOrdinal { get; }
+
+        public uint NextDrawOrdinal { get; }
+
+        public uint? TargetDrawOrdinal { get; }
+
+        public string CheatSkipReason { get; }
+
+        public PlayerCheatLifecycleMode LifecycleMode { get; }
     }
 
     /// <summary>
@@ -811,6 +896,25 @@ namespace Mahjong.Unity.Table
         public long ControlVersion { get; }
     }
 
+    public sealed class PlayerLocalWallPositions
+    {
+        public PlayerLocalWallPositions(uint start, uint endExclusive, IReadOnlyList<uint> occupiedSlots, uint rinshanPointer, uint replacementCount, int? dealtRoundOrdinal = null)
+        {
+            Start = start;
+            EndExclusive = endExclusive;
+            OccupiedSlots = PlayerTableCopy.UInt32List(occupiedSlots);
+            RinshanPointer = rinshanPointer;
+            ReplacementCount = replacementCount;
+            DealtRoundOrdinal = dealtRoundOrdinal;
+        }
+        public uint Start { get; }
+        public uint EndExclusive { get; }
+        public IReadOnlyList<uint> OccupiedSlots { get; }
+        public uint RinshanPointer { get; }
+        public uint ReplacementCount { get; }
+        public int? DealtRoundOrdinal { get; }
+    }
+
     public sealed class PlayerOwnState
     {
         public PlayerOwnState(
@@ -824,7 +928,8 @@ namespace Mahjong.Unity.Table
             PlayerDecisionState? decision,
             IReadOnlyList<PlayerLegalActionState> advisoryLegalActions,
             PlayerCheatState? cheat,
-            PlayerControlState? control = null)
+            PlayerControlState? control = null,
+            PlayerLocalWallPositions? localWallPositions = null)
         {
             if (seat < 0 || seat > 3)
             {
@@ -847,6 +952,7 @@ namespace Mahjong.Unity.Table
             AdvisoryLegalActions = PlayerTableCopy.ReadOnly(advisoryLegalActions);
             Cheat = cheat;
             Control = control;
+            LocalWallPositions = localWallPositions;
         }
 
         public int Seat { get; }
@@ -881,6 +987,8 @@ namespace Mahjong.Unity.Table
 
         /// <summary>Owner-private control authority; null means fail closed.</summary>
         public PlayerControlState? Control { get; }
+
+        public PlayerLocalWallPositions? LocalWallPositions { get; }
 
         public uint PhysicalHandTileCount => (uint)(ClosedTiles.Count + (DrawnTileId.HasValue ? 1 : 0));
     }

@@ -226,14 +226,20 @@ namespace Mahjong.Ai.Tests
                     new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0),
                     new AiMarkedTileFacts(3, AiTileMarkArea.OwnHand, 0)
                 }));
+            var four = new[]
+            {
+                new AiMarkedTileFacts(0, AiTileMarkArea.OwnHand, 0),
+                new AiMarkedTileFacts(1, AiTileMarkArea.OwnHand, 0),
+                new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0),
+                new AiMarkedTileFacts(3, AiTileMarkArea.OwnHand, 0)
+            };
+            var snail = new AiTileMarkGroupFacts("snail", "r", 1, 3, 0, false, four);
+            Assert.Equal(4, snail.DeepCopy().Tiles.Count);
+            Assert.Throws<ArgumentException>(() => new AiTileMarkFacts(
+                true, null, 10, 7, 12, Array.Empty<int>(), "d1", 0, 0, new[] { snail, oneGroup }));
             Assert.Throws<ArgumentException>(() => new AiTileMarkGroupFacts(
-                "g", "r", 1, 3, 0, false, new[]
-                {
-                    new AiMarkedTileFacts(0, AiTileMarkArea.OwnHand, 0),
-                    new AiMarkedTileFacts(1, AiTileMarkArea.OwnHand, 0),
-                    new AiMarkedTileFacts(2, AiTileMarkArea.OwnHand, 0),
-                    new AiMarkedTileFacts(3, AiTileMarkArea.OwnHand, 0)
-                }));
+                "g", "r", 1, 3, 0, false, new[] { four[0], four[1], four[2], four[3],
+                    new AiMarkedTileFacts(4, AiTileMarkArea.OwnHand, 0) }));
             Assert.Throws<ArgumentException>(() => new AiTileMarkGroupFacts(
                 "g", "r", 1, 3, 0, false, new[]
                 {
