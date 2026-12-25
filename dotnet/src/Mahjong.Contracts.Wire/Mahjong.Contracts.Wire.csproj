@@ -20,6 +20,8 @@
     every build. Do not check generated files in and do not hand-edit them.
   -->
   <ItemGroup>
+    <!-- Match the Unity ONNX binding's System.Memory dependency across the plugin set. -->
+    <PackageReference Include="System.Memory" Version="4.5.5" />
     <PackageReference Include="Google.Protobuf" Version="3.28.3" />
     <PackageReference Include="Grpc.Tools" Version="2.68.1" PrivateAssets="All" />
   </ItemGroup>

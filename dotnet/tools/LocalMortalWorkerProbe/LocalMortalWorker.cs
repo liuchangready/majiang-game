@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 
 namespace Mahjong.LocalHost
 {
-    internal sealed class LocalMortalWorkerException : Exception
+    internal sealed class LocalMortalWorkerException : Exception, ILocalPolicyError
     {
         internal LocalMortalWorkerException(string? reason) : base("Local inference worker rejected a request.")
         {
@@ -35,7 +35,7 @@ namespace Mahjong.LocalHost
             };
         }
 
-        internal string Reason { get; }
+        public string Reason { get; }
     }
 
     internal readonly struct LocalMortalWorkerResult

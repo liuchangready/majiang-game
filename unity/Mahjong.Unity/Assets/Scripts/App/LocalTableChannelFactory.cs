@@ -650,9 +650,7 @@ namespace Mahjong.Unity.App
                         Interlocked.Exchange(ref LiteFallbackApplied[seat], 0);
                     }
                     options.Ai.DiscardDelay = LocalDiscardDelay;
-                    options.Ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
-                        Path.Combine(_localAiRoot, "python", "python.exe"),
-                        Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+                    options.Ai.Local1300RunnerFactory = CreateModelRunner;
                     options.AiDecisionObserver = new LiteModelDiagnostics();
                 }
 #endif
@@ -689,17 +687,25 @@ namespace Mahjong.Unity.App
             if (fixtureKind == LocalMatchFixtureKind.None)
             {
                 ai.DiscardDelay = LocalDiscardDelay;
-                ai.OrdinaryPolicy = new LocalMortalOrdinaryPolicy(
-                    Path.Combine(_localAiRoot, "python", "python.exe"),
-                    Path.Combine(_localAiRoot, "worker.py"), Path.Combine(_localAiRoot, "model.onnx"));
+                ai.Local1300RunnerFactory = CreateModelRunner;
             }
 #endif
             return ai;
         }
 
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
+        private Mahjong.Ai.IModelRunner CreateModelRunner() =>
+            new Mahjong.Ai.Onnx.Local1300CpuRunner(Path.Combine(_localAiRoot, "model.onnx"));
+
         private sealed class LiteModelDiagnostics : ILocalAiDecisionObserver
         {
+            private static readonly Lazy<string> EncoderHash = new Lazy<string>(() =>
+            {
+                using var sha = System.Security.Cryptography.SHA256.Create();
+                using var file = File.OpenRead(typeof(Mahjong.Ai.Local1300V4Encoder).Assembly.Location);
+                return BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "").ToLowerInvariant();
+            });
+
             public void OnDecision(LocalAiDecisionRecord record)
             {
                 if (record.Seat >= 0 && record.Seat < 4)
@@ -719,7 +725,8 @@ namespace Mahjong.Unity.App
                     UnityEngine.Debug.Log("LOCAL_AI1300 seat=" + record.Seat + " version=" + record.StateVersion +
                         " reason=" + record.ReasonCode + " detail=" + record.Detail +
                         (record.ReasonCode == "ORDINARY_MODEL_INFERRED"
-                            ? " verified_model_sha256=9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0 verified_encoder_sha256=3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076" : string.Empty));
+                            ? " verified_model_sha256=" + Mahjong.Ai.Local1300V4Encoder.ModelSha256 +
+                              " verified_encoder_sha256=" + EncoderHash.Value : string.Empty));
             }
         }
 #endif

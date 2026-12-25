@@ -12,6 +12,8 @@
   "allowUnsafeCode": false,
   "overrideReferences": true,
   "precompiledReferences": [
+    "Mahjong.Ai.dll",
+    "Mahjong.Ai.Onnx.dll",
     "Mahjong.Client.dll",
     "Mahjong.Contracts.dll",
     "Mahjong.Contracts.Wire.dll",

@@ -616,6 +616,17 @@ namespace Mahjong.TableRuntime
         public bool IsCaptured => Status == TableAiObservationStatus.Captured;
     }
 
+    /// <summary>Seat frame capture; missing historical evidence is a rejection, never a guess.</summary>
+    public sealed class TableAiSeatFrameResult
+    {
+        public TableAiSeatFrameResult(TableAiObservationStatus status, string reasonCode, SeatFrame? frame)
+        { Status = status; ReasonCode = reasonCode; Frame = frame; }
+        public TableAiObservationStatus Status { get; }
+        public string ReasonCode { get; }
+        public SeatFrame? Frame { get; }
+        public bool IsCaptured => Status == TableAiObservationStatus.Captured;
+    }
+
     /// <summary>Read-only per-seat timing view for P3.2/projection and recovery verification.</summary>
     public sealed class TableSeatTimingView
     {

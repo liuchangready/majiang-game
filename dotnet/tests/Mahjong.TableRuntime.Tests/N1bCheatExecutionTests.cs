@@ -69,6 +69,14 @@ namespace Mahjong.TableRuntime.Tests
 
             TableSnapshot snapshot = await harness.GetSnapshotAsync();
             Assert.Equal(1UL, snapshot.StateVersion.Value);
+
+            var decision = P31Fixtures.BuildDiscardDecision(harness);
+            Assert.Equal(TableOperationStatus.Configured, (await harness.OpenDecisionAsync(decision.Pending)).Status);
+            var captured = await harness.Actor.CaptureAiSeatFrameAsync(0, TestContext.Current.CancellationToken);
+            Assert.True(captured.IsCaptured, captured.ReasonCode);
+            Assert.Equal(new[] { VisibleEventKind.Start, VisibleEventKind.DoraRevealed, VisibleEventKind.DealerDraw },
+                captured.Frame!.History.Events.Select(e => e.Kind));
+            Assert.Equal(hand, captured.Frame.Observation.MyHandTileIds);
         }
 
         [Fact]
@@ -190,6 +198,16 @@ namespace Mahjong.TableRuntime.Tests
             Assert.Equal(TableRuntimeReasonCode.FromCheat(RoundCheatErrorCode.CheatRejected, CheatErrorCode.NoPendingOffer), stale.ReasonCode);
             Assert.Empty(stale.Events);
             Assert.Equal(3UL, (await harness.GetSnapshotAsync()).StateVersion.Value);
+            TileId kept = resolved.Cheat.ResultTile!.Value;
+            var seatDecision = new PendingDecision(new DecisionKey(round.RoundId, 1, "after-sleeve"), 0,
+                new[] { new LegalActionOption(LegalActionKind.Discard, 1, kept) }, kept);
+            Assert.Equal(TableOperationStatus.Configured, (await harness.OpenDecisionAsync(seatDecision)).Status);
+            TableAiSeatFrameResult frame = await harness.Actor.CaptureAiSeatFrameAsync(1, TestContext.Current.CancellationToken);
+            Assert.True(frame.IsCaptured, frame.ReasonCode);
+            Assert.Equal(kept, frame.Frame!.Observation.MyDrawnTileId);
+            Assert.Single(frame.Frame.History.Events, e => e.Seat == 1 && e.Kind == VisibleEventKind.Draw);
+            Assert.Equal(kept, frame.Frame.History.Events.Single(e => e.Seat == 1 && e.Kind == VisibleEventKind.Draw).Tiles[0]);
+            CheckEncodedReplacement(frame.Frame, kept);
         }
 
         [Fact]
@@ -686,6 +704,18 @@ namespace Mahjong.TableRuntime.Tests
                 "draw-0");
             Assert.Equal(TableOperationStatus.Rejected, normalDraw.Status);
             Assert.Equal(6UL, (await harness.GetSnapshotAsync()).StateVersion.Value);
+            TileId reservedDraw = drawn.Tile!.Value;
+            var pending = new PendingDecision(new DecisionKey(round.RoundId, 0, "after-reservation"), 0,
+                new[] { new LegalActionOption(LegalActionKind.Discard, 0, reservedDraw) }, reservedDraw);
+            Assert.Equal(TableOperationStatus.Configured, (await harness.OpenDecisionAsync(pending)).Status);
+            var captured = await harness.Actor.CaptureAiSeatFrameAsync(0, TestContext.Current.CancellationToken);
+            Assert.True(captured.IsCaptured, captured.ReasonCode);
+            var history = captured.Frame!.History.Events;
+            var ownDraw = Assert.Single(history, e => e.Kind == VisibleEventKind.Draw && e.Seat == 0);
+            Assert.Equal(reservedDraw, Assert.Single(ownDraw.Tiles));
+            Assert.Equal(reservedDraw, captured.Frame.Observation.MyDrawnTileId);
+            Assert.DoesNotContain(history, e => e.Kind == VisibleEventKind.PrivateHandDelta);
+            Assert.All(history.Where(e => e.Kind == VisibleEventKind.Draw && e.Seat != 0), e => Assert.Empty(e.Tiles));
         }
 
         [Fact]
@@ -1097,6 +1127,36 @@ namespace Mahjong.TableRuntime.Tests
             Assert.Equal(TileZone.Wall, after.Tiles.PositionOf(handTile).Zone);
             Assert.Equal(136, after.Tiles.AsPlacements().Select(p => p.Tile.Value).Distinct().Count());
             Assert.Contains(after.Tiles.AsPlacements(), p => p.Tile.Equals(handTile) && p.Position.Zone == TileZone.Wall);
+            TileId drawn = after.Tiles.DrawnTile!.Value.Tile;
+            var seatDecision = new PendingDecision(new DecisionKey(round.RoundId, 1, "after-beam"), 0,
+                new[] { new LegalActionOption(LegalActionKind.Discard, 1, drawn) }, drawn);
+            Assert.Equal(TableOperationStatus.Configured, (await harness.OpenDecisionAsync(seatDecision)).Status);
+            TableAiSeatFrameResult frame = await harness.Actor.CaptureAiSeatFrameAsync(1, TestContext.Current.CancellationToken);
+            Assert.True(frame.IsCaptured, frame.ReasonCode);
+            VisibleEvent delta = Assert.Single(frame.Frame!.History.Events, e => e.Kind == VisibleEventKind.PrivateHandDelta);
+            Assert.Equal(handTile, delta.Tiles[0]);
+            Assert.Equal(candidate.Tile, delta.Tiles[1]);
+            Assert.Equal(drawn, frame.Frame.Observation.MyDrawnTileId);
+            CheckEncodedReplacement(frame.Frame, drawn);
+        }
+
+        private static void CheckEncodedReplacement(SeatFrame frame, TileId discard)
+        {
+            var encoded = Local1300V4Encoder.DiagnoseWindow(frame, EncoderStage.Normal, TestContext.Current.CancellationToken);
+            Assert.True(encoded.AllRowsWritten, encoded.ProbabilityStatus + " missing " +
+                string.Join(",", Enumerable.Range(0, 1012).Where(row => !encoded.WasWritten(row))));
+            Assert.NotNull(encoded.NativeMask);
+            var observation = frame.Observation;
+            for (int type = 0; type < 34; type++)
+            {
+                int count = observation.MyHandTileIds.Count(t => ModelTileMapping.FromTile(t) == type);
+                for (int layer = 0; layer < 4; layer++)
+                    Assert.Equal(count > layer ? 1f : 0f, encoded.ReadRow(layer)[type]);
+            }
+            var map = Local1300V4Encoder.MapCandidates(observation, EncoderStage.Normal);
+            var legal = map.Intersect(encoded.NativeMask);
+            Assert.Single(legal, bit => bit);
+            Assert.True(legal[ModelTileMapping.DiscardSlot(discard)]);
         }
 
         [Fact]

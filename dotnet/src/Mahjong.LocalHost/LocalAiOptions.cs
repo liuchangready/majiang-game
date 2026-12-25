@@ -17,6 +17,14 @@ namespace Mahjong.LocalHost
         Task<LocalOrdinaryPolicyResult> ChooseOptionAsync(AiObservation observation, string? seatRequest, string? seatRequestError, CancellationToken cancellationToken);
     }
 
+    // Only the offline reference probe supplies an extra serialized request.
+    internal interface ILocalRequestPolicy : ILocalOrdinaryPolicy, IDisposable
+    {
+        TableRuntime.ITableAiRequestSource CreateSource(Domain.RoundStateMachine round, Domain.TileId? draw);
+    }
+
+    internal interface ILocalPolicyError { string Reason { get; } }
+
     /// <summary>Choice index and whether an ONNX inference was actually performed.</summary>
     public readonly struct LocalOrdinaryPolicyResult
     {
@@ -72,6 +80,9 @@ namespace Mahjong.LocalHost
         /// <summary>Optional seat-scoped ordinary policy; null retains the existing behavior.</summary>
         public ILocalOrdinaryPolicy? OrdinaryPolicy { get; set; }
 
+        /// <summary>Factory for a driver-owned Local1300 session. Created lazily off the table actor.</summary>
+        public Func<IModelRunner>? Local1300RunnerFactory { get; set; }
+
         /// <summary>Upper bound on waiting for an ordinary policy decision.</summary>
         public TimeSpan OrdinaryPolicyTimeout { get; set; } = TimeSpan.FromSeconds(8);
 
@@ -100,6 +111,9 @@ namespace Mahjong.LocalHost
 
         internal void Validate()
         {
+            if (Local1300RunnerFactory != null && OrdinaryPolicy != null)
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Only one ordinary policy can be configured.");
+
             if (DiscardDelay < TimeSpan.Zero)
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "AI discard delay cannot be negative.");
 

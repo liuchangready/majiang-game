@@ -118,6 +118,9 @@ namespace Mahjong.TableRuntime
         /// <summary>Trusted host-only seat request projection, invoked inside the actor capture.</summary>
         public ITableAiRequestSource? AiRequestSource { get; set; }
 
+        /// <summary>Authority-only evidence from a verified local checkpoint for this round.</summary>
+        public TileId? AiOpeningDealerDraw { get; set; }
+
         /// <summary>Optional responder finder for authoritative offer-timeout tsumogiri discards.</summary>
         public Func<RoundStateMachine, int, TileId, IReadOnlyList<int>>? DiscardEligibilityProvider { get; set; }
 

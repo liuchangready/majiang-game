@@ -19,6 +19,101 @@ namespace Mahjong.LocalHost.Tests
     public sealed class LocalOrdinaryPolicyTests
     {
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Local1300UsesOneRunnerAndAppliesOnlyValidatedDecisions(bool badScores)
+        {
+            await using var harness = new P41Harness();
+            var runner = new ModelStub(badScores);
+            int sessions = 0;
+            var observer = new Observer();
+            harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
+            harness.Options.AiDecisionObserver = observer;
+            harness.Options.Ai = new LocalAiOptions
+            {
+                ProfileId = LocalAiProfiles.Basic,
+                Local1300RunnerFactory = () => { Interlocked.Increment(ref sessions); return runner; }
+            };
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            bound.CancelAfter(TimeSpan.FromSeconds(15));
+            await using (var room = await LocalTableHost.OpenRoomAsync(harness.Options, bound.Token))
+            {
+                while (observer.Records.Count(r => r.ReasonCode == "ORDINARY_MODEL_APPLIED" ||
+                    r.ReasonCode == "ORDINARY_FALLBACK_APPLIED") < 2)
+                    await Task.Delay(10, bound.Token);
+                Assert.Equal(1, sessions);
+                Assert.True(runner.Calls >= 2);
+                Assert.Contains(observer.Records, r => r.ReasonCode ==
+                    (badScores ? "ORDINARY_FALLBACK_APPLIED" : "ORDINARY_MODEL_APPLIED"));
+                Assert.DoesNotContain(observer.Records, r => r.ReasonCode ==
+                    (badScores ? "ORDINARY_MODEL_APPLIED" : "ORDINARY_POLICY_FALLBACK"));
+            }
+            await runner.Disposed.Task.WaitAsync(bound.Token);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task Local1300ResumesFromPersistedNoninitialCheckpoint(bool fourSecondTurns)
+        {
+            await using var harness = new P41Harness();
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            bound.CancelAfter(TimeSpan.FromSeconds(20));
+            var observer = new Observer();
+            var first = new ModelStub(false) { PauseAt = 6 };
+            harness.Options.SeatPlan = LocalTableSeatPlan.FromHumanSeats(Array.Empty<int>());
+            harness.Options.UseFourSecondTurns = fourSecondTurns;
+            harness.Options.AiDecisionObserver = observer;
+            harness.Options.Ai = new LocalAiOptions { ProfileId = LocalAiProfiles.Basic, Local1300RunnerFactory = () => first };
+            await using (var room = await LocalTableHost.OpenRoomAsync(harness.Options, bound.Token))
+            {
+                await first.Paused.Task.WaitAsync(bound.Token);
+                var saved = await room.AuthorityForTest!.ActorForTest.SaveCheckpointAsync(bound.Token);
+                Assert.Equal(TableOperationStatus.Configured, saved.Status);
+                Assert.True(saved.EvaluatedStateVersion.Value > 0);
+            }
+            await first.Disposed.Task.WaitAsync(bound.Token);
+            var resumed = new ModelStub(false);
+            var second = new Observer();
+            harness.Options.Ai.Local1300RunnerFactory = () => resumed;
+            harness.Options.AiDecisionObserver = second;
+            await using (var room = await LocalTableHost.OpenRoomAsync(harness.Options, bound.Token))
+            {
+                while (!second.Records.Any(r => r.ReasonCode == "ORDINARY_MODEL_APPLIED" ||
+                    r.ReasonCode == "ORDINARY_POLICY_FALLBACK"))
+                    await Task.Delay(10, bound.Token);
+                Assert.DoesNotContain(second.Records, r => r.ReasonCode == "ORDINARY_POLICY_FALLBACK");
+                Assert.Contains(second.Records, r => r.ReasonCode == "ORDINARY_MODEL_APPLIED" && r.StateVersion > 0);
+                Assert.True(resumed.Calls > 0);
+            }
+            await resumed.Disposed.Task.WaitAsync(bound.Token);
+        }
+
+        private sealed class ModelStub : IModelRunner, IDisposable
+        {
+            private readonly bool _badScores;
+            public ModelStub(bool badScores) { _badScores = badScores; }
+            public int Calls;
+            public int PauseAt;
+            public readonly TaskCompletionSource<bool> Paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource<bool> Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public string ModelSha256 => Local1300V4Encoder.ModelSha256;
+            public void Run(ReadOnlySpan<float> obs, ReadOnlySpan<bool> mask, Span<float> scores, CancellationToken token)
+            {
+                token.ThrowIfCancellationRequested();
+                if (Interlocked.Increment(ref Calls) == PauseAt)
+                {
+                    Paused.TrySetResult(true);
+                    token.WaitHandle.WaitOne(TimeSpan.FromSeconds(10));
+                    token.ThrowIfCancellationRequested();
+                }
+                for (int i = 0; i < scores.Length; i++)
+                    scores[i] = !mask[i] ? float.NegativeInfinity : _badScores ? float.NaN : -i;
+            }
+            public void Dispose() => Disposed.SetResult(true);
+        }
+
+        [Theory]
         [InlineData(2000)]
         [InlineData(4000)]
         public async Task ComputerDiscardWaitsConfiguredDelayIncludingInferenceWhileDriverKeepsTicking(int delayMs)

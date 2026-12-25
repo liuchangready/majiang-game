@@ -112,7 +112,8 @@ $pluginProjects = @(
     'Mahjong.TableRuntime',
     'Mahjong.Client',
     'Mahjong.LocalHost',
-    'Mahjong.Ai'
+    'Mahjong.Ai',
+    'Mahjong.Ai.Onnx'
 )
 
 # Never allow test / helper / tooling payloads into the Unity plugin folder.
@@ -190,7 +191,7 @@ foreach ($project in $pluginProjects) {
 
 # A successful dotnet build alone is not enough: MSBuild may reuse an old DLL
 # when a source's timestamp was preserved. Remove this configuration's outputs
-# for all seven projects so the recorded source set is actually compiled.
+# for all shared projects so the recorded source set is actually compiled.
 $cleanedOutputs = @()
 foreach ($project in $pluginProjects) {
     foreach ($relative in @("dotnet\src\$project\bin\$Configuration", "dotnet\src\$project\obj\$Configuration")) {
@@ -400,7 +401,7 @@ $manifest = [ordered]@{
     pluginDirRelative = Get-SharedPluginDisplayPath -Root $root -Path $pluginDirFull
     inputBoundary  = [ordered]@{
         version     = $script:SharedPluginInputBoundaryVersion
-        description = 'SDK-style default globs for the seven shared projects plus explicit includes, ancestor/root MSBuild configuration and Directory.Build.rsp; raw byte SHA-256.'
+        description = 'SDK-style default globs for the shared projects plus explicit includes, ancestor/root MSBuild configuration and Directory.Build.rsp; raw byte SHA-256.'
         projects    = $script:SharedPluginProjects
         sharedFiles = @(
             'Directory.Build.props',
@@ -425,7 +426,7 @@ $manifest = [ordered]@{
             'tools/unity/shared-plugin-provenance-lib.ps1'
         )
         excluded    = @('**/bin/**', '**/obj/**', 'tests', 'server-only services', 'documentation/reports', 'machine/user NuGet.config')
-        unsupported = @('custom MSBuild Import', 'Compile/Protobuf/EmbeddedResource Remove', 'item Exclude attributes', 'custom DefaultItemExcludes', 'explicit Reference/Analyzer/AdditionalFiles', 'wildcard, out-of-repo or unresolved-property includes', 'ProjectReference outside the seven projects')
+        unsupported = @('custom MSBuild Import', 'Compile/Protobuf/EmbeddedResource Remove', 'item Exclude attributes', 'custom DefaultItemExcludes', 'explicit Reference/Analyzer/AdditionalFiles', 'wildcard, out-of-repo or unresolved-property includes', 'ProjectReference outside the shared projects')
         lineEndings = 'raw-bytes-no-normalisation'
     }
     tool           = [ordered]@{

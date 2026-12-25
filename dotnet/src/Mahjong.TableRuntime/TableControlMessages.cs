@@ -138,6 +138,14 @@ namespace Mahjong.TableRuntime
             new TaskCompletionSource<TableAiObservationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
+    internal sealed class AiSeatFrameMailboxMessage : TableMailboxMessage
+    {
+        public AiSeatFrameMailboxMessage(int seat) { Seat = seat; }
+        public int Seat { get; }
+        public TaskCompletionSource<TableAiSeatFrameResult> Completion { get; } =
+            new TaskCompletionSource<TableAiSeatFrameResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
     internal sealed class AiCheatCaptureMailboxMessage : TableMailboxMessage
     {
         public AiCheatCaptureMailboxMessage(int seat, bool allowTakeoverPaidCheats)

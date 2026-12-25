@@ -55,10 +55,11 @@ $script:SharedPluginProjects = @(
     'Mahjong.TableRuntime',
     'Mahjong.Client',
     'Mahjong.LocalHost',
-    'Mahjong.Ai'
+    'Mahjong.Ai',
+    'Mahjong.Ai.Onnx'
 )
 
-# The seven own assemblies plus the real third-party runtime closure the Unity
+# The shared assemblies plus the real third-party runtime closure the Unity
 # client consumes today. Package closure is also recorded per-assembly.
 $script:SharedPluginRequiredAssemblies = @(
     'Mahjong.Domain.dll',
@@ -68,6 +69,8 @@ $script:SharedPluginRequiredAssemblies = @(
     'Mahjong.Client.dll',
     'Mahjong.LocalHost.dll',
     'Mahjong.Ai.dll',
+    'Mahjong.Ai.Onnx.dll',
+    'Microsoft.ML.OnnxRuntime.dll',
     'Google.Protobuf.dll'
 )
 

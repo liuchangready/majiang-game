@@ -4,9 +4,6 @@ param(
     [string]$UnityPath = 'D:/game_dev_tools/unity/Editor/Unity.exe',
     [string]$DotnetPath = 'D:/game_dev_tools/dotnet/dotnet.exe',
     [string]$ModelPath = 'D:/majiang-wt/evaluate-current-student-20261211/build/model.onnx',
-    [string]$PythonRuntimePath = 'D:/majiang-wt/mortal-s42-strength-20261209/build/teacher-strength-20261209/python',
-    [string]$EncoderPath = 'build/r5e4a91/libriichi.pyd',
-    [string]$EncoderSourceRoot = 'build/r5src4a91',
     [int]$JobWorkerCount = 1,
     [int]$BeeBuildThreads = 1,
     [int]$BurstCompilerThreads = 1,
@@ -21,10 +18,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-if (-not [IO.Path]::IsPathRooted($EncoderPath)) { $EncoderPath = Join-Path $repo $EncoderPath }
-if (-not [IO.Path]::IsPathRooted($EncoderSourceRoot)) { $EncoderSourceRoot = Join-Path $repo $EncoderSourceRoot }
-$EncoderPath = [IO.Path]::GetFullPath($EncoderPath)
-$EncoderSourceRoot = [IO.Path]::GetFullPath($EncoderSourceRoot)
+. (Join-Path $repo 'tools/local-ai1300/stage-csharp-runtime.ps1')
 if (-not $RunRoot) { $RunRoot = Join-Path $repo ('build/' + [guid]::NewGuid().ToString('N')) }
 $RunRoot = [IO.Path]::GetFullPath($RunRoot)
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $repo 'build')) + [IO.Path]::DirectorySeparatorChar
@@ -33,15 +27,7 @@ if (Test-Path -LiteralPath $RunRoot) { throw 'RunRoot exists; refusing to overwr
 if (-not (Test-Path -LiteralPath $UnityPath -PathType Leaf)) { throw "Unity executable missing: $UnityPath" }
 if (-not (Test-Path -LiteralPath $DotnetPath -PathType Leaf)) { throw ".NET executable missing: $DotnetPath" }
 if (-not (Test-Path -LiteralPath $ModelPath -PathType Leaf)) { throw 'The requested model is missing.' }
-if (-not (Test-Path -LiteralPath (Join-Path $PythonRuntimePath 'python.exe') -PathType Leaf)) { throw 'The Python runtime is missing.' }
-if (-not (Test-Path -LiteralPath $EncoderPath -PathType Leaf)) { throw 'The encoder is missing.' }
-if (-not (Test-Path -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.zip') -PathType Leaf) -or
-    -not (Test-Path -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.sha256') -PathType Leaf)) { throw 'Encoder corresponding-source archive is missing.' }
-if ((Get-FileHash -LiteralPath $ModelPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0') { throw 'The model SHA-256 differs from the requested 1300-step model.' }
-if ((Get-FileHash -LiteralPath $EncoderPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076') { throw 'The encoder identity differs from the tested binary.' }
-$sourceArchiveSha=(Get-Content -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.sha256') -Raw -Encoding UTF8).Trim()
-if ($sourceArchiveSha -ne '10c916164af4db95dd279c97cf510515a885a1886ccee609fc20e989f4bd6bb7' -or
-    (Get-FileHash -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sourceArchiveSha) { throw 'Encoder corresponding-source hash mismatch.' }
+Assert-Ai1300Hash $ModelPath $script:Ai1300ModelSha
 if ($TimeoutSeconds -lt 60 -or $TimeoutSeconds -gt 1800) { throw 'TimeoutSeconds must be 60..1800.' }
 if ($MutexTimeoutSeconds -lt 1 -or $MutexTimeoutSeconds -gt 600) { throw 'MutexTimeoutSeconds must be 1..600.' }
 if ($MutexHeartbeatSeconds -lt 1 -or $MutexHeartbeatSeconds -gt 30) { throw 'MutexHeartbeatSeconds must be 1..30.' }
@@ -310,29 +296,7 @@ try {
     if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'Player build marker is missing.' }
 
     $stage = 'PACKAGE_AI_RUNTIME'
-    $aiRoot = Join-Path $player 'Mahjong_Data/StreamingAssets/LocalAi1300'
-    if (Test-Path -LiteralPath $aiRoot) { throw 'Local AI package path already exists.' }
-    $null = New-Item -ItemType Directory -Path $aiRoot
-    $runtimeDest = Join-Path $aiRoot 'python'
-    . (Join-Path $repo 'tools/local-ai1300/stage-runtime.ps1')
-    $runtimeInputs = Copy-Ai1300Runtime $PythonRuntimePath $runtimeDest $EncoderPath
-    Copy-Item -LiteralPath $ModelPath -Destination (Join-Path $aiRoot 'model.onnx')
-    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/worker.py') -Destination (Join-Path $aiRoot 'worker.py')
-    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/diagnose-runtime.ps1') -Destination (Join-Path $aiRoot 'diagnose-runtime.ps1')
-    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/DEPENDENCIES.txt') -Destination (Join-Path $aiRoot 'DEPENDENCIES.txt')
-    $licenseRoot = Join-Path $aiRoot 'licenses'
-    $null = New-Item -ItemType Directory -Path $licenseRoot
-    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/LICENSE-lib_riichi.txt') -Destination (Join-Path $licenseRoot 'libriichi-AGPL-3.0.txt')
-    Copy-Item -LiteralPath (Join-Path $repo 'tools/local-ai1300/THIRD_PARTY_NOTICES.md') -Destination (Join-Path $licenseRoot 'THIRD_PARTY_NOTICES.md')
-    Copy-Item -LiteralPath (Join-Path $repo 'build/r5licenses4a92') -Destination (Join-Path $licenseRoot 'toolchain') -Recurse
-    Copy-Item -LiteralPath (Join-Path $EncoderSourceRoot 'encoder-source.zip') -Destination (Join-Path $aiRoot 'encoder-source.zip')
-    if ((Get-FileHash -LiteralPath (Join-Path $aiRoot 'encoder-source.zip') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sourceArchiveSha) { throw 'Copied encoder source archive differs.' }
-    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'LICENSE.txt') -Destination (Join-Path $licenseRoot 'python.txt')
-    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'numpy-2.2.6.dist-info/LICENSE.txt') -Destination (Join-Path $licenseRoot 'numpy.txt')
-    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'onnxruntime/LICENSE') -Destination (Join-Path $licenseRoot 'onnxruntime.txt')
-    Copy-Item -LiteralPath (Join-Path $PythonRuntimePath 'onnxruntime/ThirdPartyNotices.txt') -Destination (Join-Path $licenseRoot 'onnxruntime-third-party.txt')
-    if ((Get-FileHash -LiteralPath (Join-Path $aiRoot 'model.onnx') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0') { throw 'Copied model differs from the requested model.' }
-    if ((Get-FileHash -LiteralPath (Join-Path $runtimeDest 'libriichi.pyd') -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076') { throw 'Copied encoder differs from the tested encoder.' }
+    $runtimeInputs = Copy-Ai1300CSharpRuntime $repo $player $ModelPath
     [IO.File]::WriteAllText((Join-Path $RunRoot 'runtime-inputs.json'), (($runtimeInputs | ConvertTo-Json -Depth 4) + "`n"), (New-Object Text.UTF8Encoding($false)))
     Write-Stage "AI_RUNTIME_PACKAGED modelSha256=9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0"
 

@@ -6,8 +6,11 @@ using Mahjong.Ai;
 namespace Mahjong.LocalHost
 {
     /// <summary>Local-only policy owning one worker process and one loaded model session.</summary>
-    public sealed class LocalMortalOrdinaryPolicy : ILocalOrdinaryPolicy, IDisposable
+    public sealed class LocalMortalOrdinaryPolicy : ILocalRequestPolicy
     {
+        Mahjong.TableRuntime.ITableAiRequestSource ILocalRequestPolicy.CreateSource(
+            Mahjong.Domain.RoundStateMachine round, Mahjong.Domain.TileId? draw) => new LocalMortalRequestSource(round, draw);
+
         private readonly LocalMortalWorker _worker;
         internal LocalMortalWorker WorkerForTest => _worker;
         internal Func<AiObservation, LocalOrdinaryPolicyResult, CancellationToken, Task>? AfterChoiceForTest { get; set; }
@@ -39,13 +42,13 @@ namespace Mahjong.LocalHost
         public void Dispose() => _worker.Dispose();
     }
 
-    internal sealed class LocalMortalRequestException : Exception
+    internal sealed class LocalMortalRequestException : Exception, ILocalPolicyError
     {
         internal LocalMortalRequestException(string? reason) : base("Seat-scoped request is unavailable.")
         {
             Reason = reason == "OPENING_UNAVAILABLE" || reason == "CHEAT_HISTORY" || reason == "UNSUPPORTED_HISTORY" ||
                      reason == "UNSUPPORTED_CANDIDATE" || reason == "IDENTITY_MISMATCH" ? reason : "CAPTURE_FAILED";
         }
-        internal string Reason { get; }
+        public string Reason { get; }
     }
 }

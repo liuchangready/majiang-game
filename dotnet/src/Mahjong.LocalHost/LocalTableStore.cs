@@ -596,7 +596,7 @@ namespace Mahjong.LocalHost
                     Origin = LocalSaveOrigin.Local,
                     RulesetVersion = _options.RulesetVersion
                 };
-                if (_options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy)
+                if (_options.Ai.Local1300RunnerFactory != null || _options.Ai.OrdinaryPolicy is ILocalRequestPolicy)
                 {
                     RoundRecoveryState initial = RoundRecoveryCodec.Decode(initialCheckpoint.StatePayload);
                     if (initial.Version == 0 && initial.Events.Count == 0 && initial.Tiles.DrawnTile.HasValue &&

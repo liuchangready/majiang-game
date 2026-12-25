@@ -1,0 +1,6 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Mahjong.Ai/Mahjong.Ai.csproj" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="[1.23.2]" />
+  </ItemGroup>
+</Project>

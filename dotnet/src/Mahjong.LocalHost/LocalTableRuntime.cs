@@ -427,8 +427,10 @@ namespace Mahjong.LocalHost
                 CheatEconomy = LocalSnapshotFacts.CheatEconomy,
                 SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
                 InitialCheatState = initialCheat,
-                AiRequestSource = options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy
-                    ? new LocalMortalRequestSource(round, store.MortalOpeningDealerDraw(checkpoint, round)) : null,
+                AiOpeningDealerDraw = options.Ai.Local1300RunnerFactory == null ? null :
+                    store.MortalOpeningDealerDraw(checkpoint, round),
+                AiRequestSource = options.Ai.OrdinaryPolicy is ILocalRequestPolicy requestPolicy
+                    ? requestPolicy.CreateSource(round, store.MortalOpeningDealerDraw(checkpoint, round)) : null,
                 DiscardEligibilityProvider = (discardRound, actingSeat, discardedTile) =>
                     LocalCandidateProvider.DeriveEligibleSeatsForDiscard(
                         discardRound, actingSeat, discardedTile, temporaryFuriten, riichiFuriten),

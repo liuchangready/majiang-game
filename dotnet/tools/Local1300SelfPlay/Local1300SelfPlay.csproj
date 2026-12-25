@@ -1,0 +1,14 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>12.0</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Mahjong.Ai.Onnx/Mahjong.Ai.Onnx.csproj" />
+    <ProjectReference Include="../../src/Mahjong.TableRuntime/Mahjong.TableRuntime.csproj" />
+    <Compile Include="../../src/Mahjong.LocalHost/LocalCandidateProvider.cs" Link="LocalCandidateProvider.cs" />
+    <Compile Include="../../src/Mahjong.LocalHost/LocalSettlementFactsPort.cs" Link="LocalSettlementFactsPort.cs" />
+  </ItemGroup>
+</Project>

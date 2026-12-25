@@ -24,13 +24,16 @@ if ($maxSavePath.Length -gt 240) { throw "DATAROOT_TOO_LONG_FOR_NATIVE_WINDOWS_S
 if ($TimeoutSeconds -lt 1 -or $TimeoutSeconds -gt 600 -or $MutexTimeoutSeconds -lt 1 -or $MutexTimeoutSeconds -gt 600 -or $HeartbeatSeconds -lt 1 -or $HeartbeatSeconds -gt 30) { throw 'Invalid timeout or heartbeat.' }
 $exe = Join-Path $PlayerDirectory 'Mahjong.exe'
 $model = Join-Path $PlayerDirectory 'Mahjong_Data/StreamingAssets/LocalAi1300/model.onnx'
-$encoder = Join-Path $PlayerDirectory 'Mahjong_Data/StreamingAssets/LocalAi1300/python/libriichi.pyd'
+. (Join-Path $repo 'tools/local-ai1300/stage-csharp-runtime.ps1')
+Assert-Ai1300CSharpPlayer $PlayerDirectory
+$encoder = Join-Path $PlayerDirectory 'Mahjong_Data/Managed/Mahjong.Ai.dll'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or -not (Test-Path -LiteralPath $model -PathType Leaf)) { throw 'Player or model missing.' }
 $modelSha = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($modelSha -ne '9f97e0ef68346ffa147ed3f6b6fa22675e4a503d5f6c1c5d6e4b66630ffe41b0') { throw 'Packaged model identity mismatch.' }
 if (-not (Test-Path -LiteralPath $encoder -PathType Leaf)) { throw 'Packaged encoder missing.' }
 $encoderSha = (Get-FileHash -LiteralPath $encoder -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($encoderSha -ne '3267cc2fc76b4b6adec3b3802905f17656b73bcec5e9717df182ee76b0eac076') { throw 'Packaged encoder identity mismatch.' }
+$runtimeInputs = Get-Content -LiteralPath (Join-Path (Split-Path $PlayerDirectory -Parent) 'runtime-inputs.json') -Raw | ConvertFrom-Json
+if ($runtimeInputs.encoder -ne 'Local1300V4-CSharp' -or $encoderSha -ne $runtimeInputs.managed.'Mahjong.Ai.dll') { throw 'Packaged encoder identity mismatch.' }
 $null = New-Item -ItemType Directory -Path $EvidenceRoot,$DataRoot
 $runnerLog = Join-Path $EvidenceRoot 'runner.log'
 $playerLog = Join-Path $EvidenceRoot 'player.log'
@@ -77,6 +80,7 @@ try {
         $calls = [int]$Matches[1]; $applied = [int]$Matches[2]; $fallbacks = [int]$Matches[3]
         $forcedSelected = [int]$Matches[4]; $forcedApplied = [int]$Matches[5]; $fallbackApplied = [int]$Matches[6]
         if ($calls -lt 1 -or $applied -lt 1) { throw "SEAT_MODEL_NOT_APPLIED_$seat" }
+        if ($fallbacks -ne 0 -or $fallbackApplied -ne 0) { throw "SEAT_MODEL_FALLBACK_$seat" }
         $seats += [ordered]@{seat=$seat; calls=$calls; applied=$applied; fallbacks=$fallbacks; forcedSelected=$forcedSelected; forcedApplied=$forcedApplied; fallbackApplied=$fallbackApplied}
     }
     $timings = @($lines | ForEach-Object { if ($_ -match 'reason=ORDINARY_MODEL_INFERRED detail=(\d+) verified_model_sha256=([0-9a-f]{64}) verified_encoder_sha256=([0-9a-f]{64})') {

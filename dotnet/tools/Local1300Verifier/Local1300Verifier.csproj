@@ -1,0 +1,16 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Mahjong.Ai.Onnx/Mahjong.Ai.Onnx.csproj" />
+    <Compile Include="../../tests/Mahjong.Ai.Tests/P3SyntheticRound.cs" />
+    <Compile Include="../../tests/Mahjong.Ai.Tests/P31OpenRound.cs" />
+    <Compile Include="../../tests/Mahjong.Ai.Tests/P33ReferenceRound.cs" />
+    <Compile Include="../../tests/Mahjong.Ai.Tests/P34CoverageRound.cs" />
+    <Compile Include="../../tests/Mahjong.Ai.Tests/P4DecisionCases.cs" />
+    <Compile Include="../../tests/Mahjong.Ai.Tests/P5GoalCases.cs" />
+  </ItemGroup>
+</Project>

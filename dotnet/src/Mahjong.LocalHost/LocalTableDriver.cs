@@ -28,6 +28,7 @@ namespace Mahjong.LocalHost
         private readonly bool[] _riichiFuriten;
         private readonly Func<int, bool>? _canOpenHumanDecision;
         private readonly IAiStrategy? _aiStrategy;
+        private readonly Local1300Policy? _modelPolicy;
         private readonly RandomCheatBasicAiStrategy? _cheatStrategy;
         private readonly ILocalAiDecisionObserver? _aiObserver;
         private readonly ITableClock _clock;
@@ -79,6 +80,8 @@ namespace Mahjong.LocalHost
             _canOpenHumanDecision = canOpenHumanDecision;
             LocalAiOptions ai = options.Ai ?? new LocalAiOptions();
             _aiObserver = options.AiDecisionObserver;
+            if (ai.Local1300RunnerFactory != null)
+                _modelPolicy = new Local1300Policy(ai.Local1300RunnerFactory);
             if (string.Equals(ai.ProfileId, LocalAiProfiles.RandomCheatBasic, StringComparison.Ordinal))
             {
                 var policy = new AiCheatPolicy(
@@ -179,8 +182,9 @@ namespace Mahjong.LocalHost
                 {
                 }
             }
-            if (_options.Ai.OrdinaryPolicy is LocalMortalOrdinaryPolicy mortalPolicy)
-                mortalPolicy.Dispose();
+            _modelPolicy?.Dispose();
+            if (_options.Ai.OrdinaryPolicy is ILocalRequestPolicy requestPolicy)
+                requestPolicy.Dispose();
         }
 
         private async Task DriveAsync()
@@ -736,27 +740,30 @@ namespace Mahjong.LocalHost
         private async Task CompleteAiDecisionAsync(int seat)
         {
             long started = _clock.MonotonicMillis;
-            TableAiObservationResult captured = await _actor.CaptureAiObservationAsync(seat, _stop.Token)
-                .ConfigureAwait(false);
-            if (!captured.IsCaptured || captured.Observation == null)
-            {
-                return;
-            }
-
-            Mahjong.Ai.AiObservation observation = captured.Observation;
+            TableAiSeatFrameResult? projection = _modelPolicy == null ? null :
+                await _actor.CaptureAiSeatFrameAsync(seat, _stop.Token).ConfigureAwait(false);
+            SeatFrame? frame = projection?.Frame;
+            // A missing history can still have an ordinary observation usable by Basic.
+            TableAiObservationResult? captured = frame != null ? null :
+                await _actor.CaptureAiObservationAsync(seat, _stop.Token).ConfigureAwait(false);
+            var observation = frame?.Observation ?? captured?.Observation;
+            if (observation == null || captured?.IsCaptured == false) return;
             LegalActionOption? chosen = null;
             bool selectedByPolicy = false;
             bool policyInferred = false;
             bool policyFailed = false;
 
-            if (_options.Ai.OrdinaryPolicy != null)
+            if (_modelPolicy != null || _options.Ai.OrdinaryPolicy != null)
             {
                 try
                 {
                     var policyTimer = System.Diagnostics.Stopwatch.StartNew();
                     using var policyCancellation = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                    Task<LocalOrdinaryPolicyResult> policyTask = _options.Ai.OrdinaryPolicy
-                        .ChooseOptionAsync(observation, captured.SeatRequest, captured.SeatRequestError, policyCancellation.Token);
+                    if (_modelPolicy != null && frame == null) throw new MissingSeatFrameException();
+                    Task<LocalOrdinaryPolicyResult> policyTask = _modelPolicy != null
+                        ? _modelPolicy.ChooseAsync(frame!, policyCancellation.Token)
+                        : _options.Ai.OrdinaryPolicy!.ChooseOptionAsync(observation, captured!.SeatRequest,
+                            captured.SeatRequestError, policyCancellation.Token);
                     Task deadline = Task.Delay(_options.Ai.OrdinaryPolicyTimeout, _stop.Token);
                     if (await Task.WhenAny(policyTask, deadline).ConfigureAwait(false) != policyTask)
                     {
@@ -803,8 +810,13 @@ namespace Mahjong.LocalHost
                         exception is TimeoutException ? "TIMEOUT" :
                         exception is OperationCanceledException ? "CANCELLED" :
                         exception is System.IO.EndOfStreamException ? "WORKER_EOF" :
-                        exception is LocalMortalRequestException requestError ? requestError.Reason :
-                        exception is LocalMortalWorkerException workerError ? workerError.Reason :
+                        exception is ILocalPolicyError error ? error.Reason :
+                        exception is MissingSeatFrameException ? "HISTORY_UNAVAILABLE" :
+                        exception is NoCommonActionException ? "NO_COMMON_ACTION" :
+                        exception is NotSupportedException ? "UNSUPPORTED_INPUT" :
+                        exception is System.IO.InvalidDataException ? "MODEL_CONTRACT" :
+                        exception is System.IO.FileNotFoundException ? "MODEL_MISSING" :
+                        exception is DllNotFoundException || exception is TypeInitializationException ? "RUNTIME_UNAVAILABLE" :
                         "POLICY_ERROR");
                 }
             }
@@ -976,7 +988,7 @@ namespace Mahjong.LocalHost
 
             // An injected policy may take longer than a built-in strategy.  Never apply
             // its answer to a later decision, even when the same physical tile remains legal.
-            if ((_options.Ai.OrdinaryPolicy != null || _options.Ai.DiscardDelay > TimeSpan.Zero) &&
+            if ((_modelPolicy != null || _options.Ai.OrdinaryPolicy != null || _options.Ai.DiscardDelay > TimeSpan.Zero) &&
                 (!string.Equals(snapshot.RoundId, observation.RoundId, StringComparison.Ordinal) ||
                  snapshot.StateVersion.Value != (ulong)observation.StateVersion ||
                  !string.Equals(pendingId, observation.DecisionId, StringComparison.Ordinal)))
@@ -1126,6 +1138,7 @@ namespace Mahjong.LocalHost
             _lastDecisionKeys[seat] = string.Empty;
         }
 
+        private sealed class MissingSeatFrameException : Exception { }
         private sealed class InvalidOrdinaryPolicyResultException : Exception { }
 
         private async Task SubmitDrawSettlementAsync(

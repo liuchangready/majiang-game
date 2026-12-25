@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([Parameter(Mandatory=$true)][string]$EvidenceRoot)
+param([Parameter(Mandatory=$true)][string]$EvidenceRoot,[Parameter(Mandatory=$true)][string]$ModelPath)
 $ErrorActionPreference = 'Stop'
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $buildRoot = [IO.Path]::GetFullPath((Join-Path $repo 'build')) + [IO.Path]::DirectorySeparatorChar
@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Continue'
 $badExit = $LASTEXITCODE
 $ErrorActionPreference = 'Stop'
 if ($badExit -eq 0 -or (Test-Path -LiteralPath $badRoot)) { throw 'Invalid model did not fail before creating output.' }
+# The removed worker switches must reject legacy encoder/source inputs before any build.
 $encoderRoot = Join-Path $EvidenceRoot 'invalid-encoder-output'
 $ErrorActionPreference = 'Continue'
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -EncoderPath $badModel -RunRoot $encoderRoot *> (Join-Path $EvidenceRoot 'invalid-encoder.log')
@@ -38,7 +39,7 @@ try {
     if (-not $held) { throw 'Shared Unity mutex already in use; lock negative test not run.' }
     $lockRoot = Join-Path $EvidenceRoot 'lock-timeout-output'
     $ErrorActionPreference = 'Continue'
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -RunRoot $lockRoot -MutexTimeoutSeconds 1 -MutexHeartbeatSeconds 1 *> (Join-Path $EvidenceRoot 'lock-timeout.log')
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -ModelPath $ModelPath -RunRoot $lockRoot -MutexTimeoutSeconds 1 -MutexHeartbeatSeconds 1 *> (Join-Path $EvidenceRoot 'lock-timeout.log')
     $lockExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $lockSummary = Get-Content -LiteralPath (Join-Path $lockRoot 'summary.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -47,7 +48,7 @@ try {
     [IO.File]::WriteAllText($cancelFile, 'cancel')
     $cancelRoot = Join-Path $EvidenceRoot 'cancel-output'
     $ErrorActionPreference = 'Continue'
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -RunRoot $cancelRoot -MutexTimeoutSeconds 2 -MutexCancelFile $cancelFile *> (Join-Path $EvidenceRoot 'cancel.log')
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -ModelPath $ModelPath -RunRoot $cancelRoot -MutexTimeoutSeconds 2 -MutexCancelFile $cancelFile *> (Join-Path $EvidenceRoot 'cancel.log')
     $cancelExit = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
     $cancelSummary = Get-Content -LiteralPath (Join-Path $cancelRoot 'summary.json') -Raw -Encoding UTF8 | ConvertFrom-Json

@@ -747,6 +747,23 @@ namespace Mahjong.TableRuntime
             return new ValueTask<TableAiObservationResult>(message.Completion.Task);
         }
 
+        /// <summary>Captures the frame in the same serial queue as ordinary observation.</summary>
+        public ValueTask<TableAiSeatFrameResult> CaptureAiSeatFrameAsync(
+            int seat, CancellationToken cancellationToken = default)
+        {
+            CheckSeat(seat);
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = new AiSeatFrameMailboxMessage(seat);
+            TableMailboxEnqueueStatus enqueue = _mailbox.TryEnqueueControl(message);
+            if (enqueue != TableMailboxEnqueueStatus.Enqueued)
+            {
+                TableAiObservationResult failure = AiObservationAdmissionFailure(enqueue);
+                return new ValueTask<TableAiSeatFrameResult>(new TableAiSeatFrameResult(failure.Status, failure.ReasonCode, null));
+            }
+            EnsurePump();
+            return new ValueTask<TableAiSeatFrameResult>(message.Completion.Task);
+        }
+
         /// <summary>
         /// Captures the AI cheat window inside the same serial authority queue as ordinary
         /// decisions. Every returned option is backed by a command built from this snapshot;
@@ -1242,6 +1259,9 @@ namespace Mahjong.TableRuntime
                         break;
                     case AiObservationMailboxMessage aiObservation:
                         aiObservation.Completion.TrySetResult(ProcessAiObservation(aiObservation.Seat));
+                        break;
+                    case AiSeatFrameMailboxMessage aiSeatFrame:
+                        aiSeatFrame.Completion.TrySetResult(ProcessAiSeatFrame(aiSeatFrame.Seat));
                         break;
                     case AiCheatCaptureMailboxMessage aiCheatCapture:
                         aiCheatCapture.Completion.TrySetResult(ProcessAiCheatCapture(
@@ -7592,6 +7612,14 @@ namespace Mahjong.TableRuntime
             }
         }
 
+        private TableAiSeatFrameResult ProcessAiSeatFrame(int seat)
+        {
+            TableAiObservationResult result = ProcessAiObservation(seat);
+            if (!result.IsCaptured || result.Observation == null)
+                return new TableAiSeatFrameResult(result.Status, result.ReasonCode, null);
+            return AiVisibleHistoryProjector.Project(_round, result.Observation, _options.AiOpeningDealerDraw);
+        }
+
         private BasicAiContext BuildBasicContext(int seat, IReadOnlyList<LegalActionOption> candidates)
         {
             var facts = new List<BasicCandidateFacts>();
@@ -11133,6 +11161,10 @@ namespace Mahjong.TableRuntime
                         detail,
                         true,
                         null));
+                    break;
+                case AiSeatFrameMailboxMessage aiSeatFrame:
+                    aiSeatFrame.Completion.TrySetResult(new TableAiSeatFrameResult(
+                        TableAiObservationStatus.Failed, TableRuntimeReasonCode.InternalError, null));
                     break;
                 case AiCheatCaptureMailboxMessage aiCheatCapture:
                     aiCheatCapture.Completion.TrySetResult(new TableAiCheatCaptureResult(

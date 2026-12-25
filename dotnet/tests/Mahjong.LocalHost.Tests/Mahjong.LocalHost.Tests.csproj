@@ -30,4 +30,7 @@
     <ProjectReference Include="..\Mahjong.TableRuntime.Tests\Mahjong.TableRuntime.Tests.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="../../tools/LocalMortalWorkerProbe/LocalMortal*.cs" Link="Reference/%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([Parameter(Mandatory=$true)][string]$EvidenceRoot,[Parameter(Mandatory=$true)][string]$DataRoot)
+param([Parameter(Mandatory=$true)][string]$EvidenceRoot,[Parameter(Mandatory=$true)][string]$DataRoot,[Parameter(Mandatory=$true)][string]$PlayerDirectory)
 $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $build=[IO.Path]::GetFullPath((Join-Path $repo 'build')) + [IO.Path]::DirectorySeparatorChar
@@ -8,11 +8,10 @@ if(-not $EvidenceRoot.StartsWith($build,[StringComparison]::OrdinalIgnoreCase) -
    -not $DataRoot.StartsWith($build,[StringComparison]::OrdinalIgnoreCase) -or
    (Test-Path -LiteralPath $EvidenceRoot) -or (Test-Path -LiteralPath $DataRoot)){throw 'EvidenceRoot and DataRoot must be new under build.'}
 $null=New-Item -ItemType Directory -Path $EvidenceRoot
-$player=Join-Path $EvidenceRoot 'fake-player';$ai=Join-Path $player 'Mahjong_Data/StreamingAssets/LocalAi1300'
-$null=New-Item -ItemType Directory -Path (Join-Path $ai 'python') -Force
+$player=Join-Path $EvidenceRoot 'fake-player'
+. (Join-Path $PSScriptRoot 'ai1300-probe-fixture.ps1')
+Copy-Ai1300ProbeFixture ([IO.Path]::GetFullPath($PlayerDirectory)) $player
 [IO.File]::WriteAllText((Join-Path $player 'Mahjong.exe'),'not an executable')
-Copy-Item -LiteralPath 'D:/majiang-wt/evaluate-current-student-20261211/build/model.onnx' -Destination (Join-Path $ai 'model.onnx')
-Copy-Item -LiteralPath (Join-Path $repo 'build/r5e4a91/libriichi.pyd') -Destination (Join-Path $ai 'python/libriichi.pyd')
 $runner=Join-Path $PSScriptRoot 'run-ai1300-player-probe.ps1';$result=Join-Path $EvidenceRoot 'fake-run'
 $ErrorActionPreference='Continue'
 & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $runner -PlayerDirectory $player -EvidenceRoot $result -DataRoot $DataRoot -TimeoutSeconds 10 *> (Join-Path $EvidenceRoot 'fake-player.log')
