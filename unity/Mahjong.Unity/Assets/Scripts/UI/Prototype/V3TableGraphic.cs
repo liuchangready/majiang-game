@@ -1665,8 +1665,11 @@ namespace Mahjong.Unity.UI.Prototype
             return false;
         }
 
+        internal int WallDragSlot = -1;
+
         private bool IsHandSlotHidden(int index)
         {
+            if (index == WallDragSlot) return true;
             if (PendingCalls != null) foreach (var pending in PendingCalls)
                 if (pending.OwnDraw && pending.Slot == index) return true;
             if (Motions == null) return false;

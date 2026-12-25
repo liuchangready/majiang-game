@@ -396,7 +396,7 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
-        public void WallPanelAndSwapTrayMatchReferenceGeometryAndShareTileRects()
+        public void WallPanelKeepsTileGeometryAndUsesInlineExchange()
         {
             V3TableView view = CreateV3View(out _, out RectTransform viewRt, out _);
             viewRt.anchorMin = viewRt.anchorMax = new Vector2(0.5f, 0.5f);
@@ -410,11 +410,11 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.AreEqual(1196f, panel.rect.width, 0.5f);
             Assert.AreEqual(432f, panel.rect.height, 0.5f);
 
-            var tray = (RectTransform)view.transform.Find("V3WallPanel/WallSwapTray");
-            Assert.AreEqual(233f, 42f + tray.anchorMin.x * 1196f, 0.2f);
-            Assert.AreEqual(458f, 12f + (1f - tray.anchorMax.y) * 432f, 0.2f);
-            Assert.AreEqual(814f, tray.rect.width, 0.5f);
-            Assert.AreEqual(102f, tray.rect.height, 0.5f);
+            Assert.IsNull(panel.Find("WallSwapTray"));
+            Assert.IsNull(panel.Find("WallClearSelection"));
+            Assert.IsFalse(panel.Find("WallConfirm").gameObject.activeSelf);
+            Assert.IsFalse(view.transform.Find("WallDragTile").gameObject.activeSelf);
+            Assert.IsFalse(view.transform.Find("WallDragTile").GetComponent<UnityEngine.UI.Graphic>().raycastTarget);
 
             for (int col = 0; col < WallSlotLayout.ColumnsPerPage; col++)
             for (int row = 0; row < WallSlotLayout.Rows; row++)

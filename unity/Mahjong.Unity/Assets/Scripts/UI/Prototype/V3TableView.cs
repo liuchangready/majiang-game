@@ -1626,6 +1626,7 @@ namespace Mahjong.Unity.UI.Prototype
             if (_graphic == null || _motionGraphic == null) return;
             long now = (long)(Time.realtimeSinceStartupAsDouble * 1000.0);
             if (_openingStarted >= 0) SampleOpening(now);
+            TickWallInput();
             TickWallReveal();
             TickWallDismiss();
             if (_markPulseIds.Count > 0 && (!_markExpiryFade || _markExpiryAnimating))
@@ -1711,7 +1712,7 @@ namespace Mahjong.Unity.UI.Prototype
             }
         }
 
-        private void OnDisable() { ClearTenpai(); ClearMarkPulse(); FastForwardMotion("view-disabled"); ClearDeclarations(resetCoordinate: true); }
+        private void OnDisable() { CancelWallDrag(); ClearTenpai(); ClearMarkPulse(); FastForwardMotion("view-disabled"); ClearDeclarations(resetCoordinate: true); }
 
         public void BeginConfirmedMarkPulse(IReadOnlyList<uint> ids)
         {
@@ -1870,8 +1871,6 @@ namespace Mahjong.Unity.UI.Prototype
                 _currentState.WallSnapshotKey = string.Empty;
                 _currentState.HasWallOffer = false;
                 _currentState.WallProjectedDrawSeat = -1;
-                _currentState.WallSelectedHandFace = -1;
-                _currentState.WallSelectedHandMarked = false;
                 _currentState.WallCanModeAction = false;
                 _currentState.WallModeActionLabel = "暂不可换";
                 _currentState.Hand.Clear();
@@ -1987,7 +1986,7 @@ namespace Mahjong.Unity.UI.Prototype
                 var hitFilter = slotGo.GetComponent<V3OwnTileSlotHitTarget>();
                 if (_graphic != null)
                 {
-                    hitFilter.Configure(_graphic, slotIndex, idx => OwnTileSlotPointerDown?.Invoke(idx));
+                    hitFilter.Configure(_graphic, slotIndex, this);
                 }
 
                 var btn = slotGo.GetComponent<Button>();
@@ -2086,7 +2085,7 @@ namespace Mahjong.Unity.UI.Prototype
                         bool preselected = i < handCount
                             ? (i < state.HandPreselected.Count && state.HandPreselected[i])
                             : state.DrawnPreselected;
-                        badge.SetActive(_openingStarted < 0 && (marked || preselected));
+                        badge.SetActive(i != _dragSlot && _openingStarted < 0 && (marked || preselected));
                         if (marked || preselected)
                         {
                             uint? id = i < handCount && i < state.HandTileIds.Count ? state.HandTileIds[i] :
@@ -2753,17 +2752,17 @@ namespace Mahjong.Unity.UI.Prototype
             rt.offsetMax = Vector2.zero;
         }
 
-        private sealed class V3OwnTileSlotHitTarget : MonoBehaviour, ICanvasRaycastFilter, IPointerDownHandler
+        private sealed class V3OwnTileSlotHitTarget : MonoBehaviour, ICanvasRaycastFilter, IPointerDownHandler, IBeginDragHandler, IDragHandler, IEndDragHandler
         {
             private V3TableGraphic? _graphic;
             private int _slotIndex;
-            private Action<int>? _onPointerDown;
+            private V3TableView? _owner;
 
-            public void Configure(V3TableGraphic graphic, int slotIndex, Action<int> onPointerDown)
+            public void Configure(V3TableGraphic graphic, int slotIndex, V3TableView owner)
             {
                 _graphic = graphic;
                 _slotIndex = slotIndex;
-                _onPointerDown = onPointerDown;
+                _owner = owner;
             }
 
             public bool IsRaycastLocationValid(Vector2 sp, Camera eventCamera)
@@ -2773,8 +2772,13 @@ namespace Mahjong.Unity.UI.Prototype
 
             public void OnPointerDown(PointerEventData eventData)
             {
-                _onPointerDown?.Invoke(_slotIndex);
+                if (eventData.button == PointerEventData.InputButton.Left && _owner != null)
+                    _owner.PressOwnSlot(_slotIndex, eventData);
             }
+
+            public void OnBeginDrag(PointerEventData data) => _owner?.BeginWallDrag(_slotIndex, data);
+            public void OnDrag(PointerEventData data) => _owner?.MoveWallDrag(_slotIndex, data);
+            public void OnEndDrag(PointerEventData data) => _owner?.EndWallDrag(_slotIndex, data);
         }
 
         private sealed class V3OpponentAnchorHitTarget : MonoBehaviour, ICanvasRaycastFilter

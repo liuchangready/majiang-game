@@ -59,4 +59,4 @@ Windows G2 Local Lite 实战会自动摸牌及岭上补牌。袖里藏花可以�
 
 规则合同包含准备窗口、目标牌型、看破、费用和槽位限制；目标为清一色万/索/筒、大三元、国士、大四喜，目标 30 点、看破 10 点、叠加 40 点、跳过 0 点。看破按合同抵消他人的目标并处理标记，仍保持 136 张守恒。
 
-算法见[码牌算法](../STACKING_ALGORITHM.md)和[牌型重叠矩阵](../TILE_OVERLAP_MATRIX_ALGORITHM.md)。规则/算法已存在不表示当前普通 Unity 菜单已完成全部准备交互，真实 UI 覆盖按[测试矩阵](TESTING.md)确认。
+单机新局采用[起手目标与多人衰减 V2](SHUFFLE_BALANCE_V2.md)，读档沿用已发牌山。旧算法与回放可参考[码牌算法](../STACKING_ALGORITHM.md)和[牌型重叠矩阵](../TILE_OVERLAP_MATRIX_ALGORITHM.md)。

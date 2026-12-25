@@ -19,7 +19,7 @@ namespace Mahjong.Unity.UI.Prototype
         private static readonly Color WallSoftColor = new Color32(188, 211, 233, 255);
 
         private const string WallFallbackWarmupChars =
-            "牌山预览未来摸牌顺序本家视角落汗标记可选目标移花接木暂不可换换牌选择已开偷梁收起" +
+            "牌山预览未来摸牌顺序本家视角落汗标记可选目标移花接木暂不可换换牌选择已开启放弃即也「」拖动手牌到青框松开交换或依次点选两张牌再按换右键取消正在等待收起" +
             "宝牌指示里宝牌指示岭上牌补牌位第巡每列从上往下摸牌鸣牌后顺序可能改变按步排当前阶段未确认者知仅，" +
             "上页后续巡目换出换入选牌清空选择保持原状确认换牌定位同步中可来源目标已扣点余额剩余秒不限时未" +
             "选择下方手牌和青色框内的目标牌" +
@@ -31,8 +31,6 @@ namespace Mahjong.Unity.UI.Prototype
         private V3WallBackdropGraphic? _wallBackdrop;
         private Button? _wallBackdropButton;
         private GameObject? _wallPanel;
-        private GameObject? _wallSwapTray;
-        private V3WallSwapGraphic? _wallSwapGraphic;
         private Button? _wallToggle;
         private V3WallTabGraphic? _wallTab;
         private TextMeshProUGUI? _wallToggleLabel;
@@ -51,12 +49,7 @@ namespace Mahjong.Unity.UI.Prototype
         private readonly TextMeshProUGUI?[] _wallRowBadges = new TextMeshProUGUI?[4];
         private readonly TextMeshProUGUI?[] _wallRowNames = new TextMeshProUGUI?[4];
         private readonly TextMeshProUGUI?[] _wallTurnHeaders = new TextMeshProUGUI?[12];
-        private TextMeshProUGUI? _wallSwapOutgoingLabel;
-        private TextMeshProUGUI? _wallSwapIncomingLabel;
-        private TextMeshProUGUI? _wallSwapOutgoingEmpty;
-        private TextMeshProUGUI? _wallSwapIncomingEmpty;
         private TextMeshProUGUI? _wallOfferText;
-        private Button? _wallClearSelection;
         private Button? _wallConfirm;
         private Button? _wallKeep;
         private V3WallGridGraphic? _wallGrid;
@@ -134,6 +127,7 @@ namespace Mahjong.Unity.UI.Prototype
         public event Action<int, int, string>? WallSlotClicked;
         public event Action? WallToggleRequested;
         public event Action? WallConfirmRequested;
+        public event Action<int, uint, V3WallSlot>? WallTileDropped;
         public event Action? WallKeepRequested;
         public event Action? WallClearSelectionRequested;
         public event Action? WallModeRequested;
@@ -300,59 +294,18 @@ namespace Mahjong.Unity.UI.Prototype
             PlacePanelRect((RectTransform)_wallNext.transform, 1081f, 403f, 124f, 30f);
             _wallNext.onClick.AddListener(() => { _wallPage++; SyncWall(_currentState); });
 
-            // Independent Swap Tray below V3WallPanel (x233 y458 w814 h102 in 1280x720)
-            var trayGo = new GameObject("WallSwapTray", typeof(RectTransform), typeof(CanvasRenderer), typeof(V3WallSwapGraphic));
-            trayGo.transform.SetParent(panel.transform, false);
-            PlacePanelRect((RectTransform)trayGo.transform,
-                V3WallSwapGraphic.TrayX, V3WallSwapGraphic.TrayY, V3WallSwapGraphic.TrayWidth, V3WallSwapGraphic.TrayHeight);
-            _wallSwapTray = trayGo;
-            _wallSwapGraphic = trayGo.GetComponent<V3WallSwapGraphic>();
-            _wallSwapGraphic.FaceAtlas = _graphic != null ? _graphic.mainTexture : null;
-            _wallSwapGraphic.raycastTarget = true;
+            _wallOfferText = MakeWallText(panel.transform, "WallOfferStatus", "", wallFont, 14f, WallSoftColor,
+                TextAlignmentOptions.Left, FontStyles.Normal, 10f, 15f);
+            PlacePanelRect(_wallOfferText.rectTransform, 310f, 403f, 540f, 32f);
 
-            _wallSwapOutgoingLabel = MakeWallText(panel.transform, "WallSwapOutgoingLabel", "换出", wallFont, 17f, WallGoldColor,
-                TextAlignmentOptions.Center, FontStyles.Bold, 11f, 18f);
-            PlacePanelRect((RectTransform)_wallSwapOutgoingLabel.transform, 248f, 490f, 56f, 38f);
-
-            _wallSwapOutgoingEmpty = MakeWallText(panel.transform, "WallSwapOutgoingEmpty", "选牌", wallFont, 13f, WallSoftColor,
-                TextAlignmentOptions.Center, FontStyles.Normal, 9f, 15f);
-            PlacePanelRect((RectTransform)_wallSwapOutgoingEmpty.transform, 312f, 489f, 48f, 40f);
-
-            _wallSwapIncomingEmpty = MakeWallText(panel.transform, "WallSwapIncomingEmpty", "选牌", wallFont, 13f, WallSoftColor,
-                TextAlignmentOptions.Center, FontStyles.Normal, 9f, 15f);
-            PlacePanelRect((RectTransform)_wallSwapIncomingEmpty.transform, 430f, 489f, 48f, 40f);
-
-            _wallSwapIncomingLabel = MakeWallText(panel.transform, "WallSwapIncomingLabel", "换入", wallFont, 17f, WallAquaColor,
-                TextAlignmentOptions.Center, FontStyles.Bold, 11f, 18f);
-            PlacePanelRect((RectTransform)_wallSwapIncomingLabel.transform, 486f, 490f, 48f, 38f);
-
-            Button offerLabel = MakeWallButton(panel.transform, "WallOfferStatus", "", wallFont, 14f, Color.white, Color.clear);
-            offerLabel.interactable = false;
-            offerLabel.GetComponent<Image>().raycastTarget = false;
-            PlacePanelRect((RectTransform)offerLabel.transform, 532f, 466f, 244f, 86f);
-            _wallOfferText = offerLabel.GetComponentInChildren<TextMeshProUGUI>();
-            if (_wallOfferText != null)
-            {
-                _wallOfferText.textWrappingMode = TextWrappingModes.Normal;
-                _wallOfferText.overflowMode = TextOverflowModes.Overflow;
-                _wallOfferText.fontSizeMin = 7.5f;
-                _wallOfferText.fontSizeMax = 14f;
-                _wallOfferText.margin = new Vector4(4f, 2f, 4f, 2f);
-                _wallOfferText.alignment = TextAlignmentOptions.Center;
-            }
-
-            _wallClearSelection = MakeWallButton(panel.transform, "WallClearSelection", "清空选择", wallFont, 14f, Color.white, Color.clear);
-            PlacePanelRect((RectTransform)_wallClearSelection.transform, 782f, 488f, 80f, 42f);
-            _wallClearSelection.onClick.AddListener(() => { if (ConsumeWallAction("clear")) WallClearSelectionRequested?.Invoke(); });
-            _wallClearSelection.gameObject.AddComponent<V3WallPointer>().Pressed = () => CaptureWallAction("clear");
-
-            _wallKeep = MakeWallButton(panel.transform, "WallKeep", "保持原状", wallFont, 14f, Color.white, Color.clear);
-            PlacePanelRect((RectTransform)_wallKeep.transform, 868f, 488f, 80f, 42f);
+            _wallKeep = MakeWallButton(panel.transform, "WallKeep", "放弃换牌", wallFont, 15f, WallSoftColor, Color.clear);
+            PlacePanelRect((RectTransform)_wallKeep.transform, 944f, 26f, 146f, 38f);
             _wallKeep.onClick.AddListener(() => { if (ConsumeWallAction("keep")) WallKeepRequested?.Invoke(); });
             _wallKeep.gameObject.AddComponent<V3WallPointer>().Pressed = () => CaptureWallAction("keep");
 
-            _wallConfirm = MakeWallButton(panel.transform, "WallConfirm", "确认换牌", wallFont, 14f, Color.white, Color.clear);
-            PlacePanelRect((RectTransform)_wallConfirm.transform, 954f, 488f, 80f, 42f);
+            _wallConfirm = MakeWallButton(panel.transform, "WallConfirm", "换", wallFont, 17f,
+                new Color32(33, 27, 17, 255), WallGoldColor);
+            _wallConfirm.GetComponentInChildren<TextMeshProUGUI>().fontStyle = FontStyles.Bold;
             _wallConfirm.onClick.AddListener(() => { if (ConsumeWallAction("confirm")) WallConfirmRequested?.Invoke(); });
             _wallConfirm.gameObject.AddComponent<V3WallPointer>().Pressed = () => CaptureWallAction("confirm");
 
@@ -378,7 +331,15 @@ namespace Mahjong.Unity.UI.Prototype
             _wallIndicatorToggle.onClick.AddListener(() => { if (ConsumeWallToggle("indicator")) WallToggleRequested?.Invoke(); });
             _wallIndicatorToggle.gameObject.AddComponent<V3WallPointer>().Pressed = () => CaptureWallToggle("indicator");
 
-            SetSwapTrayObjectsActive(false);
+            var ghost = new GameObject("WallDragTile", typeof(RectTransform), typeof(V3WallDragGraphic));
+            ghost.transform.SetParent(transform, false);
+            _wallDragGraphic = ghost.GetComponent<V3WallDragGraphic>();
+            _wallDragGraphic.raycastTarget = false;
+            _wallDragGraphic.Atlas = _graphic?.mainTexture;
+            PlaceWallRect(_wallDragGraphic.rectTransform, new Vector2(.5f - 30f / 1280, .5f - 39f / 720),
+                new Vector2(.5f + 30f / 1280, .5f + 39f / 720));
+            ghost.SetActive(false);
+            SyncWallActions(null);
             panel.SetActive(false);
         }
 
@@ -544,6 +505,7 @@ namespace Mahjong.Unity.UI.Prototype
 
         private void CloseWallCore(bool cancelMotion)
         {
+            CancelWallDrag();
             bool wasOpen = IsWallOpen;
             bool dismissing = _wallCloseStart >= 0f;
             _wallOpenStart = -1f;
@@ -672,7 +634,7 @@ namespace Mahjong.Unity.UI.Prototype
         private void TickWallDismiss()
         {
             if (_wallCloseStart < 0f || _wallPassiveGroup == null) return;
-            float t = Mathf.Clamp01((Time.realtimeSinceStartup - _wallCloseStart) / .14f);
+            float t = Mathf.Clamp01((Time.realtimeSinceStartup - _wallCloseStart) / .24f);
             _wallPassiveGroup.alpha = 1f - t;
             if (t >= 1f) CloseWallCore(false);
         }
@@ -698,26 +660,13 @@ namespace Mahjong.Unity.UI.Prototype
             _wallOfferActive = active;
             _wallCanConfirm = canConfirm;
             _wallCanKeep = canKeep;
-            SetSwapTrayObjectsActive(active);
+            if (!active) CancelWallDrag();
             if (_wallOfferText != null) _wallOfferText.text = active ? text : string.Empty;
             if (_wallConfirm != null) _wallConfirm.interactable = active && canConfirm;
             if (_wallKeep != null) _wallKeep.interactable = active && canKeep;
-            SyncSwapTrayVisuals(_currentState);
+            SyncWallActions(_currentState);
             SyncBackdropLayout();
             SyncHeaderAndGridState(_currentState);
-        }
-
-        private void SetSwapTrayObjectsActive(bool active)
-        {
-            if (_wallSwapTray != null) _wallSwapTray.SetActive(active);
-            if (_wallSwapOutgoingLabel != null) _wallSwapOutgoingLabel.gameObject.SetActive(active);
-            if (_wallSwapIncomingLabel != null) _wallSwapIncomingLabel.gameObject.SetActive(active);
-            if (_wallSwapOutgoingEmpty != null) _wallSwapOutgoingEmpty.gameObject.SetActive(active);
-            if (_wallSwapIncomingEmpty != null) _wallSwapIncomingEmpty.gameObject.SetActive(active);
-            if (_wallOfferText != null) _wallOfferText.transform.parent.gameObject.SetActive(active);
-            if (_wallClearSelection != null) _wallClearSelection.gameObject.SetActive(active);
-            if (_wallConfirm != null) _wallConfirm.gameObject.SetActive(active);
-            if (_wallKeep != null) _wallKeep.gameObject.SetActive(active);
         }
 
         private void SyncBackdropLayout()
@@ -732,30 +681,29 @@ namespace Mahjong.Unity.UI.Prototype
             _wallBackdrop.SetVerticesDirty();
         }
 
-        private void SyncSwapTrayVisuals(V3TableRenderState? state)
+        private void SyncWallActions(V3TableRenderState? state)
         {
-            bool hasHandSelection = state != null && state.WallSelectedHandFace >= 0;
-            bool hasTargetSelection = false;
-            if (state != null)
+            _wallModeButton?.gameObject.SetActive(!_wallOfferActive);
+            _wallDirectionHintText?.gameObject.SetActive(!_wallOfferActive);
+            _wallOfferText?.gameObject.SetActive(_wallOfferActive);
+            _wallKeep?.gameObject.SetActive(_wallOfferActive);
+            if (_wallConfirm == null) return;
+            if (_wallOfferActive && _wallCanConfirm && _dragSlot < 0 && state != null)
             {
-                foreach (V3WallSlot slot in state.WallSlots)
-                    if (slot.Selected && slot.Selectable && slot.Occupied) { hasTargetSelection = true; break; }
+                foreach (var slot in state.WallSlots)
+                {
+                    if (!slot.Selected || !slot.Selectable || !slot.Occupied || (slot.Kind == 1 && slot.Page != _wallPage)) continue;
+                    Rect cell = slot.Kind == 1 ? V3WallGridGraphic.LiveCell(slot.Column, slot.Row)
+                        : V3WallGridGraphic.SpecialCell(slot.Kind == 2 ? slot.Index : 14 + slot.Index);
+                    // Overlap the bottom edge of this tile without covering adjacent hit targets.
+                    Vector2 center = new Vector2(cell.center.x, cell.yMin);
+                    Vector2 half = new Vector2(17f / V3WallGridGraphic.PanelWidth, 13f / V3WallGridGraphic.PanelHeight);
+                    PlaceWallRect((RectTransform)_wallConfirm.transform, center - half, center + half);
+                    _wallConfirm.gameObject.SetActive(true);
+                    return;
+                }
             }
-            if (_wallSwapOutgoingEmpty != null) _wallSwapOutgoingEmpty.enabled = _wallOfferActive && !hasHandSelection;
-            if (_wallSwapIncomingEmpty != null) _wallSwapIncomingEmpty.enabled = _wallOfferActive && !hasTargetSelection;
-            bool canClear = _wallOfferActive && (hasHandSelection || hasTargetSelection);
-            if (_wallClearSelection != null) _wallClearSelection.interactable = canClear;
-            SetWallButtonTextTint(_wallClearSelection, canClear);
-            SetWallButtonTextTint(_wallKeep, _wallOfferActive && _wallCanKeep);
-            SetWallButtonTextTint(_wallConfirm, _wallOfferActive && _wallCanConfirm);
-            if (_wallSwapGraphic != null)
-            {
-                _wallSwapGraphic.State = state;
-                _wallSwapGraphic.ClearInteractable = canClear;
-                _wallSwapGraphic.KeepInteractable = _wallOfferActive && _wallCanKeep;
-                _wallSwapGraphic.ConfirmInteractable = _wallOfferActive && _wallCanConfirm;
-                _wallSwapGraphic.SetVerticesDirty();
-            }
+            _wallConfirm.gameObject.SetActive(false);
         }
 
         private static void SetWallButtonTextTint(Button? btn, bool interactable)
@@ -773,8 +721,8 @@ namespace Mahjong.Unity.UI.Prototype
                 if (_wallOfferActive)
                 {
                     _wallHintText.text = state?.HasLocalWallPositions == true
-                        ? "选择下方手牌和青色框内的目标牌"
-                        : "正在同步牌山定位，可点击保持原状";
+                        ? "拖到青框松开即换，或点选两张牌再按「换」"
+                        : "正在同步牌山定位，可放弃换牌";
                 }
                 else if (state != null)
                 {
@@ -824,7 +772,6 @@ namespace Mahjong.Unity.UI.Prototype
                     state.WallSnapshotKey, "|",
                     state.WallOfferId, "|",
                     state.WallSelectionKey, "|",
-                    state.WallSelectedHandFace.ToString(), "|",
                     state.HasWallOffer ? "1" : "0", "|",
                     state.WallCanModeAction ? "1" : "0", "|",
                     state.WallModeActionLabel);
@@ -835,7 +782,6 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 CloseWall();
                 if (_wallGrid != null) { _wallGrid.State = null; _wallGrid.SetVerticesDirty(); }
-                if (_wallSwapGraphic != null) { _wallSwapGraphic.State = null; _wallSwapGraphic.SetVerticesDirty(); }
                 return;
             }
 
@@ -917,7 +863,8 @@ namespace Mahjong.Unity.UI.Prototype
                 button.interactable = slot != null && slot.Selectable;
             }
 
-            SyncSwapTrayVisuals(state);
+            if (_dragSlot >= 0 && !SameWallPress(_dragSlot)) CancelWallDrag();
+            SyncWallActions(state);
             SyncBackdropLayout();
             SyncHeaderAndGridState(state);
         }
@@ -928,6 +875,140 @@ namespace Mahjong.Unity.UI.Prototype
             foreach (V3WallSlot slot in state.WallSlots)
                 if (slot.Kind == 1 && slot.Page == page && slot.Column * 4 + slot.Row == cell) return slot;
             return null;
+        }
+
+        private V3WallDragGraphic? _wallDragGraphic;
+        private int _dragSlot = -1;
+        private int _dragPointer;
+        private int _dragPage;
+        private uint _dragTileId;
+        private long _dragGeneration;
+        private long _dragRevision;
+
+        private void PressOwnSlot(int slot, PointerEventData data)
+        {
+            var input = UiInputLifecycle.Instance;
+            if (_dragSlot >= 0) { CancelWallDrag(); return; }
+            if (input.IsArmed && input.PrimaryPointerId != data.pointerId) return;
+            OwnTileSlotPointerDown?.Invoke(slot);
+            _dragRevision = -1;
+            if (!CanDragSlot(slot)) return;
+            _dragRevision = _wallActionRevision;
+            _dragPage = _wallPage;
+            _dragTileId = _currentState!.HandTileIds[slot];
+            _dragGeneration = input.PressGeneration;
+            _dragPointer = data.pointerId;
+        }
+
+        private bool CanDragSlot(int slot) =>
+            IsWallInteractive && _wallOfferActive && _currentState != null &&
+            _currentState.IsPrivateAuthorized && _currentState.HasWallOffer && _currentState.HasLocalWallPositions &&
+            slot >= 0 && slot < _currentState.Hand.Count && slot < _currentState.HandTileIds.Count &&
+            slot < _currentState.HandDisabled.Count && !_currentState.HandDisabled[slot] &&
+            _currentState.HandTileIds[slot] != _currentState.DrawnTileId;
+
+        private bool SameWallPress(int slot) =>
+            CanDragSlot(slot) && UiInputLifecycle.Instance.AcceptingInput &&
+            _dragGeneration == UiInputLifecycle.Instance.PressGeneration && _dragRevision == _wallActionRevision &&
+            _dragPage == _wallPage && _currentState!.HandTileIds[slot] == _dragTileId;
+
+        private void BeginWallDrag(int slot, PointerEventData data)
+        {
+            var input = UiInputLifecycle.Instance;
+            if (data.button != PointerEventData.InputButton.Left || _wallDragGraphic == null || _dragSlot >= 0 ||
+                !input.IsArmed || input.PrimaryPointerId != data.pointerId || _dragPointer != data.pointerId ||
+                !SameWallPress(slot)) return;
+
+            // Claim this press before the generic click-distance guard runs. A drag can never discard.
+            data.eligibleForClick = false;
+            input.CancelArm();
+            _dragGeneration = input.PressGeneration;
+            _dragSlot = slot;
+            _wallDragGraphic.State = _currentState;
+            _wallDragGraphic.Slot = slot;
+            _wallDragGraphic.transform.SetAsLastSibling();
+            _wallDragGraphic.gameObject.SetActive(true);
+            SetWallDragVisuals(slot);
+            MoveWallDrag(slot, data);
+        }
+
+        private void SetWallDragVisuals(int slot)
+        {
+            if (_graphic != null) { _graphic.WallDragSlot = slot; _graphic.SetVerticesDirty(); }
+            if (_handGraphic != null) { _handGraphic.WallDragSlot = slot; _handGraphic.SetVerticesDirty(); }
+            if (_wallGrid != null)
+            {
+                _wallGrid.Dragging = slot >= 0;
+                _wallGrid.Hovered = null;
+                _wallGrid.SetVerticesDirty();
+            }
+            SyncOwnHandSlots(_currentState);
+            SyncWallActions(_currentState);
+        }
+
+        private V3WallSlot? WallDropTarget(PointerEventData data)
+        {
+            // Only accept the topmost raycast, so a modal or a disabled tile blocks the drop.
+            GameObject hit = data.pointerCurrentRaycast.gameObject;
+            if (hit == null || _currentState == null) return null;
+            V3WallSlot? target = null;
+            for (int i = 0; i < _wallCellButtons.Length; i++)
+                if (_wallCellButtons[i]?.gameObject == hit) { target = FindWallCell(_currentState, _wallPage, i); break; }
+            for (int i = 0; i < _wallSpecialButtons.Length && target == null; i++)
+                if (_wallSpecialButtons[i]?.gameObject == hit)
+                    target = FindSpecial(_currentState, i < 14 ? 2 : 3, i < 14 ? i : i - 14);
+            return target != null && target.Occupied && target.Selectable && !string.IsNullOrEmpty(target.CandidateId)
+                ? target : null;
+        }
+
+        private void MoveWallDrag(int slot, PointerEventData data)
+        {
+            if (_dragSlot != slot || data.pointerId != _dragPointer || _wallDragGraphic == null || _wallGrid == null) return;
+            if (!SameWallPress(slot)) { CancelWallDrag(); return; }
+            var target = WallDropTarget(data);
+            if (_wallGrid.Hovered != target)
+            {
+                _wallGrid.Hovered = target;
+                _wallGrid.SetVerticesDirty();
+            }
+            var root = (RectTransform)transform;
+            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(root, data.position, data.pressEventCamera, out var point))
+            {
+                // Offset the carried tile so both the highlighted target and its mark stay visible.
+                var offset = target == null ? new Vector2(0, 14f) : new Vector2(51f, 19f);
+                _wallDragGraphic.rectTransform.localPosition = point + Vector2.Scale(offset,
+                    new Vector2(root.rect.width / 1280f, root.rect.height / 720f));
+            }
+        }
+
+        private void EndWallDrag(int slot, PointerEventData data)
+        {
+            if (_dragSlot != slot || _dragPointer != data.pointerId) return;
+            var target = SameWallPress(slot) && data.button == PointerEventData.InputButton.Left ? WallDropTarget(data) : null;
+            CancelWallDrag();
+            if (target != null) WallTileDropped?.Invoke(slot, _dragTileId, target);
+        }
+
+        private void CancelWallDrag()
+        {
+            if (_dragSlot < 0) return;
+            _dragSlot = -1;
+            if (_wallDragGraphic != null)
+            {
+                _wallDragGraphic.gameObject.SetActive(false);
+                _wallDragGraphic.State = null;
+            }
+            SetWallDragVisuals(-1);
+        }
+
+        private void TickWallInput()
+        {
+            if (_dragSlot >= 0 && !SameWallPress(_dragSlot)) CancelWallDrag();
+            if (!IsWallInteractive || !_wallOfferActive || !UiInputLifecycle.Instance.AcceptingInput ||
+                UnityEngine.InputSystem.Mouse.current?.rightButton.wasPressedThisFrame != true) return;
+            CancelWallDrag();
+            UiInputLifecycle.Instance.CancelArm();
+            WallClearSelectionRequested?.Invoke();
         }
 
         private void OnWallCellClicked(int cell)
@@ -974,7 +1055,6 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 "confirm" => _wallOfferActive && _wallCanConfirm,
                 "keep" => _wallOfferActive && _wallCanKeep,
-                "clear" => _wallOfferActive && (_wallClearSelection?.interactable == true),
                 "mode" => !_wallOfferActive && _currentState.WallCanModeAction && (_wallModeButton?.interactable == true),
                 _ => false
             };
@@ -985,7 +1065,6 @@ namespace Mahjong.Unity.UI.Prototype
                 _currentState.WallSnapshotKey, "|",
                 _currentState.WallOfferId, "|",
                 _currentState.WallSelectionKey, "|",
-                _currentState.WallSelectedHandFace.ToString(), "|",
                 _currentState.HasWallOffer ? "1" : "0", "|",
                 _currentState.WallCanModeAction ? "1" : "0", "|",
                 _currentState.WallModeActionLabel, "|",

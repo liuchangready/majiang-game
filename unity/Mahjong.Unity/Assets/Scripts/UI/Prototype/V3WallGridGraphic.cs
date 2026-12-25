@@ -164,7 +164,7 @@ namespace Mahjong.Unity.UI.Prototype
             V3Appearance skin, float cx, float cy, float w, float h, int value,
             bool occupied, bool hidden, bool dim,
             bool marked, bool markPulsing, float markPulseOpacity, float markBadgeOpacity, bool expiryFadeFace,
-            bool selectable, bool selected)
+            bool selectable, bool selected, bool hovered = false)
         {
             if (hidden)
             {
@@ -185,8 +185,8 @@ namespace Mahjong.Unity.UI.Prototype
 
             if (selected || selectable)
             {
-                float pad = selected ? 5f : 3f;
-                Color accent = selected ? ColorHex(0x6efff0) : Mint;
+                float pad = hovered ? 4.5f : selected ? 3.5f : 3f;
+                Color accent = hovered || selected ? Gold : ColorHex(0x79f5e2, 0.8f);
                 Plate(vh, r, ox, oy, sw, sh, atlas, cx, cy, w + 2f * pad, h + 2f * pad, 5f, accent, Color.Lerp(accent, Color.black, 0.18f));
                 Plate(vh, r, ox, oy, sw, sh, atlas, cx, cy, w + 2f, h + 2f, 3f, InkDark, InkDark);
             }
@@ -267,7 +267,7 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 float bx = cx + w * 0.5f - 1f;
                 float by = cy - h * 0.5f + 1f;
-                Diamond(vh, r, ox, oy, sw, sh, atlas, bx, by, 9.5f, Mint);
+                Diamond(vh, r, ox, oy, sw, sh, atlas, bx, by, 9.5f, Gold);
                 Line(vh, r, ox, oy, sw, sh, atlas, new Vector2(bx - 4f, by), new Vector2(bx - 1f, by + 3f), InkDark, 2f);
                 Line(vh, r, ox, oy, sw, sh, atlas, new Vector2(bx - 1f, by + 3f), new Vector2(bx + 4f, by - 3f), InkDark, 2f);
             }
@@ -314,6 +314,8 @@ namespace Mahjong.Unity.UI.Prototype
         public int Page;
         public Texture? FaceAtlas;
         public bool ShowOfferMode = true;
+        internal V3WallSlot? Hovered;
+        internal bool Dragging;
         public bool ModeInteractable;
         public bool PreviousInteractable;
         public bool NextInteractable;
@@ -407,7 +409,7 @@ namespace Mahjong.Unity.UI.Prototype
 
             // Header mode & close buttons
             V3WallMeshPrimitives.DrawButtonChrome(vh, r, PanelX, PanelY, PanelWidth, PanelHeight, FaceAtlas,
-                944f, 26f, 146f, 38f, 8f, ModeInteractable, primary: true);
+                944f, 26f, 146f, 38f, 8f, ModeInteractable, primary: !offerMode);
             V3WallMeshPrimitives.DrawButtonChrome(vh, r, PanelX, PanelY, PanelWidth, PanelHeight, FaceAtlas,
                 1105f, 26f, 108f, 38f, 8f, true, primary: false);
 
@@ -498,6 +500,8 @@ namespace Mahjong.Unity.UI.Prototype
                     SpecialCellGeometry(specialIdx, out cx, out cy, out w, out h);
                 }
 
+                bool hovered = offerMode && slot.Selectable && slot == Hovered;
+                if (hovered) cy -= 5f;
                 bool hidden = slot.Kind == HiddenKind && slot.Index == HiddenIndex;
                 bool pulsing = slot.Marked && slot.MarkedTileId.HasValue && MarkPulseIds != null && MarkPulseIds.Contains(slot.MarkedTileId.Value);
                 bool dim = offerMode && !slot.Selectable;
@@ -507,7 +511,7 @@ namespace Mahjong.Unity.UI.Prototype
                     skin, cx, cy, w, h, slot.Face,
                     slot.Occupied, hidden, dim,
                     slot.Marked, pulsing, MarkPulseOpacity, MarkPulseBadgeOpacity, expiryFadeFace,
-                    offerMode && slot.Selectable, offerMode && slot.Selected);
+                    offerMode && slot.Selectable, offerMode && slot.Selected && !Dragging, hovered);
                 if(!hidden && slot.Marked && slot.MarkedTileId.HasValue &&
                     State.MarkRounds.TryGetValue(slot.MarkedTileId.Value,out int turns))
                     V3TableGraphic.RoundDigit(cx-w/2,cy+h/2,w,turns,pulsing ? MarkPulseBadgeOpacity : 1f,
@@ -516,90 +520,29 @@ namespace Mahjong.Unity.UI.Prototype
         }
     }
 
-    /// <summary>Independent swap preview bar (x233 y458 w814 h102 in 1280x720) sharing exact tile rendering.</summary>
-    public sealed class V3WallSwapGraphic : MaskableGraphic
+    // Only the owner's outgoing tile is copied to the pointer. Hidden wall faces stay hidden.
+    internal sealed class V3WallDragGraphic : MaskableGraphic
     {
-        public const float TrayX = 233f;
-        public const float TrayY = 458f;
-        public const float TrayWidth = 814f;
-        public const float TrayHeight = 102f;
-
-        public V3TableRenderState? State;
-        public Texture? FaceAtlas;
-        public bool ClearInteractable;
-        public bool KeepInteractable;
-        public bool ConfirmInteractable;
-        public override Texture mainTexture => FaceAtlas != null ? FaceAtlas : Texture2D.whiteTexture;
-
-        public static Rect TrayNormalizedRect(float x, float y, float w, float h) =>
-            new Rect((x - TrayX) / TrayWidth, 1f - (y + h - TrayY) / TrayHeight, w / TrayWidth, h / TrayHeight);
+        internal V3TableRenderState? State;
+        internal int Slot;
+        internal Texture? Atlas;
+        public override Texture mainTexture => Atlas != null ? Atlas : Texture2D.whiteTexture;
 
         protected override void OnPopulateMesh(VertexHelper vh)
         {
             vh.Clear();
-            Rect r = rectTransform.rect;
-            if (r.width <= 0.001f || r.height <= 0.001f) return;
-
-            V3WallMeshPrimitives.Frame(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                TrayX, TrayY, TrayWidth, TrayHeight, 12f,
-                V3WallMeshPrimitives.Brass, V3WallMeshPrimitives.ColorHex(0x18344e), V3WallMeshPrimitives.ColorHex(0x0a1a2b));
-
-            // Outgoing & incoming tile sockets
-            V3WallMeshPrimitives.Plate(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                336f, 509f, 48f, 64f, 5f, V3WallMeshPrimitives.InkDark, V3WallMeshPrimitives.InkDark);
-            V3WallMeshPrimitives.Plate(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                454f, 509f, 48f, 64f, 5f, V3WallMeshPrimitives.InkDark, V3WallMeshPrimitives.InkDark);
-
-            // Bidirectional gold swap arrows
-            for (int d = -1; d <= 1; d += 2)
-            {
-                float ay = 509f - 5f * d;
-                Vector2 tip = new Vector2(395f + 21f * d, ay);
-                V3WallMeshPrimitives.Line(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                    new Vector2(395f - 21f * d, ay), tip, V3WallMeshPrimitives.Gold, 2f);
-                V3WallMeshPrimitives.Line(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                    tip, new Vector2(tip.x - 6f * d, ay - 6f * d), V3WallMeshPrimitives.Gold, 2f);
-            }
-
-            // Tray buttons
-            V3WallMeshPrimitives.DrawButtonChrome(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                782f, 488f, 80f, 42f, 7f, ClearInteractable, primary: false);
-            V3WallMeshPrimitives.DrawButtonChrome(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                868f, 488f, 80f, 42f, 7f, KeepInteractable, primary: false);
-            V3WallMeshPrimitives.DrawButtonChrome(vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                954f, 488f, 80f, 42f, 7f, ConfirmInteractable, primary: true);
-
-            if (State == null) return;
-            V3Appearance skin = State.Skin;
-
-            if (State.WallSelectedHandFace >= 0)
-            {
-                V3WallMeshPrimitives.DrawWallTile(
-                    vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                    skin, 336f, 509f, 38f, 52f, State.WallSelectedHandFace,
-                    occupied: true, hidden: false, dim: false,
-                    marked: State.WallSelectedHandMarked, markPulsing: false, markPulseOpacity: 0f, markBadgeOpacity: 1f, expiryFadeFace: false,
-                    selectable: false, selected: false);
-            }
-
-            V3WallSlot? selectedTarget = null;
-            foreach (V3WallSlot slot in State.WallSlots)
-            {
-                if (slot.Selected && slot.Selectable && slot.Occupied)
-                {
-                    selectedTarget = slot;
-                    break;
-                }
-            }
-            if (selectedTarget != null)
-            {
-                V3WallMeshPrimitives.DrawWallTile(
-                    vh, r, TrayX, TrayY, TrayWidth, TrayHeight, FaceAtlas,
-                    skin, 454f, 509f, 38f, 52f, selectedTarget.Face,
-                    occupied: true, hidden: false, dim: false,
-                    marked: selectedTarget.Marked, markPulsing: false, markPulseOpacity: 0f, markBadgeOpacity: 1f, expiryFadeFace: false,
-                    selectable: true, selected: false);
-            }
+            var state = State;
+            if (state == null || !state.IsPrivateAuthorized || Slot < 0 || Slot >= state.Hand.Count) return;
+            Rect rect = rectTransform.rect;
+            bool marked = Slot < state.HandMarked.Count && state.HandMarked[Slot];
+            V3WallMeshPrimitives.Plate(vh, rect, 0, 0, 60, 78, Atlas, 31, 42, 52, 68, 6,
+                new Color(0f,0f,0f,.35f), new Color(0f,0f,0f,.5f));
+            V3WallMeshPrimitives.DrawWallTile(vh, rect, 0, 0, 60, 78, Atlas,
+                state.Skin, 30, 37, 44, 60, state.Hand[Slot], true, false, false,
+                marked, false, 0f, 1f, false, true, false, true);
+            if (marked && Slot < state.HandTileIds.Count && state.MarkRounds.TryGetValue(state.HandTileIds[Slot], out int rounds))
+                V3TableGraphic.RoundDigit(8, 67, 44, rounds, 1f,
+                    (x,y,w,h,color) => V3WallMeshPrimitives.Box(vh,rect,0,0,60,78,Atlas,x,y,w,h,color));
         }
     }
 

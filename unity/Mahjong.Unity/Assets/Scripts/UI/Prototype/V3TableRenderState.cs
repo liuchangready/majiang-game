@@ -187,8 +187,6 @@ namespace Mahjong.Unity.UI.Prototype
 
         public string WallDrawHint => WallRowSeat(0) < 0 ? "摸牌顺序未知" :
             (WallNextDrawSeat >= 0 ? "当前待摸：" : "预计先摸：") + WallRowLabel(0);
-        public int WallSelectedHandFace = -1;
-        public bool WallSelectedHandMarked;
         public bool WallCanModeAction;
         public string WallModeActionLabel = "暂不可换";
 

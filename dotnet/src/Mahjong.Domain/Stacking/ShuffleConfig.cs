@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 
@@ -100,7 +100,7 @@ namespace Mahjong.Domain.Stacking
     /// <summary>
     /// 洗牌千术全局与单局配置（V4 <c>com.majiang.stacking.ShuffleConfig</c> 的逐值移植）。
     ///
-    /// 不可变值对象：所有 With* 方法返回全新副本；只读视图每次访问做防御性复制。
+    /// 旧档位的 With* 方法返回新副本。平衡规则通过 ShuffleBalance 配置，拒绝混用旧档位设置。
     /// 非法参数在构造边界即被拒绝（零副作用）。
     /// </summary>
     public sealed class ShuffleConfig
@@ -196,6 +196,21 @@ namespace Mahjong.Domain.Stacking
 
         /// <summary>是否允许准备阶段选用看破（默认 false）。</summary>
         public bool SeeThroughEnabled { get; }
+
+        /// <summary>非空时采用分阶段额度与轮换算法。旧回放不设置该值。</summary>
+        public ShuffleBalance? Balance { get; private set; }
+
+        /// <summary>新规则的显式入口。回放须固定相同配置，新旧轨迹不能互换。</summary>
+        public static ShuffleConfig ForBalancedRound(ShuffleBalance? balance = null,
+            int plannedDraws = ShuffleSlots.DefaultPlannedDraws, bool seeThroughEnabled = false,
+            bool aiMaySpend = false)
+        {
+            return new ShuffleConfig(enabled: true, plannedDraws: plannedDraws,
+                seeThroughEnabled: seeThroughEnabled, aiMaySpend: aiMaySpend)
+            {
+                Balance = balance ?? ShuffleBalance.Default
+            };
+        }
 
         public ShuffleConfig(
             bool enabled = false,
@@ -451,6 +466,9 @@ namespace Mahjong.Domain.Stacking
             IReadOnlyDictionary<ShuffleTarget, IReadOnlyDictionary<int, ShuffleTier>>? targetTiers = null,
             IReadOnlyDictionary<int, ShuffleTier>? mixedTiers = null)
         {
+            if (Balance != null)
+                throw new InvalidOperationException("Use ShuffleBalance to configure balanced rounds.");
+
             return new ShuffleConfig(
                 enabled: Enabled,
                 selectionMillis: SelectionMillis,

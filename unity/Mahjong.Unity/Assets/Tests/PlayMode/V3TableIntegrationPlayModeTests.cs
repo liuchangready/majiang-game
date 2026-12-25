@@ -2770,7 +2770,13 @@ namespace Mahjong.Unity.Tests.PlayMode
             view.Initialize(V3TableThemeLoader.Load(), null);
             var state = new V3TableRenderState { HasBoardData = true, HasWallOffer = true,
                 HasLocalWallPositions = true, WallOfferId = "a", WallAuthorityKey = "control-a",
-                WallSelectionKey = "hand-a|target-a" };
+                WallSelectionKey = "hand-a|target-a", IsPrivateAuthorized = true, WallSpan = 2 };
+            state.Hand.Add(3);
+            state.HandTileIds.Add(12);
+            state.HandDisabled.Add(false);
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 60, Occupied = true, Selectable = true,
+                Selected = true, CandidateId = "target-a" });
+            state.WallSlots.Add(new V3WallSlot { Kind = 1, Index = 61, Row = 1, Occupied = true, Selectable = false });
             view.ApplyState(state);
             view.ToggleWall();
             view.SetWallOfferStatus(true, "offer", true, true);
@@ -2801,34 +2807,44 @@ namespace Mahjong.Unity.Tests.PlayMode
             RaycastAndClick(canvas, confirm);
             Assert.AreEqual(1, keeps); Assert.AreEqual(1, confirms);
 
-            // Clear selection & mode action + toggle buttons must also bind pointer-down context
-            int clears = 0, modes = 0, toggles = 0;
-            view.WallClearSelectionRequested += () => clears++;
+            // Drag must reject the same stale contexts as click confirmation, even after a re-open.
+            int drops = 0, modes = 0, toggles = 0;
             view.WallModeRequested += () => modes++;
             view.WallToggleRequested += () => toggles++;
-            state.WallSelectedHandFace = 3;
-            view.ApplyState(state);
-            var clearBtn = view.transform.Find("V3WallPanel/WallClearSelection").gameObject;
-            Assert.IsTrue(clearBtn.GetComponent<Button>().interactable);
-            // Offer + selection change
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
-            state.WallOfferId += "c"; state.WallSelectionKey += "c"; view.ApplyState(state);
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
-            // Authority control epoch change
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
-            state.WallAuthorityKey += "c"; view.ApplyState(state);
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
-            // Snapshot / round change
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
-            state.WallSnapshotKey += "c"; view.ApplyState(state);
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
-            // Close + reopen
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerDownHandler);
-            view.CloseWall(); view.ToggleWall();
-            ExecuteEvents.Execute(clearBtn, pointer, ExecuteEvents.pointerClickHandler);
-            Assert.AreEqual(0, clears, "Stale clear press across offer/selection/control/snapshot/close must not fire.");
-            RaycastAndClick(canvas, clearBtn);
-            Assert.AreEqual(1, clears, "Fresh valid clear click must emit exactly once.");
+            view.WallTileDropped += (slot, id, target) => {
+                Assert.AreEqual(0, slot);
+                Assert.AreEqual(12u, id);
+                Assert.AreEqual("target-a", target.CandidateId);
+                drops++;
+            };
+            var source = view.GetOwnSlotObject(0)!;
+            var ghost = view.transform.Find("WallDragTile").gameObject;
+            void Drag(string targetName, System.Action duringDrag)
+            {
+                var data = new PointerEventData(systemGo.GetComponent<EventSystem>())
+                    { pointerId = -1, button = PointerEventData.InputButton.Left, eligibleForClick = true };
+                ExecuteEvents.Execute(source, data, ExecuteEvents.pointerDownHandler);
+                data.pointerCurrentRaycast = new RaycastResult { gameObject = view.transform.Find(targetName).gameObject };
+                ExecuteEvents.Execute(source, data, ExecuteEvents.beginDragHandler);
+                ExecuteEvents.Execute(source, data, ExecuteEvents.dragHandler);
+                Assert.IsTrue(ghost.activeSelf);
+                Assert.IsFalse(data.eligibleForClick);
+                duringDrag();
+                ExecuteEvents.Execute(source, data, ExecuteEvents.pointerUpHandler);
+                ExecuteEvents.Execute(source, data, ExecuteEvents.endDragHandler);
+                Assert.IsFalse(ghost.activeSelf);
+            }
+            const string cell = "V3WallPanel/WallCell_0";
+            Drag(cell, () => { state.WallOfferId += "c"; view.ApplyState(state); });
+            Drag(cell, () => { state.WallSelectionKey += "c"; view.ApplyState(state); });
+            Drag(cell, () => { state.WallAuthorityKey += "c"; view.ApplyState(state); });
+            Drag(cell, () => { state.WallSnapshotKey += "c"; view.ApplyState(state); });
+            Drag(cell, () => { view.CloseWall(); view.ToggleWall(); });
+            Drag("V3WallBackdrop", () => { });
+            Drag("V3WallPanel/WallCell_1", () => { });
+            Assert.AreEqual(0, drops);
+            Drag(cell, () => { });
+            Assert.AreEqual(1, drops);
 
             // Switch to ordinary wall preview mode with mode action enabled
             state.HasWallOffer = false; state.WallCanModeAction = true; state.WallModeActionLabel = "移花接木";
@@ -2838,7 +2854,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.IsTrue(modeBtn.GetComponent<Button>().interactable);
             // Control epoch + label semantic shift
             ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerDownHandler);
-            state.WallAuthorityKey += "m"; state.WallModeActionLabel = "已开偷梁"; view.ApplyState(state);
+            state.WallAuthorityKey += "m"; state.WallModeActionLabel = "已开启"; view.ApplyState(state);
             ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerClickHandler);
             // Snapshot / round change
             ExecuteEvents.Execute(modeBtn, pointer, ExecuteEvents.pointerDownHandler);
@@ -3607,8 +3623,8 @@ namespace Mahjong.Unity.Tests.PlayMode
             discard.text = "最新出牌: 赤5万"; discard.gameObject.SetActive(true);
             Assert.IsFalse(status.enabled); Assert.IsFalse(animation.enabled); Assert.IsFalse(discard.enabled);
             Assert.IsTrue(countdown.enabled && countdown.gameObject.activeInHierarchy, "Real decision clock remains visible.");
-            presenter.V3TableView.SetWallOfferStatus(true, "来源 赤5万   目标 王牌死山 槽位13   已扣 10 点  余额 9999  剩余 999 秒", true, true);
-            var offerText = presenter.V3TableView.transform.Find("V3WallPanel/WallOfferStatus/Label").GetComponent<TextMeshProUGUI>();
+            presenter.V3TableView.SetWallOfferStatus(true, "移花接木 · 已扣 10 点 · 余额 9999 · 剩余 999 秒", true, true);
+            var offerText = presenter.V3TableView.transform.Find("V3WallPanel/WallOfferStatus").GetComponent<TextMeshProUGUI>();
             offerText.ForceMeshUpdate();
             Assert.LessOrEqual(offerText.GetRenderedValues(false).x, offerText.rectTransform.rect.width + 1f, "Longest offer status must fit.");
             void AssertNoTextOverlap(Camera camera)
@@ -8814,7 +8830,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                 cam => AssertWallLabelsFit(cam, 1600, 600));
 
             // Verify font coverage & projected labels during Discard phase, pagination to last page, W/Esc/Indicator shortcuts
-            Assert.IsTrue(v3.HasWallFontCharacters("牌山预览移花接木第1巡后续巡目>清空选择每列从上往下摸牌，鸣牌后顺序可能改变·×选择下方手牌和青色框内的目标牌"),
+            Assert.IsTrue(v3.HasWallFontCharacters("牌山预览移花接木第1巡后续巡目>放弃换牌每列从上往下摸牌，鸣牌后顺序可能改变·×拖到青框松开即换，或点选两张牌再按「换」"),
                 "Wall font + OS fallback must cover all redesigned wall/swap Chinese characters.");
             Assert.AreEqual("1", v3.transform.Find("V3WallPanel/WallRowBadge_0").GetComponent<TextMeshProUGUI>().text);
             Assert.AreEqual("下家（南）", v3.transform.Find("V3WallPanel/WallRowName_0").GetComponent<TextMeshProUGUI>().text);
@@ -8869,7 +8885,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             while (Time.realtimeSinceStartup < deadline && (presenter.LatestView?.Own?.Cheat?.ArmedCheatKind != PlayerArmedDrawCheatKind.BeamSwap || presenter.InteractionState.Pending != null))
                 yield return null;
             Assert.AreEqual(PlayerArmedDrawCheatKind.BeamSwap, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
-            Assert.AreEqual("已开偷梁", modeBtnLabel.text);
+            Assert.AreEqual("已开启", modeBtnLabel.text);
             // Click WallModeButton again to disarm back to None
             RaycastAndClick(canvas, modeBtn);
             deadline = Time.realtimeSinceStartup + 10f;
@@ -8917,10 +8933,10 @@ namespace Mahjong.Unity.Tests.PlayMode
 
             var confirmBtn = v3.transform.Find("V3WallPanel/WallConfirm").GetComponent<Button>();
             var keepBtn = v3.transform.Find("V3WallPanel/WallKeep").GetComponent<Button>();
-            var clearBtn = v3.transform.Find("V3WallPanel/WallClearSelection").GetComponent<Button>();
+            Assert.IsNull(v3.transform.Find("V3WallPanel/WallClearSelection"));
             Assert.IsFalse(confirmBtn.interactable);
             Assert.IsTrue(keepBtn.interactable);
-            Assert.IsFalse(clearBtn.interactable);
+            Assert.IsFalse(confirmBtn.gameObject.activeSelf);
             // BeamSwap runs in CheatWindow after own draw; project the next live draw assuming no calls
             Assert.AreEqual("1", v3.transform.Find("V3WallPanel/WallRowBadge_0").GetComponent<TextMeshProUGUI>().text);
             Assert.AreEqual("下家（南）", v3.transform.Find("V3WallPanel/WallRowName_0").GetComponent<TextMeshProUGUI>().text);
@@ -8946,13 +8962,15 @@ namespace Mahjong.Unity.Tests.PlayMode
             RaycastAndClick(canvas, targetGo);
             yield return null;
             Assert.IsTrue(confirmBtn.interactable);
-            Assert.IsTrue(clearBtn.interactable);
+            Assert.IsTrue(confirmBtn.gameObject.activeInHierarchy);
 
             // Clear selection and reselect
-            RaycastAndClick(canvas, clearBtn.gameObject);
+            RaycastAndClick(canvas, v3.GetOwnSlotObject(handIndex)!);
+            yield return null;
+            RaycastAndClick(canvas, targetGo);
             yield return null;
             Assert.IsFalse(confirmBtn.interactable);
-            Assert.IsFalse(clearBtn.interactable);
+            Assert.IsFalse(confirmBtn.gameObject.activeSelf);
             RaycastAndClick(canvas, v3.GetOwnSlotObject(handIndex)!);
             yield return null;
             RaycastAndClick(canvas, targetGo);

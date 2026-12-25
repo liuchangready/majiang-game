@@ -1563,7 +1563,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             Assert.IsTrue(presenter.PrivateLedger?.IsVisible ?? false, "Ledger must be visible for authorized player.");
             StringAssert.Contains("500", presenter.PrivateLedger?.BalanceText?.text);
             StringAssert.Contains("落汗", presenter.PrivateLedger?.EntriesText?.text);
-            StringAssert.Contains("偷梁换柱", presenter.PrivateLedger?.EntriesText?.text);
+            StringAssert.Contains("移花接木", presenter.PrivateLedger?.EntriesText?.text);
             Assert.IsFalse(presenter.PrivateLedger?.LocalGameTag?.gameObject.activeSelf ?? true, "LocalGameTag must not be shown when origin is not proven local.");
 
             // Capture Screenshot 04

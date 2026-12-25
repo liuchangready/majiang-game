@@ -186,7 +186,7 @@ namespace Mahjong.Domain.Stacking
     /// 9. 供体保守规则：只从非已提交、非王牌的活牌山槽取供体；本人尚待处理槽绝不可借用，
     ///    其他施术者尚待处理槽仅在换入牌不降低其目标效用时才可借用。
     /// </summary>
-    public static class ShuffleWallSynthesizer
+    public static partial class ShuffleWallSynthesizer
     {
         /// <summary>
         /// Shape a newly created wall from a host-owned random source and return the exact
@@ -562,6 +562,12 @@ namespace Mahjong.Domain.Stacking
                 return ShuffleSynthesisResult.Success(RecordedRandomDraw.Create(recordId, wall), 0, 4, reader.Requests);
             }
 
+            if (config.Balance != null)
+            {
+                ShapeBalanced(wall, dealerSeat, active, config.Balance, config.PlannedDraws, reader);
+                return FinishWall(recordId, wall, n, reader);
+            }
+
             // 同目标桌按目标取覆盖档；存在异目标时全桌改用混合专用档。
             bool mixedTargetTable = CountDistinctTargets(active) > 1;
             var tierBySeat = new Dictionary<int, ShuffleTier>(n);
@@ -752,6 +758,12 @@ namespace Mahjong.Domain.Stacking
                 }
             }
 
+            return FinishWall(recordId, wall, n, reader);
+        }
+
+        private static ShuffleSynthesisResult FinishWall(
+            string recordId, TileId[] wall, int n, IRandomDecisionSource reader)
+        {
             // V5 回放协议：轨迹必须恰好用尽，不足/多余都意味着记录与输入不匹配。
             if (reader.Position != reader.Count)
             {

@@ -837,6 +837,7 @@ namespace Mahjong.Unity.Table
                 _v3TableView.WallSlotClicked -= OnV3WallSlotClicked;
                 _v3TableView.WallToggleRequested -= TryToggleV3Wall;
                 _v3TableView.WallConfirmRequested -= OnV3WallConfirmRequested;
+                _v3TableView.WallTileDropped -= OnV3WallTileDropped;
                 _v3TableView.WallKeepRequested -= OnV3WallKeepRequested;
                 _v3TableView.WallClearSelectionRequested -= OnV3WallClearSelectionRequested;
                 _v3TableView.WallModeRequested -= OnV3WallModeRequested;
@@ -1901,28 +1902,29 @@ namespace Mahjong.Unity.Table
             }
 
             bool activeMeldMotion = _v3TableView?.HasAnonymousKanMotion == true;
-            bool activeSleeveMotion = false;
+            bool activeCheatMotion = false;
             if (_v3TableView != null)
                 for (int i = 0; i < _v3TableView.ActiveMotionCount; i++)
                 {
                     V3MotionPlan track = _v3TableView.GetActiveMotion(i);
                     if (track.MeldGroup >= 0) activeMeldMotion = true;
-                    if (track.Kind == V3MotionKind.SleeveDraw || track.Kind == V3MotionKind.SleeveRinshan) activeSleeveMotion = true;
+                    if (track.Kind == V3MotionKind.SleeveDraw || track.Kind == V3MotionKind.SleeveRinshan ||
+                        track.Kind == V3MotionKind.BeamIn || track.Kind == V3MotionKind.BeamOut) activeCheatMotion = true;
                 }
             bool sameDecision = nextView.Own?.Decision != null && prevView?.Own?.Decision != null &&
                 string.Equals(nextView.Own.Decision.DecisionId, prevView.Own.Decision.DecisionId, StringComparison.Ordinal) &&
                 nextView.Own.Decision.ControlEpoch == prevView.Own.Decision.ControlEpoch;
-            // The confirmed call and its immediately available discard decision can
+            // A confirmed call or exchange and the following discard decision can
             // arrive in separate projections of the same authoritative state. The
-            // latter is not a new game action and must not cancel the call tracks.
+            // latter is not a new game action and must not cancel those tracks.
             bool pendingOwnCall = _v3TableView?.HasPendingOwnCall == true;
-            bool sameStateDecisionArrival = (activeMeldMotion || activeSleeveMotion || pendingOwnCall) && prevView?.Own?.Decision == null && nextView.Own?.Decision != null &&
+            bool sameStateDecisionArrival = (activeMeldMotion || activeCheatMotion || pendingOwnCall) && prevView?.Own?.Decision == null && nextView.Own?.Decision != null &&
                 prevView != null && prevView.Identity.StateVersion == nextView.Identity.StateVersion &&
                 prevView.Identity.EventSeq == nextView.Identity.EventSeq && SameBindingIdentity(prevView.Identity, nextView.Identity) &&
                 string.Equals(prevView.Identity.RoundId, nextView.Identity.RoundId, StringComparison.Ordinal);
             bool decisionPreemptedMotion = _v3TableView?.HasMotionToSettle == true && nextView.Own?.Decision != null &&
                 !((activeMeldMotion || pendingOwnCall) && (sameDecision || sameStateDecisionArrival)) &&
-                !(activeSleeveMotion && prevView != null && prevView.Identity.StateVersion == nextView.Identity.StateVersion &&
+                !(activeCheatMotion && prevView != null && prevView.Identity.StateVersion == nextView.Identity.StateVersion &&
                   prevView.Identity.EventSeq == nextView.Identity.EventSeq && (sameDecision || sameStateDecisionArrival));
             if (_v3TableView?.OpeningActive == true && prevView != null &&
                 (prevView.Identity.StateVersion != nextView.Identity.StateVersion || prevView.Identity.EventSeq != nextView.Identity.EventSeq ||
@@ -2748,16 +2750,6 @@ namespace Mahjong.Unity.Table
             bool beamVisible = _v3BeamActive && CanUseV3Beam(view, _currentBeamOfferId);
             state.HasWallOffer = beamVisible;
             if (beamVisible) state.WallOfferId = currentOffer?.OfferId ?? string.Empty;
-            state.WallSelectedHandFace = -1;
-            state.WallSelectedHandMarked = false;
-            if (beamVisible && _selectedBeamHandTile.HasValue && view.Identity.IsPrivateAuthorized && view.Own != null &&
-                _selectedBeamHandTile.Value != view.Own.DrawnTileId &&
-                view.Own.ClosedTiles.Contains(_selectedBeamHandTile.Value))
-            {
-                state.WallSelectedHandFace = TileFaceMapper.ToV3FaceIndex(_selectedBeamHandTile.Value);
-                state.WallSelectedHandMarked = view.Own.Cheat != null &&
-                    TileTextHelper.IsOwnHandMarked(view.Own.Cheat.TileMark, _selectedBeamHandTile.Value, view.Identity.Seat);
-            }
             ComputeWallModeAction(view, beamVisible, out bool canWallMode, out string wallModeLabel);
             state.WallCanModeAction = canWallMode;
             state.WallModeActionLabel = wallModeLabel;
@@ -3519,12 +3511,12 @@ namespace Mahjong.Unity.Table
                 string beamLabel = beam != null
                     ? "选择替换牌"
                     : riichi
-                        ? "偷梁换柱(立直禁用)"
+                        ? "移花接木(立直禁用)"
                         : armed == PlayerArmedDrawCheatKind.BeamSwap
-                            ? "已开启偷梁换柱(点击取消)"
+                            ? "已开启移花接木(点击取消)"
                             : armed == PlayerArmedDrawCheatKind.SleeveBloom
-                                ? "切换偷梁换柱"
-                                : "开启偷梁换柱";
+                                ? "切换移花接木"
+                                : "开启移花接木";
                 SetLocalCheatButton(_beamSwapButton, visible, beamAvailable, beamLabel);
 
                 if (beam != null && !string.Equals(_currentBeamOfferId, beam.OfferId, StringComparison.Ordinal))
@@ -3565,7 +3557,7 @@ namespace Mahjong.Unity.Table
                 SetLocalCheatButton(_sleeveBloomButton, visible, sleeve != null || canPreselect || canActivateSleeve,
                     sleeve != null ? "选择袖牌" : cheat?.SleeveBloomReservation != null ? "袖里已预留" : _sleeveBeforeDraw ? "取消袖里藏花" : canPreselect ? "待开袖里藏花" : "袖里藏花");
                 SetLocalCheatButton(_beamSwapButton, visible, beam != null || canActivateBeam,
-                    beam != null ? "选择替换牌" : "偷梁换柱");
+                    beam != null ? "选择替换牌" : "移花接木");
             }
 
             if (IsV3TableActive && visible && cheat != null)
@@ -3582,7 +3574,7 @@ namespace Mahjong.Unity.Table
                     swapArmed ? "点击取消" : bloomArmed ? "切换 10 点" : fee;
                 StyleSkill(_tileMarkButton, PlateKind.Mark, "落汗", markHint);
                 StyleSkill(_sleeveBloomButton, PlateKind.Bloom, "袖里藏花", bloomHint, bloomArmed || sleeve != null);
-                StyleSkill(_beamSwapButton, PlateKind.Swap, "偷梁换柱", swapHint, swapArmed || beam != null);
+                StyleSkill(_beamSwapButton, PlateKind.Swap, "移花接木", swapHint, swapArmed || beam != null);
             }
             SetButtonActive(_preparationButton, false);
             if (!canMark && _tileMarkDialog?.activeSelf == true) CloseTileMarkDialog();
@@ -5490,7 +5482,7 @@ namespace Mahjong.Unity.Table
             {
                 if (cheat.BeamSwap != null)
                 {
-                    UpdateStatusText("请先完成当前偷梁换柱选择");
+                    UpdateStatusText("请先完成当前移花接木选择");
                     return;
                 }
 
@@ -5986,7 +5978,7 @@ namespace Mahjong.Unity.Table
                 }
                 else
                 {
-                    UpdateStatusText($"偷梁换柱无法发动: {FormatRejection(outcome.Code)}");
+                    UpdateStatusText($"移花接木无法发动: {FormatRejection(outcome.Code)}");
                 }
                 return;
             }
@@ -5994,7 +5986,7 @@ namespace Mahjong.Unity.Table
             var beam = cheat.BeamSwap;
             if (beam.HasDeadline && (beam.Countdown == null || beam.Countdown.IsExpired(_clientClock.MonotonicMilliseconds)))
             {
-                UpdateStatusText("偷梁换柱已过期");
+                UpdateStatusText("移花接木已过期");
                 CloseBeamSwapDialog();
                 return;
             }
@@ -6126,6 +6118,30 @@ namespace Mahjong.Unity.Table
             }
         }
 
+        private void OnV3WallTileDropped(int slot, uint tileId, V3WallSlot target)
+        {
+            bool samePress = _armedV3BeamSwapOpen && _armedV3SlotIndex == slot && _armedV3SlotTileId == tileId;
+            ClearArmedV3Slot();
+            ResetLiteDoubleClick();
+            if (!samePress || !_v3BeamActive || _v3TableView?.IsWallInteractive != true ||
+                !CanUseV3Beam(_latestView, _currentBeamOfferId) || _latestView?.Own?.LocalWallPositions == null ||
+                !TryResolveV3SlotTileId(slot, out uint currentId) || currentId != tileId) return;
+
+            var own = _latestView.Own;
+            var beam = own.Cheat!.BeamSwap!;
+            if (own.DrawnTileId == tileId || beam.DrawnTileId == tileId || !beam.SelectableHandTileIds.Contains(tileId)) return;
+            foreach (var candidate in beam.Candidates)
+            {
+                if ((int)candidate.SlotKind != target.Kind || candidate.SlotIndex != (uint)target.Index ||
+                    candidate.CandidateId != target.CandidateId || candidate.TileId != target.CandidateTileId ||
+                    !PlayerTableV3Mapper.IsBeamCandidateSelectable(own, _latestView.Board, candidate)) continue;
+                _selectedBeamHandTile = tileId;
+                _selectedBeamCandidate = candidate;
+                ConfirmBeamSwap(null);
+                return;
+            }
+        }
+
         private void OnV3WallSlotClicked(int kind, int index, string candidateId)
         {
             if (!_v3BeamActive || !CanUseV3Beam(_latestView, _currentBeamOfferId) || !ConsumeInputLifecycle(null)) return;
@@ -6162,8 +6178,7 @@ namespace Mahjong.Unity.Table
         private void OnV3WallClearSelectionRequested()
         {
             if (!IsV3TableActive || !_v3BeamActive || _v3TableView?.IsWallInteractive != true || _latestView == null) return;
-            GameObject? clearGo = _v3TableView.transform.Find("V3WallPanel/WallClearSelection")?.gameObject;
-            if (!CanUseV3Beam(_latestView, _currentBeamOfferId) || !ConsumeInputLifecycle(clearGo)) return;
+            if (!CanUseV3Beam(_latestView, _currentBeamOfferId)) return;
             if (!_selectedBeamHandTile.HasValue && _selectedBeamCandidate == null) return;
             _selectedBeamHandTile = null;
             _selectedBeamCandidate = null;
@@ -6212,7 +6227,7 @@ namespace Mahjong.Unity.Table
                 if (cheat.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap)
                 {
                     canAct = true;
-                    label = "已开偷梁";
+                    label = "已开启";
                     return;
                 }
                 if (cheat.CheatPoints >= 10)
@@ -6304,16 +6319,12 @@ namespace Mahjong.Unity.Table
 
         private void UpdateBeamSwapStatus()
         {
-            string handText = _selectedBeamHandTile.HasValue ? TileTextHelper.FormatTile(_selectedBeamHandTile.Value) : "未选";
-            string targetText = _selectedBeamCandidate != null
-                ? TileTextHelper.FormatBeamSwapSlotKind(_selectedBeamCandidate.SlotKind, _selectedBeamCandidate.SlotIndex) : "未选";
             var offer = _latestView?.Own?.Cheat?.BeamSwap;
             bool usable = _v3BeamActive && CanUseV3Beam(_latestView, _currentBeamOfferId);
             long seconds = offer?.Countdown != null ? (offer.Countdown.RemainingMilliseconds(_clientClock.MonotonicMilliseconds) + 999) / 1000 : 0;
             string timeText = offer?.HasDeadline == true ? $"剩余 {seconds} 秒" : "不限时";
-            string locationText = _latestView?.Own?.LocalWallPositions == null ? "定位同步中；可保持原状" : $"来源 {handText}\n目标 {targetText}";
             _v3TableView?.SetWallOfferStatus(usable,
-                $"{locationText}\n已扣 10 点 · 余额 {_latestView?.Own?.Cheat?.CheatPoints ?? 0} · {timeText}",
+                $"移花接木 · 已扣 10 点 · 余额 {_latestView?.Own?.Cheat?.CheatPoints ?? 0} · {timeText}",
                 usable && _selectedBeamHandTile.HasValue && _latestView != null &&
                     PlayerTableV3Mapper.IsBeamCandidateSelectable(_latestView.Own, _latestView.Board, _selectedBeamCandidate), usable);
             if (_beamSwapStatusText != null)
@@ -6351,7 +6362,7 @@ namespace Mahjong.Unity.Table
                 CloseBeamSwapDialog();
                 _selectedBeamHandTile = null;
                 _selectedBeamCandidate = null;
-                UpdateStatusText("偷梁换柱已过期");
+                UpdateStatusText("移花接木已过期");
                 return;
             }
 
@@ -6361,7 +6372,7 @@ namespace Mahjong.Unity.Table
             var selectOutcome = _interactionState.SelectBeamSwap(BeamSwapChoice.Swap, _selectedBeamHandTile.Value, _selectedBeamCandidate);
             if (!selectOutcome.Accepted)
             {
-                UpdateStatusText($"偷梁换柱选择失败: {FormatRejection(selectOutcome.Code)}");
+                UpdateStatusText($"移花接木选择失败: {FormatRejection(selectOutcome.Code)}");
                 return;
             }
 
@@ -6419,7 +6430,7 @@ namespace Mahjong.Unity.Table
             }
             else
             {
-                UpdateStatusText($"偷梁换柱无法提交: {FormatRejection(outcome.Code)}");
+                UpdateStatusText($"移花接木无法提交: {FormatRejection(outcome.Code)}");
             }
         }
 
@@ -6441,7 +6452,7 @@ namespace Mahjong.Unity.Table
                 CloseBeamSwapDialog();
                 _selectedBeamHandTile = null;
                 _selectedBeamCandidate = null;
-                UpdateStatusText("偷梁换柱已过期");
+                UpdateStatusText("移花接木已过期");
                 return;
             }
 
@@ -6463,7 +6474,7 @@ namespace Mahjong.Unity.Table
             }
             else
             {
-                UpdateStatusText($"偷梁换柱无法提交: {FormatRejection(outcome.Code)}");
+                UpdateStatusText($"移花接木无法提交: {FormatRejection(outcome.Code)}");
             }
         }
 
@@ -6911,7 +6922,7 @@ namespace Mahjong.Unity.Table
                 TableAnimationKind.Dora => "翻开宝牌指示牌",
                 TableAnimationKind.CheatPoints => "出千点变动",
                 TableAnimationKind.SleeveBloomResolved => "袖里藏花调换",
-                TableAnimationKind.BeamSwapResolved => "偷梁换柱完成",
+                TableAnimationKind.BeamSwapResolved => "移花接木完成",
                 TableAnimationKind.Deal => "发牌",
                 TableAnimationKind.Settlement => "局末结算",
                 TableAnimationKind.RoundEnd => "单局结束",
@@ -6930,8 +6941,8 @@ namespace Mahjong.Unity.Table
                 CommandKind.SubmitSleeveBloomChoice => "袖牌调换",
                 CommandKind.SubmitSleeveBloomOffTurn => "鸣牌发动袖里藏花",
                 CommandKind.SubmitSleeveBloomOffTurnChoice => "鸣牌袖牌调换",
-                CommandKind.SubmitBeamSwap => "发动偷梁换柱",
-                CommandKind.SubmitBeamSwapChoice => "偷梁换柱调换",
+                CommandKind.SubmitBeamSwap => "发动移花接木",
+                CommandKind.SubmitBeamSwapChoice => "移花接木调换",
                 CommandKind.ArmDrawCheat => "开启千术",
                 CommandKind.SubmitShufflePlan => "码牌准备计划",
                 CommandKind.NextRound => "进入下一局",
@@ -6991,7 +7002,7 @@ namespace Mahjong.Unity.Table
             {
                 "FREE_SKIP_NO_CANDIDATE" => "当前摸牌无合法候选，待发千术已免费解除",
                 "FREE_SKIP_INSUFFICIENT_FUNDS" => "千术点数不足10点，待发千术已免费解除",
-                "FREE_SKIP_RIICHI_LOCKED" => "立直后偷梁换柱待发状态已免费解除",
+                "FREE_SKIP_RIICHI_LOCKED" => "立直后移花接木待发状态已免费解除",
                 "FREE_SKIP_NOT_EXECUTED" => "未触发实际取牌，待发千术已免费解除",
                 "CANCELLED_ON_FOUR_KANS" => "四杠散了流局，待发千术已解除且未扣费",
                 "CANCELLED_ON_TAKEOVER" => "托管切换，已自动取消未触发的千术",
@@ -7263,6 +7274,7 @@ namespace Mahjong.Unity.Table
                 _v3TableView.WallSlotClicked += OnV3WallSlotClicked;
                 _v3TableView.WallToggleRequested += TryToggleV3Wall;
                 _v3TableView.WallConfirmRequested += OnV3WallConfirmRequested;
+                _v3TableView.WallTileDropped += OnV3WallTileDropped;
                 _v3TableView.WallKeepRequested += OnV3WallKeepRequested;
                 _v3TableView.WallClearSelectionRequested += OnV3WallClearSelectionRequested;
                 _v3TableView.WallModeRequested += OnV3WallModeRequested;
@@ -7569,7 +7581,7 @@ namespace Mahjong.Unity.Table
             }
             if (cheat.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap)
             {
-                return $"{basePart} 已开偷梁";
+                return $"{basePart} 已开启";
             }
             return basePart;
         }

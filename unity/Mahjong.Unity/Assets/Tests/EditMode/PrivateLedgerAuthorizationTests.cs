@@ -106,7 +106,7 @@ namespace Mahjong.Unity.Tests.EditMode
             Assert.AreEqual(2, ledger.Entries.Count);
             Assert.IsFalse(ledger.IsLocal, "ISessionView supplies no origin; must not invent local.");
             Assert.AreEqual("落汗", ledger.Entries[0].ReasonDisplay);
-            Assert.AreEqual("偷梁换柱", ledger.Entries[1].ReasonDisplay);
+            Assert.AreEqual("移花接木", ledger.Entries[1].ReasonDisplay);
         }
 
         [Test]

@@ -130,14 +130,12 @@ namespace Mahjong.LocalHost
             }
 
             RecordedRandomDraw wall = RecordedRandomDraw.Create(roundId + "-wall", order);
-            IReadOnlyList<SeatShufflePlan>? openingPlans = null;
             var resolution = ResolveOpening(options, roundId, allowTargets: true);
-            openingPlans = resolution.EffectivePlans;
             if (resolution.EffectiveCasterCount > 0)
             {
                 ShuffleSynthesisResult shaped = ShuffleWallSynthesizer.ShapeAndRecord(
                     roundId + "-opening-shuffle", order, _environment.ResolveDouble, dealerSeat,
-                    openingPlans, new ShuffleConfig(enabled: true, seeThroughEnabled: true));
+                    resolution.EffectivePlans, ShuffleConfig.ForBalancedRound(seeThroughEnabled: true));
                 if (!shaped.IsSuccess || shaped.Wall == null)
                     throw new LocalTableException(LocalTableErrorKind.Unavailable,
                         "Opening shuffle failed: " + shaped.Error?.Code);
