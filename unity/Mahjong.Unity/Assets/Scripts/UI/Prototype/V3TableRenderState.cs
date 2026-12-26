@@ -115,6 +115,23 @@ namespace Mahjong.Unity.UI.Prototype
             new V3PublicSeat(), new V3PublicSeat(), new V3PublicSeat(), new V3PublicSeat()
         };
 
+        // Display order only. OPPONENT_HAND authorizes the holder and entity, never a concealed index.
+        public void CollectOpponentMarks(int screenSeat, List<uint> destination)
+        {
+            destination.Clear();
+            if (!HasBoardData || !IsPrivateAuthorized || screenSeat < 1 || screenSeat > 3) return;
+            V3PublicSeat seat = Public[screenSeat];
+            if (seat.Count <= 0) return;
+            foreach (uint id in seat.KnownHandTileIds)
+            {
+                if (id < 136 && AuthorizedMarkedIds.Contains(id) && !destination.Contains(id))
+                    destination.Add(id);
+            }
+            // Entity numbers group the four copies of each tile kind, including red fives.
+            if (destination.Count > 1) destination.Sort();
+            if (destination.Count > seat.Count) destination.RemoveRange(seat.Count, destination.Count - seat.Count);
+        }
+
         public readonly List<int> Hand = new List<int>();
         // Physical identities are private and follow the displayed hand order.
         public readonly List<uint> HandTileIds = new List<uint>();

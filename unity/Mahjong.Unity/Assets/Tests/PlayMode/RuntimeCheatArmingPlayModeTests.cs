@@ -62,7 +62,8 @@ namespace Mahjong.Unity.Tests.PlayMode
                 PlayerCheatState cheat = initial!.Own!.Cheat!;
                 Assert.AreEqual(PlayerCheatLifecycleMode.RuntimeArming, cheat.LifecycleMode);
                 Assert.AreEqual(PlayerArmedDrawCheatKind.None, cheat.ArmedCheatKind);
-                Assert.AreEqual(120, cheat.CheatPoints);
+                int initial = length == MatchLength.Tonpuusen ? 50 : 100;
+                Assert.AreEqual(initial, cheat.CheatPoints);
                 Assert.IsNull(cheat.ImmediateSleeveBloom, "Dealer initial hand must not trigger armed cheat.");
                 Assert.IsNull(cheat.BeamSwap, "Dealer initial hand must not trigger beam swap.");
                 Assert.IsNotNull(initial.Own.Decision!.Countdown, "4s+20s turn countdown must be active.");
@@ -81,21 +82,21 @@ namespace Mahjong.Unity.Tests.PlayMode
                 ClickButton(presenter, "SleeveBloomButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.SleeveBloom && presenter.InteractionState.Pending == null, 15f, "arm-sleeve");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.SleeveBloom, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
-                Assert.AreEqual(120, presenter.LatestView.Own.Cheat.CheatPoints, "Arming must be free before draw.");
+                Assert.AreEqual(initial, presenter.LatestView.Own.Cheat.CheatPoints, "Arming must be free before draw.");
                 AssertFreeArm();
 
                 // Free switch to BeamSwap
                 ClickButton(presenter, "BeamSwapButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.BeamSwap && presenter.InteractionState.Pending == null, 15f, "switch-beam");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.BeamSwap, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
-                Assert.AreEqual(120, presenter.LatestView.Own.Cheat.CheatPoints, "Switching arming must be free.");
+                Assert.AreEqual(initial, presenter.LatestView.Own.Cheat.CheatPoints, "Switching arming must be free.");
                 AssertFreeArm();
 
                 // Free cancel by clicking BeamSwap again
                 ClickButton(presenter, "BeamSwapButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.None && presenter.InteractionState.Pending == null, 15f, "cancel-beam");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.None, presenter.LatestView!.Own!.Cheat!.ArmedCheatKind);
-                Assert.AreEqual(120, presenter.LatestView.Own.Cheat.CheatPoints, "Cancelling arming must be free.");
+                Assert.AreEqual(initial, presenter.LatestView.Own.Cheat.CheatPoints, "Cancelling arming must be free.");
                 AssertFreeArm();
 
                 yield return CleanupActive();
@@ -117,7 +118,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             // Arm SleeveBloom while dealer turn decision is open (for next draw)
             ClickButton(presenter!, "SleeveBloomButton");
             yield return WaitView(presenter!, v => v.Own?.Cheat?.ArmedCheatKind == PlayerArmedDrawCheatKind.SleeveBloom && presenter.InteractionState.Pending == null, 15f, "t2-arm-sleeve");
-            Assert.AreEqual(120, presenter!.LatestView!.Own!.Cheat!.CheatPoints);
+            Assert.AreEqual(50, presenter!.LatestView!.Own!.Cheat!.CheatPoints);
 
             // Discard dealer tile: select DrawnTile (or HandTile_0) and submit Discard
             if (presenter.LatestView.Own.DrawnTileId.HasValue)
@@ -178,7 +179,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             if (afterDraw.Board.Phase != PlayerGamePhase.RoundEnd)
             {
                 Assert.IsNotNull(afterDraw.Own?.Cheat?.ImmediateSleeveBloom, "Armed SleeveBloom must trigger on confirmed draw.");
-                Assert.AreEqual(110, afterDraw.Own!.Cheat!.CheatPoints, "Triggering must atomically deduct 10 points.");
+                Assert.AreEqual(40, afterDraw.Own!.Cheat!.CheatPoints, "Triggering must atomically deduct 10 points.");
                 Assert.AreEqual(PlayerArmedDrawCheatKind.None, afterDraw.Own.Cheat.ArmedCheatKind);
 
                 // Open SleeveBloom dialog and manually choose First (keep)
@@ -187,7 +188,7 @@ namespace Mahjong.Unity.Tests.PlayMode
                 ClickButton(presenter, "SleeveStoreButton");
                 yield return WaitView(presenter, v => v.Own?.Cheat?.ImmediateSleeveBloom == null && presenter.InteractionState.Pending == null, 15f, "t2-resolve-sleeve");
                 Assert.IsNull(presenter.LatestView!.Own!.Cheat!.ImmediateSleeveBloom);
-                Assert.AreEqual(110, presenter.LatestView.Own.Cheat.CheatPoints, "Resolving offer must not charge again.");
+                Assert.AreEqual(40, presenter.LatestView.Own.Cheat.CheatPoints, "Resolving offer must not charge again.");
             }
         }
 

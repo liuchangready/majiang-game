@@ -7,7 +7,9 @@ using System.Threading.Tasks;
 using Mahjong.Client;
 using Mahjong.Contracts;
 using Mahjong.Domain;
+using Mahjong.Domain.Cheat;
 using Mahjong.Domain.Rules;
+using Mahjong.TableRuntime;
 using Xunit;
 using DecisionView = Mahjong.Contracts.Wire.DecisionView;
 using LegalActionView = Mahjong.Contracts.Wire.LegalActionView;
@@ -20,7 +22,114 @@ namespace Mahjong.LocalHost.Tests
     public sealed class LocalMatchTests
     {
         [Fact]
-        public async Task TwoRoundsAdvanceTheMatchAndSurviveCoordinatorRestart()
+        public async Task SeatCharactersArePersistedAndRestoredWithoutReassignment()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            var characters = new SeatCharacters(new[] { PlayerCharacterIds.Octopus, PlayerCharacterIds.Snail,
+                PlayerCharacterIds.Skunk, PlayerCharacterIds.Owl });
+            var options = new LocalMatchHostOptions
+            {
+                SaveDirectory = Path.Combine(harness.Root, "seat-characters"),
+                MatchId = "characters", Environment = harness.Options.Environment,
+                SeatCharacters = characters
+            };
+
+            ulong skunkSeed;
+            await using (var first = await LocalMatchCoordinator.OpenAsync(options, ct))
+            {
+                LocalMatchRound round = await first.OpenRoundAsync(ct);
+                await ConnectAsync(round, ct);
+                CheatState cheat = await ReadCheatAsync(round, ct);
+                Assert.Equal(characters, cheat.SeatCharacters);
+                Assert.Equal(2, cheat.TileMarks.SnailSeatMask);
+                Assert.Equal(4, cheat.TileMarks.SkunkSeatMask);
+                Assert.Equal(8, cheat.TileMarks.OwlSeatMask);
+                skunkSeed = cheat.TileMarks.SkunkSeed;
+            }
+
+            options.SeatCharacters = null;
+            await using (var restored = await LocalMatchCoordinator.OpenAsync(options, ct))
+            {
+                Assert.Equal(characters, restored.SeatCharacters);
+                Assert.Throws<ArgumentException>(() => restored.ConfigureNextRound(PlayerCharacterIds.Player, false, null));
+                LocalMatchRound round = await restored.OpenRoundAsync(ct);
+                await ConnectAsync(round, ct);
+                CheatState cheat = await ReadCheatAsync(round, ct);
+                Assert.Equal(characters, cheat.SeatCharacters);
+                Assert.Equal(skunkSeed, cheat.TileMarks.SkunkSeed);
+            }
+
+            options.SeatCharacters = new SeatCharacters(new[] { PlayerCharacterIds.Player, PlayerCharacterIds.Snail,
+                PlayerCharacterIds.Skunk, PlayerCharacterIds.Owl });
+            LocalTableException error = await Assert.ThrowsAsync<LocalTableException>(async () =>
+                await LocalMatchCoordinator.OpenAsync(options, ct));
+            Assert.Equal(LocalTableErrorKind.InvalidOptions, error.ErrorKind);
+        }
+
+        private static Task ConnectAsync(LocalMatchRound round, CancellationToken ct) =>
+            round.Channel.OpenAsync(new TableChannelConnectRequest(round.Ticket, "characters-test", null), ct);
+
+        private static async Task<CheatState> ReadCheatAsync(LocalMatchRound round, CancellationToken ct)
+        {
+            var channel = (LocalTableChannel)round.Channel;
+            LocalTableRecoveryCapture capture = await channel.RuntimeForMatch!.CaptureRecoveryAsync(ct);
+            return TableCheatLedgerCheckpointCodec.Decode(capture.CheatStatePayload).RestoreCheatState();
+        }
+
+        [Fact]
+        public async Task RecoveredRoundRejectsDifferentPersistedMatchCharacters()
+        {
+            await using var harness = new P41Harness();
+            CancellationToken ct = TestContext.Current.CancellationToken;
+            var options = new LocalMatchHostOptions
+            {
+                SaveDirectory = Path.Combine(harness.Root, "character-conflict"), MatchId = "conflict",
+                Environment = harness.Options.Environment,
+                SeatCharacters = new SeatCharacters(new[] { "player", "octopus", "player", "player" })
+            };
+            await using (var first = await LocalMatchCoordinator.OpenAsync(options, ct))
+            {
+                LocalMatchRound round = await first.OpenRoundAsync(ct);
+                await ConnectAsync(round, ct);
+            }
+
+            string path = Path.Combine(options.SaveDirectory, options.MatchId + ".match");
+            var replacement = LocalMatchState.Create(options.MatchId,
+                new SeatCharacters(new[] { "player", "player", "octopus", "player" }));
+            LocalMatchStateCodec.Save(path, replacement, 1);
+            options.SeatCharacters = null;
+            await using var restored = await LocalMatchCoordinator.OpenAsync(options, ct);
+            LocalMatchRound recoveredRound = await restored.OpenRoundAsync(ct);
+            LocalTableException error = await Assert.ThrowsAsync<LocalTableException>(() => ConnectAsync(recoveredRound, ct));
+            Assert.Equal(LocalTableErrorKind.CorruptState, error.ErrorKind);
+        }
+
+        [Fact]
+        public void MatchCodecRejectsCharactersThatConflictWithCarriedMarks()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "characters-marks-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            try
+            {
+                string path = Path.Combine(root, "m.match");
+                var state = LocalMatchState.Create("m");
+                state.Restore("m", 1, 2, "m-r2", "m-r2", 0, 1, 0, 0, 0,
+                    new long[] { 25_000, 25_000, 25_000, 25_000 }, Array.Empty<long>(), false,
+                    string.Empty, new List<RankingEntry>(), new List<LocalMatchRoundRecord>(),
+                    new TileMarkState(snailSeatMask: 2),
+                    new SeatCharacters(new[] { "player", "player", "snail", "player" }));
+                LocalMatchStateCodec.Save(path, state, 0);
+                LocalTableException error = Assert.Throws<LocalTableException>(() => LocalMatchStateCodec.Load(path));
+                Assert.Equal(LocalTableErrorKind.CorruptState, error.ErrorKind);
+            }
+            finally { Directory.Delete(root, true); }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task TwoRoundsAdvanceTheMatchAndSurviveCoordinatorRestart(bool explicitCharacters)
         {
             await using var harness = new P41Harness();
             CancellationToken ct = TestContext.Current.CancellationToken;
@@ -38,6 +147,9 @@ namespace Mahjong.LocalHost.Tests
                     allowWestExtension: false),
                 DeclareAgariYameAtFinalRound = true
             };
+            if (explicitCharacters)
+                options.SeatCharacters = new SeatCharacters(new[] { PlayerCharacterIds.Player, PlayerCharacterIds.Octopus,
+                    PlayerCharacterIds.Snail, PlayerCharacterIds.Skunk });
 
             LocalMatchCoordinator match = await LocalMatchCoordinator.OpenAsync(options, ct);
             int firstOrdinal;
@@ -46,9 +158,18 @@ namespace Mahjong.LocalHost.Tests
             try
             {
                 LocalMatchRound round1 = await match.OpenRoundAsync(ct);
+                ulong skunkSeed = 0;
                 firstOrdinal = round1.Ordinal;
                 firstRound = round1.RoundId;
-                (TableSession session1, PlayerSnapshot final1) = await PlayRoundAsync(round1, ct);
+                (TableSession session1, PlayerSnapshot final1) = await PlayRoundAsync(round1, ct, async (_, token) =>
+                {
+                    if (explicitCharacters)
+                    {
+                        CheatState cheat = await ReadCheatAsync(round1, token);
+                        Assert.Equal(options.SeatCharacters, cheat.SeatCharacters);
+                        skunkSeed = cheat.TileMarks.SkunkSeed;
+                    }
+                });
                 firstScoresSum = final1.PublicView.Session.FinalScores.Sum(v => v.Score);
                 LocalMatchSnapshot after1 = await match.CompleteRoundAsync(ct);
                 await session1.CloseAsync("TEST_DONE", CancellationToken.None);
@@ -58,7 +179,15 @@ namespace Mahjong.LocalHost.Tests
 
                 LocalMatchRound round2 = await match.OpenRoundAsync(ct);
                 Assert.Equal(after1.RoundId, round2.RoundId);
-                (TableSession session2, PlayerSnapshot final2) = await PlayRoundAsync(round2, ct);
+                (TableSession session2, PlayerSnapshot final2) = await PlayRoundAsync(round2, ct, async (_, token) =>
+                {
+                    if (explicitCharacters)
+                    {
+                        CheatState cheat = await ReadCheatAsync(round2, token);
+                        Assert.Equal(options.SeatCharacters, cheat.SeatCharacters);
+                        Assert.Equal(skunkSeed, cheat.TileMarks.SkunkSeed);
+                    }
+                });
                 LocalMatchSnapshot after2 = await match.CompleteRoundAsync(ct);
                 await session2.CloseAsync("TEST_DONE", CancellationToken.None);
                 Assert.Equal(2, after2.Records.Count);
@@ -75,6 +204,7 @@ namespace Mahjong.LocalHost.Tests
             LocalMatchCoordinator restored = await LocalMatchCoordinator.OpenAsync(options, ct);
             try
             {
+                Assert.Equal(options.SeatCharacters, restored.SeatCharacters);
                 Assert.Equal(2, restored.Snapshot.Records.Count);
                 Assert.Equal(firstRound, restored.Snapshot.Records[0].RoundId);
                 Assert.True(restored.Snapshot.Finished);

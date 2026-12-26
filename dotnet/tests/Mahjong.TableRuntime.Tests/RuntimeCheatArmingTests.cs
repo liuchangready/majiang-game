@@ -22,7 +22,8 @@ namespace Mahjong.TableRuntime.Tests
             bool aiSeat1 = false,
             bool confirmSeat0 = false,
             bool automaticFourKans = true,
-            RoundStateMachine? initialRound = null)
+            RoundStateMachine? initialRound = null,
+            SeatCharacters? characters = null)
         {
             var clock = new ManualTableClock { Now = 1_000L };
             var commitPort = new RecordingCommitPort();
@@ -43,6 +44,7 @@ namespace Mahjong.TableRuntime.Tests
             CheatState cheat = V32Fixtures.WithRegisteredRound(
                 CheatState.Initialize(eco, characterId, CheatLifecycleMode.RuntimeArming),
                 round.RoundId);
+            if (characters != null) cheat = cheat.WithSeatCharacters(characters);
             var options = new TableActorOptions
             {
                 RoomId = "room-1",
@@ -60,6 +62,38 @@ namespace Mahjong.TableRuntime.Tests
             };
             var actor = new TableActor(options, round, commitPort, clock, sink);
             return new ActorHarness(actor, clock, commitPort, sink, round);
+        }
+
+        [Fact]
+        public async Task ComputerOctopusCanSubmitItsThirdCandidateThroughTheActor()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var seats = new SeatCharacters(new[] { "player", "octopus", "player", "player" });
+            for (int i = 0; i < 200; i++)
+            {
+                string rid = "computer-octopus-" + i;
+                await using ActorHarness h = CreateRuntimeHarness(rid, aiSeat1: true, characters: seats);
+                var arm = ArmEnvelope(rid, 1, ArmedDrawCheatKind.SleeveBloom, 0UL, "arm-sb", 0L, 1);
+                Assert.Equal(TableOperationStatus.Accepted, (await h.Actor.SubmitCheatAsync(arm, token)).Status);
+                TileId tile = h.InitialRound.Tiles.DrawnTile!.Value.Tile;
+                var discard = new LegalActionOption(LegalActionKind.Discard, 0, tile, "d0", new[] { tile });
+                var decision = new PendingDecision(new DecisionKey(rid, 0, "d0"), 0L, new[] { discard }, tile);
+                Assert.Equal(TableOperationStatus.Configured, (await h.OpenDecisionAsync(decision)).Status);
+                Assert.Equal(TableOperationStatus.Accepted, (await h.SubmitAsync(P31Fixtures.Command(
+                    RoundCommand.Discard(rid, 0, tile), 1, "discard", new DecisionId("d0")))).Status);
+
+                var offer = GetCheat(h.Actor).SleeveBloom.ImmediateOffer!;
+                var capture = await h.Actor.CaptureAiCheatOpportunityAsync(1, cancellationToken: token);
+                var plan = capture.Opportunity!.PlanFor("sleeve-third");
+                Assert.Equal(offer.ThirdTile.HasValue, plan != null);
+                if (plan == null) continue;
+                var result = await h.Actor.SubmitAiCheatAsync(plan, cancellationToken: token);
+                Assert.Equal(TableOperationStatus.Accepted, result.Status);
+                Assert.Equal(offer.ThirdTile, h.Actor.GetRoundStateForHost().Tiles.DrawnTile!.Value.Tile);
+                Assert.Null(GetCheat(h.Actor).SleeveBloom.ImmediateOffer);
+                return;
+            }
+            Assert.Fail("Expected a deterministic third candidate for a computer seat.");
         }
 
         private static CheatState GetCheat(TableActor actor) =>

@@ -7189,7 +7189,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             public Task<LocalGameStartResult> StartLocalGameAsync() =>
                 Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode));
             public bool TryOpenLocalMatchSettlement(string roundId) => false;
-            public Task<LocalGameStartResult> StartPreparedLocalMatchAsync(Mahjong.Domain.MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation) =>
+            public Task<LocalGameStartResult> StartPreparedLocalMatchAsync(Mahjong.Domain.MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation, Mahjong.Domain.Cheat.SeatCharacters? characters = null) =>
                 Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode));
             public Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(ILocalLiteOpeningPreparation preparation) =>
                 Task.FromResult(LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode));

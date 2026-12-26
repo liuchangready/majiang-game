@@ -252,7 +252,18 @@ namespace Mahjong.LocalHost.Tests
         }
 
         [Fact]
-        public async Task MatchRoundAppliesOpeningChoiceAndKeepsTileConservation()
+        public void SinglePlayerBudgetRejectsUnknownLength()
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                Mahjong.Domain.Cheat.CheatEconomyConfig.SinglePlayerInitialPoints((MatchLength)255));
+        }
+
+        [Theory]
+        [InlineData(MatchLength.Tonpuusen, false, 120)]
+        [InlineData(MatchLength.Tonpuusen, true, 50)]
+        [InlineData(MatchLength.Hanchan, true, 100)]
+        public async Task MatchRoundAppliesOpeningChoiceAndKeepsTileConservation(
+            MatchLength length, bool singlePlayer, int startingPoints)
         {
             await using var harness = new P41Harness();
             CancellationToken ct = TestContext.Current.CancellationToken;
@@ -263,7 +274,8 @@ namespace Mahjong.LocalHost.Tests
                 MatchId = "product-opening",
                 OwnerInstanceId = "product-opening-owner",
                 Environment = harness.Options.Environment,
-                Rules = new MatchRuleConfig(MatchLength.Tonpuusen),
+                Rules = new MatchRuleConfig(length),
+                UseSinglePlayerBudget = singlePlayer,
                 RoundAiFactory = () =>
                 {
                     roundAiCreated++;
@@ -303,7 +315,8 @@ namespace Mahjong.LocalHost.Tests
                 ConservationReport conservation = TilePositionMap.Validate(state.Tiles);
                 Assert.True(conservation.IsValid);
                 Assert.Equal(136, conservation.AssignedCount);
-                Assert.Equal(90, runtime.ActorForTest.GetCheatLedgerForHost().Balances[0]);
+                int[] expected = { startingPoints - 30, startingPoints, startingPoints, startingPoints };
+                Assert.Equal(expected, runtime.ActorForTest.GetCheatLedgerForHost().Balances);
                 Assert.Throws<InvalidOperationException>(() =>
                     match.ConfigureNextRound("player", false, null));
                 await session.CloseAsync("TEST_DONE", CancellationToken.None);
@@ -314,6 +327,7 @@ namespace Mahjong.LocalHost.Tests
                     new TableChannelConnectRequest(recovered.Ticket, "product-opening-recovered", null), ct);
                 LocalTableRuntime recoveredRuntime = ((LocalTableChannel)recovered.Channel).RuntimeForMatch!;
                 Assert.True(recoveredRuntime.StoreForTest.UsesFourSecondTurns);
+                Assert.Equal(expected, recoveredRuntime.ActorForTest.GetCheatLedgerForHost().Balances);
             }
             finally
             {

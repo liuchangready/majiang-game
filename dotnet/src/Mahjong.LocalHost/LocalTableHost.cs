@@ -67,6 +67,9 @@ namespace Mahjong.LocalHost
 
         public string PlayerCharacterId { get; set; } = PlayerCharacterIds.Player;
 
+        /// <summary>Optional explicit four-seat character assignment.</summary>
+        public SeatCharacters? SeatCharacters { get; set; }
+
         public bool ConfirmSeatZeroDraw { get; set; }
 
         /// <summary>
@@ -109,6 +112,8 @@ namespace Mahjong.LocalHost
         public bool AllowSpectators { get; set; } = true;
 
         public System.Func<string, System.Collections.Generic.IReadOnlyCollection<int>>? ConfirmedSeeThroughSeats { get; set; }
+        internal CheatEconomyConfig CheatEconomy { get; set; } = LocalSnapshotFacts.CheatEconomy;
+
         internal Mahjong.Domain.Cheat.CheatState? MatchCheatState { get; set; }
 
         /// <summary>Optional pre-built initial round (match coordination).</summary>
@@ -203,7 +208,7 @@ namespace Mahjong.LocalHost
                 for (int seat = 0; seat < 4; seat++)
                 {
                     ShuffleSelection? selection = OpeningSelections[seat];
-                    if (selection != null && selection.Cost() > LocalSnapshotFacts.CheatEconomy.InitialPoints)
+                    if (selection != null && selection.Cost() > CheatEconomy.InitialPoints)
                         throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
                             "Opening selection exceeds the initial cheat balance.");
                 }

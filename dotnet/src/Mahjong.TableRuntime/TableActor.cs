@@ -379,6 +379,10 @@ namespace Mahjong.TableRuntime
 
         public CheatLifecycleMode CheatLifecycleMode => _cheat?.LifecycleMode ?? CheatLifecycleMode.Legacy;
 
+        /// <summary>Host consistency check before starting a recovered room's driver.</summary>
+        public bool HasSeatCharacters(SeatCharacters expected) =>
+            expected != null && expected.Equals(_cheat?.SeatCharacters);
+
         public bool HasActiveCheatOffer(int seat)
         {
             CheckSeat(seat);

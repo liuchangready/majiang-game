@@ -189,6 +189,12 @@ namespace Mahjong.LocalHost
                             LocalTableErrorKind.CorruptState,
                             "Cold recovery failed: " + recovered.ReasonCode + " " + recovered.Detail);
                     }
+                    if (options.SeatCharacters != null && !actor.HasSeatCharacters(options.SeatCharacters))
+                    {
+                        await actor.DisposeAsync().ConfigureAwait(false);
+                        throw new LocalTableException(LocalTableErrorKind.CorruptState,
+                            "The recovered round characters differ from the match assignment.");
+                    }
                 }
                 else
                 {
@@ -424,7 +430,7 @@ namespace Mahjong.LocalHost
                 InitialTimingVersion = checkpoint.TimingVersion,
                 InitialControllers = controllers,
                 DecisionClockConfig = LocalSnapshotFacts.ConfigureDecisionClock(store.UsesFourSecondTurns),
-                CheatEconomy = LocalSnapshotFacts.CheatEconomy,
+                CheatEconomy = options.CheatEconomy,
                 SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
                 InitialCheatState = initialCheat,
                 AiOpeningDealerDraw = options.Ai.Local1300RunnerFactory == null ? null :

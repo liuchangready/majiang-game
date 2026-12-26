@@ -343,7 +343,7 @@ namespace Mahjong.Unity.App
         {
             if (!_composition.Config.localLiteMode || _startInFlight != 0 || _isTransitioning)
                 throw new InvalidOperationException("Local opening preparation is unavailable.");
-            _openingPreparation = new PreparedOpening(LocalOpeningPreparation.Begin(ClubMenu.AiCheats));
+            _openingPreparation = new PreparedOpening(LocalOpeningPreparation.Begin(aiCheats: true));
             return _openingPreparation;
         }
 
@@ -365,14 +365,17 @@ namespace Mahjong.Unity.App
         }
 
         public async Task<LocalGameStartResult> StartPreparedLocalMatchAsync(
-            MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation)
+            MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation,
+            Mahjong.Domain.Cheat.SeatCharacters? characters = null)
         {
+            if (characters != null && characters.ForSeat(0) != characterId)
+                return LocalGameStartResult.Rejected(LocalGameStartResult.UnexpectedFailureCode);
             IReadOnlyList<ShuffleSelection?>? selections = TakePreparedSelections(preparation);
             if (selections == null)
                 return LocalGameStartResult.Failed(LocalGameStartResult.UnexpectedFailureCode);
             try
             {
-                await _composition.BeginProductMatchAsync(length, CancellationToken.None);
+                await _composition.BeginProductMatchAsync(length, CancellationToken.None, characters);
                 LocalGameStartResult result = await StartLocalGameCoreAsync(null, characterId, null, selections, true);
                 if (result.Status != LocalGameStartStatus.Started && _composition.SessionCoordinator == null)
                     await _composition.EndProductMatchAsync(CancellationToken.None);

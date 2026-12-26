@@ -1335,7 +1335,7 @@ namespace Mahjong.Unity.Tests.PlayMode
             public Task<LocalGameStartResult> RestartPreparedLocalGameAsync(ILocalLiteOpeningPreparation preparation) =>
                 throw new NotSupportedException();
             public Task<LocalGameStartResult> StartPreparedLocalMatchAsync(Mahjong.Domain.MatchLength length,
-                string characterId, ILocalLiteOpeningPreparation preparation) => throw new NotSupportedException();
+                string characterId, ILocalLiteOpeningPreparation preparation, Mahjong.Domain.Cheat.SeatCharacters? characters = null) => throw new NotSupportedException();
 
             public ILocalLiteOpeningPreparation BeginOpeningPreparation()
             {

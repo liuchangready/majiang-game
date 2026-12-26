@@ -183,11 +183,11 @@ namespace Mahjong.Unity.UI
             _liteConfigured = true;
             if (Application.platform == RuntimePlatform.WindowsPlayer && _navigation is ILocalLitePreparationNavigation prepared)
             {
-                _club = ClubMenu.Show(prepared.BeginOpeningPreparation, (hero, length, prep) =>
+                _club = ClubMenu.Show(prepared.BeginOpeningPreparation, (characters, length, prep) =>
                 {
-                    _selectedCharacterId = hero;
+                    _selectedCharacterId = characters.ForSeat(0);
                     _selectedMatchLength = length;
-                    _ = StartLiteGameAsync(null,hero,prep);
+                    _ = StartLiteGameAsync(null, _selectedCharacterId, prep, characters);
                 });
                 if (_playButton != null) _playButton.gameObject.SetActive(false);
                 if (_quitButton != null) _quitButton.gameObject.SetActive(false);
@@ -448,7 +448,7 @@ namespace Mahjong.Unity.UI
         }
 
         private async Task StartLiteGameAsync(string? scenarioId, string characterId = "player",
-            ILocalLiteOpeningPreparation? preparation = null)
+            ILocalLiteOpeningPreparation? preparation = null, Mahjong.Domain.Cheat.SeatCharacters? characters = null)
         {
             if (_starting) return;
             if (_navigation is not ILocalLiteNavigation liteNavigation)
@@ -465,7 +465,7 @@ namespace Mahjong.Unity.UI
             {
                 LocalGameStartResult result = scenarioId == null && preparation != null &&
                                               liteNavigation is ILocalLiteMatchNavigation matchNavigation
-                    ? await matchNavigation.StartPreparedLocalMatchAsync(_selectedMatchLength, characterId, preparation)
+                    ? await matchNavigation.StartPreparedLocalMatchAsync(_selectedMatchLength, characterId, preparation, characters)
                     : preparation != null && liteNavigation is ILocalLitePreparationNavigation prepared
                         ? await prepared.StartPreparedLocalGameAsync(scenarioId, characterId, preparation)
                         : await liteNavigation.StartLocalGameAsync(scenarioId, characterId);

@@ -222,7 +222,8 @@ namespace Mahjong.Unity.UI
         LocalLiteMatchProgress? CurrentMatchProgress { get; }
         bool TryOpenLocalMatchSettlement(string roundId);
         Task<LocalGameStartResult> StartPreparedLocalMatchAsync(
-            Mahjong.Domain.MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation);
+            Mahjong.Domain.MatchLength length, string characterId, ILocalLiteOpeningPreparation preparation,
+            Mahjong.Domain.Cheat.SeatCharacters? characters = null);
         Task<LocalGameStartResult> ContinuePreparedLocalMatchAsync(ILocalLiteOpeningPreparation preparation);
     }
 

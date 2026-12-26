@@ -584,6 +584,66 @@ namespace Mahjong.Domain.Tests
         }
 
         [Fact]
+        public void NonDealerArmedOctopusGetsDeterministicNormalDrawCandidate()
+        {
+            bool sawHit = false, sawMiss = false;
+            for (int i = 0; i < 200 && (!sawHit || !sawMiss); i++)
+            {
+                string id = "rt-seat1-oct-" + i;
+                RoundStateMachine round = CreateStandardRound(id);
+                CheatState cheat = CreateRuntimeCheat(id).WithSeatCharacters(
+                    new SeatCharacters(new[] { "player", "octopus", "octopus", "player" }));
+                (round, cheat) = Arm(round, cheat, 1, ArmedDrawCheatKind.SleeveBloom);
+                RoundCommand discard = RoundCommand.Discard(id, 0, round.Tiles.DrawnTile!.Value.Tile);
+                (RoundStateMachine after, CheatState result, _) = ExecuteRound(round, cheat, discard);
+                var repeated = ExecuteRound(round, cheat, discard);
+                Assert.NotNull(result.SleeveBloom.ImmediateOffer);
+                Assert.Equal(result.SleeveBloom.ImmediateOffer!.ThirdTile, repeated.Cheat.SleeveBloom.ImmediateOffer!.ThirdTile);
+                Assert.Equal("octopus", result.SeatCharacters.ForSeat(2));
+                if (result.SleeveBloom.ImmediateOffer.ThirdTile.HasValue) sawHit = true; else sawMiss = true;
+                Assert136Conserved(after.Tiles);
+            }
+            Assert.True(sawHit);
+            Assert.True(sawMiss);
+        }
+
+        [Fact]
+        public void NonzeroSeatArmedOctopusCanSelectThirdRinshanTile()
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                string id = "rt-seat1-rinshan-" + i;
+                var spec = new RoundSpec(id, 1, 1, 0, 0, new long[] { 25000, 25000, 25000, 25000 }, 0, automaticFourKans: true);
+                RoundStateMachine round = RoundStateMachine.CreateDealt(spec, TilePositionMap.CreateDealt(RecordedRandomDraw.Standard(id), 1));
+                CheatState cheat = CreateRuntimeCheat(id).WithSeatCharacters(new SeatCharacters(new[] { "player", "octopus", "player", "player" }));
+                (round, cheat) = Arm(round, cheat, 1, ArmedDrawCheatKind.SleeveBloom);
+                RoundCommand kan = RoundCommand.ClosedKan(id, 1, new TileId(0), new TileId(1), new TileId(2), new TileId(3));
+                (RoundStateMachine drawn, CheatState result, _) = ExecuteRound(round, cheat, kan);
+                SleeveBloomOffer offer = result.SleeveBloom.ImmediateOffer!;
+                Assert.NotNull(offer);
+                Assert.Equal(SleeveBloomDrawKind.Rinshan, offer.DrawKind);
+                if (!offer.ThirdTile.HasValue) continue;
+
+                var replay = ExecuteRound(round, cheat, kan);
+                Assert.Equal(offer.ThirdTile, replay.Cheat.SleeveBloom.ImmediateOffer!.ThirdTile);
+                CheatState basic = CreateRuntimeCheat(id).WithArming(cheat.Arming);
+                var basicResult = ExecuteRound(round, basic, kan);
+                Assert.Null(basicResult.Cheat.SleeveBloom.ImmediateOffer!.ThirdTile);
+
+                RoundCheatPreparation pick = RoundCheatTransition.Prepare(drawn, result,
+                    new RoundCheatCommand(id, 1, RoundCheatAction.SubmitSleeveBloomChoice, "pick-third-seat1",
+                        RoundCheatPayload.SleeveBloomChoice(offer.OfferId, SleeveBloomKeep.Third)),
+                    BuildContext(drawn, 1), Economy(), CheatTestBench.Sleeve());
+                Assert.True(pick.IsReady && pick.Change!.Accepted, pick.Message);
+                RoundStateMachine kept = drawn.Install(pick.Change!.RoundChange).State!;
+                Assert.Equal(offer.ThirdTile.Value, kept.Tiles.DrawnTile!.Value.Tile);
+                Assert136Conserved(kept.Tiles);
+                return;
+            }
+            Assert.Fail("Fixed rounds must contain a nonzero-seat Octopus hit.");
+        }
+
+        [Fact]
         public void AC11_BeamSwapCoversWallDeadWallAndReplacementSlots_WithExactCandidateIndexDisambiguation()
         {
             // Normal draw exposes WallSlot BeamSwap candidates; Rinshan draw exposes DeadWallSlot & ReplacementSlot.

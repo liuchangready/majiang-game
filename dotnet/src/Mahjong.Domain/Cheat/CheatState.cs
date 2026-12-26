@@ -131,6 +131,7 @@ namespace Mahjong.Domain.Cheat
     /// </summary>
     public sealed class CheatState
     {
+        private readonly SeatCharacters? _explicitCharacters;
         public CheatState(
             CheatLedger ledger,
             TileMarkState tileMarks,
@@ -139,7 +140,8 @@ namespace Mahjong.Domain.Cheat
             string playerCharacterId = PlayerCharacterIds.Player,
             int characterTraitsVersion = PlayerCharacterIds.CurrentTraitsVersion,
             CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy,
-            DrawCheatArmingState? arming = null)
+            DrawCheatArmingState? arming = null,
+            SeatCharacters? seatCharacters = null)
         {
             Ledger = ledger ?? throw new ArgumentNullException(nameof(ledger));
             TileMarks = tileMarks ?? throw new ArgumentNullException(nameof(tileMarks));
@@ -151,12 +153,21 @@ namespace Mahjong.Domain.Cheat
                 throw new ArgumentOutOfRangeException(nameof(characterTraitsVersion), characterTraitsVersion, "Unsupported character traits version.");
             if (!Enum.IsDefined(typeof(CheatLifecycleMode), lifecycleMode))
                 throw new ArgumentOutOfRangeException(nameof(lifecycleMode), lifecycleMode, "Unsupported cheat lifecycle mode.");
+            if (seatCharacters != null && (seatCharacters.ForSeat(0) != playerCharacterId ||
+                seatCharacters.TraitsVersion != characterTraitsVersion ||
+                seatCharacters.SnailSeatMask != tileMarks.SnailSeatMask ||
+                seatCharacters.SkunkSeatMask != tileMarks.SkunkSeatMask ||
+                seatCharacters.OwlSeatMask != tileMarks.OwlSeatMask))
+                throw new ArgumentException("Seat characters must match the player and tile mark masks.", nameof(seatCharacters));
+            SeatCharacters = seatCharacters ?? SeatCharacters.FromLegacy(playerCharacterId, tileMarks, characterTraitsVersion);
+            // Only assignments not represented by the old hero and trait masks extend the fingerprint.
+            _explicitCharacters = SeatCharacters.RequiresExtendedCheckpoint ? SeatCharacters : null;
             PlayerCharacterId = playerCharacterId;
             CharacterTraitsVersion = characterTraitsVersion;
             LifecycleMode = lifecycleMode;
             Arming = arming ?? DrawCheatArmingState.Empty;
             Version = ledger.Version + tileMarks.Version + sleeveBloom.Version + beamSwap.Version + Arming.Version;
-            Fingerprint = ComputeFingerprint(ledger, tileMarks, sleeveBloom, beamSwap, playerCharacterId, characterTraitsVersion, lifecycleMode, Arming);
+            Fingerprint = ComputeFingerprint(ledger, tileMarks, sleeveBloom, beamSwap, playerCharacterId, characterTraitsVersion, lifecycleMode, Arming, _explicitCharacters);
         }
 
         public CheatLedger Ledger { get; }
@@ -166,6 +177,10 @@ namespace Mahjong.Domain.Cheat
         public SleeveBloomState SleeveBloom { get; }
 
         public BeamSwapState BeamSwap { get; }
+
+        public SeatCharacters SeatCharacters { get; }
+
+        public bool HasExtendedSeatCharacters => _explicitCharacters != null;
 
         public string PlayerCharacterId { get; }
 
@@ -201,25 +216,45 @@ namespace Mahjong.Domain.Cheat
         }
 
         public CheatState WithLedger(CheatLedger ledger) =>
-            new CheatState(ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
+            new CheatState(ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming, _explicitCharacters);
 
         public CheatState WithTileMarks(TileMarkState tileMarks) =>
-            new CheatState(Ledger, tileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
+            new CheatState(Ledger, tileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming, _explicitCharacters);
 
         public CheatState WithSleeveBloom(SleeveBloomState sleeveBloom) =>
-            new CheatState(Ledger, TileMarks, sleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
+            new CheatState(Ledger, TileMarks, sleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming, _explicitCharacters);
 
         public CheatState WithBeamSwap(BeamSwapState beamSwap) =>
-            new CheatState(Ledger, TileMarks, SleeveBloom, beamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming);
+            new CheatState(Ledger, TileMarks, SleeveBloom, beamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, Arming, _explicitCharacters);
 
-        public CheatState WithPlayerCharacter(string playerCharacterId, int traitsVersion = PlayerCharacterIds.CurrentTraitsVersion) =>
-            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, playerCharacterId, traitsVersion, LifecycleMode, Arming);
+        public CheatState WithPlayerCharacter(string playerCharacterId, int traitsVersion = PlayerCharacterIds.CurrentTraitsVersion)
+        {
+            if (_explicitCharacters == null)
+                return new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, playerCharacterId, traitsVersion, LifecycleMode, Arming);
+            var ids = new string[4];
+            for (int seat = 0; seat < 4; seat++) ids[seat] = SeatCharacters.ForSeat(seat);
+            ids[0] = playerCharacterId;
+            return WithSeatCharacters(new SeatCharacters(ids, traitsVersion));
+        }
 
         public CheatState WithLifecycleMode(CheatLifecycleMode lifecycleMode) =>
-            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, lifecycleMode, Arming);
+            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, lifecycleMode, Arming, _explicitCharacters);
 
         public CheatState WithArming(DrawCheatArmingState arming) =>
-            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, arming);
+            new CheatState(Ledger, TileMarks, SleeveBloom, BeamSwap, PlayerCharacterId, CharacterTraitsVersion, LifecycleMode, arming, _explicitCharacters);
+
+        public CheatState WithSeatCharacters(SeatCharacters seatCharacters)
+        {
+            if (seatCharacters == null) throw new ArgumentNullException(nameof(seatCharacters));
+            TileMarkState marks = TileMarks;
+            if (marks.SnailSeatMask != seatCharacters.SnailSeatMask || marks.SkunkSeatMask != seatCharacters.SkunkSeatMask ||
+                marks.OwlSeatMask != seatCharacters.OwlSeatMask)
+                marks = TileMarkState.Restore(TileMarks.Version, TileMarks.DealtRoundOrdinal,
+                    TileMarks.DealtRoundIds, TileMarks.SettledRoundIds, TileMarks.Groups,
+                    seatCharacters.SnailSeatMask, seatCharacters.SkunkSeatMask, TileMarks.SkunkSeed, seatCharacters.OwlSeatMask);
+            return new CheatState(Ledger, marks, SleeveBloom, BeamSwap, seatCharacters.ForSeat(0),
+                seatCharacters.TraitsVersion, LifecycleMode, Arming, seatCharacters);
+        }
 
         /// <summary>Seat-whitelisted private projection; other seats observe none of this.</summary>
         public CheatPrivateView ViewFor(int seat)
@@ -281,7 +316,8 @@ namespace Mahjong.Domain.Cheat
             string playerCharacterId,
             int characterTraitsVersion,
             CheatLifecycleMode lifecycleMode,
-            DrawCheatArmingState arming)
+            DrawCheatArmingState arming,
+            SeatCharacters? seatCharacters)
         {
             ulong hash = FnvOffsetBasis;
             hash = MixByte(hash, (byte)'C');
@@ -289,6 +325,12 @@ namespace Mahjong.Domain.Cheat
             {
                 hash = MixString(hash, playerCharacterId);
                 hash = MixValue(hash, (uint)characterTraitsVersion);
+            }
+            if (seatCharacters != null)
+            {
+                hash = MixByte(hash, (byte)'P');
+                hash = MixValue(hash, (uint)seatCharacters.TraitsVersion);
+                for (int seat = 0; seat < 4; seat++) hash = MixString(hash, seatCharacters.ForSeat(seat));
             }
             if (lifecycleMode != CheatLifecycleMode.Legacy || !arming.IsDefault)
             {

@@ -238,9 +238,10 @@ namespace Mahjong.Unity.App
             }
         }
 
-        public Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken) =>
+        public Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken,
+            Mahjong.Domain.Cheat.SeatCharacters? characters = null) =>
             ChannelFactory is LocalTableChannelFactory local
-                ? local.BeginProductMatchAsync(length, cancellationToken)
+                ? local.BeginProductMatchAsync(length, cancellationToken, characters)
                 : Task.FromException(new InvalidOperationException("The local match host is unavailable."));
 
         public Task<LocalMatchSnapshot> CompleteProductRoundAsync(CancellationToken cancellationToken) =>

@@ -725,7 +725,8 @@ namespace Mahjong.TableRuntime
 
     public static class TableCheatLedgerCheckpointCodec
     {
-        public const int FormatVersion = 7;
+        public const int FormatVersion = 8;
+        private const int ArmingSchemaVersion = 7;
         internal const int V6SchemaVersion = 6;
         internal const int ThirdTileAndCharacterSchemaVersion = 5;
         private const int LegacyFormatVersion = 4;
@@ -745,12 +746,14 @@ namespace Mahjong.TableRuntime
                     new SleeveBloomState(),
                     new BeamSwapState());
 
-            bool writeV7 = state.LifecycleMode != CheatLifecycleMode.Legacy || !state.Arming.IsDefault;
+            // Retain the original encoding when the hero and trait masks fully describe the round.
+            bool writeSeats = state.HasExtendedSeatCharacters;
+            bool writeArming = writeSeats || state.LifecycleMode != CheatLifecycleMode.Legacy || !state.Arming.IsDefault;
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
-                writer.Write(writeV7 ? FormatVersion : V6SchemaVersion);
+                writer.Write(writeSeats ? FormatVersion : writeArming ? ArmingSchemaVersion : V6SchemaVersion);
                 writer.Write(checkpoint.TotalVersion);
                 writer.Write(checkpoint.Fingerprint);
                 writer.Write(checkpoint.InitialPoints);
@@ -775,10 +778,15 @@ namespace Mahjong.TableRuntime
                 WriteBeamSwap(writer, state.BeamSwap);
                 writer.Write(state.PlayerCharacterId);
                 writer.Write(state.CharacterTraitsVersion);
-                if (writeV7)
+                if (writeArming)
                 {
                     writer.Write((byte)state.LifecycleMode);
                     WriteArming(writer, state.Arming);
+                }
+                if (writeSeats)
+                {
+                    for (int seat = 1; seat < 4; seat++)
+                        writer.Write(state.SeatCharacters.ForSeat(seat));
                 }
 
                 writer.Flush();
@@ -857,6 +865,7 @@ namespace Mahjong.TableRuntime
                 if (schema != LegacyFormatVersion &&
                     schema != ThirdTileAndCharacterSchemaVersion &&
                     schema != V6SchemaVersion &&
+                    schema != ArmingSchemaVersion &&
                     schema != FormatVersion)
                 {
                     throw new InvalidDataException("Unsupported cheat checkpoint schema " + schema + ".");
@@ -901,7 +910,7 @@ namespace Mahjong.TableRuntime
                     : PlayerCharacterIds.CurrentTraitsVersion;
                 CheatLifecycleMode lifecycleMode = CheatLifecycleMode.Legacy;
                 DrawCheatArmingState arming = DrawCheatArmingState.Empty;
-                if (schema >= FormatVersion)
+                if (schema >= ArmingSchemaVersion)
                 {
                     byte modeByte = reader.ReadByte();
                     if (!Enum.IsDefined(typeof(CheatLifecycleMode), modeByte))
@@ -911,6 +920,18 @@ namespace Mahjong.TableRuntime
 
                     lifecycleMode = (CheatLifecycleMode)modeByte;
                     arming = ReadArming(reader);
+                }
+
+                SeatCharacters? characters = null;
+                if (schema == FormatVersion)
+                {
+                    string[] ids = { characterId, reader.ReadString(), reader.ReadString(), reader.ReadString() };
+                    try { characters = new SeatCharacters(ids, characterTraitsVersion); }
+                    catch (ArgumentException ex) { throw new InvalidDataException("Invalid seat characters.", ex); }
+                    if (characters.SnailSeatMask != tileMarks.SnailSeatMask ||
+                        characters.SkunkSeatMask != tileMarks.SkunkSeatMask ||
+                        characters.OwlSeatMask != tileMarks.OwlSeatMask)
+                        throw new InvalidDataException("Seat characters do not match the saved tile traits.");
                 }
 
                 if (stream.Position != payload.Length)
@@ -926,7 +947,8 @@ namespace Mahjong.TableRuntime
                     characterId,
                     characterTraitsVersion,
                     lifecycleMode,
-                    arming);
+                    arming,
+                    characters);
                 if (state.Version != totalVersion || state.Fingerprint != fingerprint)
                 {
                     throw new InvalidDataException(

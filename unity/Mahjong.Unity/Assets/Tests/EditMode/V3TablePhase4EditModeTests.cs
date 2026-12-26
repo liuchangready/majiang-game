@@ -396,6 +396,36 @@ namespace Mahjong.Unity.Tests.EditMode
         }
 
         [Test]
+        public void OpponentMarks_AuthorizedFixedEndWithoutHandOrder()
+        {
+            var group = new PlayerTileMarkGroupState("marks", new[] {
+                new PlayerMarkedTileState(19, "OPPONENT_HAND", 1, 0),
+                new PlayerMarkedTileState(4, "OPPONENT_HAND", 1, 0),
+                new PlayerMarkedTileState(4, "OPPONENT_HAND", 1, 0),
+                new PlayerMarkedTileState(91, "OPPONENT_HAND", 2, 0),
+                new PlayerMarkedTileState(55, "OPPONENT_HAND", 3, 0),
+                new PlayerMarkedTileState(23, "NOT_VISIBLE", 3, 0)
+            }, "r-inline", 0, 2);
+            var state = PlayerTableV3Mapper.Map(CreateView(0, PlayerTableRole.Player, true, "r-inline",
+                new uint[] { 8, 12 }, markGroups: new[] { group }));
+            var shown = new List<uint>();
+            state.CollectOpponentMarks(3, shown);
+            CollectionAssert.AreEqual(new uint[] { 4, 19 }, shown);
+            Assert.AreEqual(13, state.Public[3].Count);
+            Assert.IsEmpty(state.Public[3].KnownHandSlotFaces);
+            state.CollectOpponentMarks(2, shown);
+            CollectionAssert.AreEqual(new uint[] { 91 }, shown);
+            state.CollectOpponentMarks(1, shown);
+            CollectionAssert.AreEqual(new uint[] { 55 }, shown);
+            state.AuthorizedMarkedIds.Remove(55);
+            state.CollectOpponentMarks(1, shown);
+            Assert.IsEmpty(shown);
+            state.IsPrivateAuthorized = false;
+            state.CollectOpponentMarks(3, shown);
+            Assert.IsEmpty(shown);
+        }
+
+        [Test]
         public void WallPanelKeepsTileGeometryAndUsesInlineExchange()
         {
             V3TableView view = CreateV3View(out _, out RectTransform viewRt, out _);
@@ -721,6 +751,8 @@ namespace Mahjong.Unity.Tests.EditMode
             graphic.InitTextureForTest(tex);
             graphic.RenderOwnHand = true;
             graphic.Model.HasBoardData = true;
+            graphic.Model.IsPrivateAuthorized = true;
+            graphic.Model.AuthorizedMarkedIds.UnionWith(new uint[] { 0, 19 });
             graphic.Model.DoraIndicators.Add(16); // 5m indicator -> shiny 5m
 
             for (int skin = 0; skin < 3; skin++)
@@ -746,6 +778,7 @@ namespace Mahjong.Unity.Tests.EditMode
                 using var vh = new VertexHelper();
                 PopulateMethod.Invoke(graphic, new object[] { vh });
                 Assert.Greater(vh.currentVertCount, 0);
+                Assert.AreEqual(6, graphic.LastOpponentMarkCount);
                 Assert.AreEqual(0, graphic.LastSweepQuadCount,
                     $"Skin {skin}: hidden opponent tiles and dora indicators must NEVER leak dora sweep quads.");
             }

@@ -15,9 +15,11 @@ namespace Mahjong.LocalHost
     /// </summary>
     internal sealed class LocalSnapshotFacts : ITableProjectionContextSource
     {
-        internal static readonly CheatEconomyConfig CheatEconomy = new CheatEconomyConfig(
+        internal static readonly CheatEconomyConfig CheatEconomy = CreateEconomy(120);
+
+        internal static CheatEconomyConfig CreateEconomy(int initialPoints) => new CheatEconomyConfig(
             true,
-            120,
+            initialPoints,
             new Dictionary<string, int>(StringComparer.Ordinal)
             {
                 { CheatEconomyConfig.TileMarkCostKey, TileMarkGroup.Cost },
@@ -184,7 +186,7 @@ namespace Mahjong.LocalHost
                 utc,
                 boot);
 
-            CheatState cheat = options.MatchCheatState ?? InitialCheatState;
+            CheatState cheat = options.MatchCheatState ?? CreateInitialCheatState(options);
             TileMarkTransition registration = cheat.TileMarks.RegisterDealtRound(round.RoundId);
             if (!registration.Success)
             {
@@ -234,14 +236,15 @@ namespace Mahjong.LocalHost
         {
             if (options.MatchCheatState != null) return options.MatchCheatState;
             CheatState state = CheatState.Initialize(
-                CheatEconomy,
-                options.PlayerCharacterId,
+                options.CheatEconomy,
+                options.SeatCharacters?.ForSeat(0) ?? options.PlayerCharacterId,
                 options.CheatLifecycleMode);
-            string id = options.PlayerCharacterId;
-            return state.WithTileMarks(options.CarriedTileMarks ?? LocalTableHostOptions.CreateMarks(
-                options.SnailSeatMask | (id == PlayerCharacterIds.Snail ? 1 : 0),
-                options.SkunkSeatMask | (id == PlayerCharacterIds.Skunk ? 1 : 0),
-                options.OwlSeatMask | (id == PlayerCharacterIds.Owl ? 1 : 0)));
+            string id = options.SeatCharacters?.ForSeat(0) ?? options.PlayerCharacterId;
+            state = state.WithTileMarks(options.CarriedTileMarks ?? LocalTableHostOptions.CreateMarks(
+                options.SeatCharacters?.SnailSeatMask ?? (options.SnailSeatMask | (id == PlayerCharacterIds.Snail ? 1 : 0)),
+                options.SeatCharacters?.SkunkSeatMask ?? (options.SkunkSeatMask | (id == PlayerCharacterIds.Skunk ? 1 : 0)),
+                options.SeatCharacters?.OwlSeatMask ?? (options.OwlSeatMask | (id == PlayerCharacterIds.Owl ? 1 : 0))));
+            return options.SeatCharacters == null ? state : state.WithSeatCharacters(options.SeatCharacters);
         }
 
         public TableProjectionContextData Capture(TableProjectionContextRequest request)

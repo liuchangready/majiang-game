@@ -51,6 +51,14 @@ namespace Mahjong.Domain.Cheat
             _costs = new ReadOnlyDictionary<string, int>(copy);
         }
 
+        /// <summary>Per-seat balance for each fresh deal in a single-player match.</summary>
+        public static int SinglePlayerInitialPoints(MatchLength length) => length switch
+        {
+            MatchLength.Tonpuusen => 50,
+            MatchLength.Hanchan => 100,
+            _ => throw new ArgumentOutOfRangeException(nameof(length))
+        };
+
         public bool Enabled { get; }
 
         public int InitialPoints { get; }

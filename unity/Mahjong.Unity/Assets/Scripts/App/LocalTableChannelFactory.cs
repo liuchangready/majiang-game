@@ -139,6 +139,7 @@ namespace Mahjong.Unity.App
 
         private LocalMatchCoordinator? _match;
         private MatchLength? _productMatchLength;
+        private SeatCharacters? _productCharacters;
         private LocalTableRoom? _room;
         private Task? _roomCloseTask;
         private string? _nextScenario;
@@ -261,8 +262,10 @@ namespace Mahjong.Unity.App
                 : Path.Combine(_outboxRoot, _roomId);
 
         public bool ProductMatchActive => _productMatchLength.HasValue;
+        internal SeatCharacters? ActiveMatchCharacters => Volatile.Read(ref _match)?.SeatCharacters;
 
-        public async Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken)
+        public async Task BeginProductMatchAsync(MatchLength length, CancellationToken cancellationToken,
+            SeatCharacters? characters = null)
         {
             if (length != MatchLength.Tonpuusen && length != MatchLength.Hanchan)
                 throw new ArgumentOutOfRangeException(nameof(length));
@@ -277,6 +280,7 @@ namespace Mahjong.Unity.App
                 // A short prefix retains the full 128-bit GUID and keeps atomic
                 // save paths below the Windows legacy path limit.
                 _roomId = "m-" + Guid.NewGuid().ToString("N");
+                _productCharacters = characters;
                 _productMatchLength = length;
             }
             finally { _matchGate.Release(); }
@@ -292,6 +296,7 @@ namespace Mahjong.Unity.App
                 if (match != null) await match.DisposeAsync().ConfigureAwait(false);
                 _match = null;
                 _productMatchLength = null;
+                _productCharacters = null;
             }
             finally { _matchGate.Release(); }
         }
@@ -429,9 +434,6 @@ namespace Mahjong.Unity.App
                         LeaseDuration = _leaseDuration,
                         RevealMarkedTileLocations = _localLiteMode,
                         RevealLocalWallPositions = _localLiteMode,
-                        SnailSeatMask = ClubMenu.OpponentMask("snail"),
-                        SkunkSeatMask = ClubMenu.OpponentMask("skunk"),
-                        OwlSeatMask = ClubMenu.OpponentMask("owl"),
                         FixtureKind = fixtureKind
                     };
 #if UNITY_EDITOR
@@ -451,7 +453,8 @@ namespace Mahjong.Unity.App
                     {
                         options.Rules = new MatchRuleConfig(_productMatchLength.Value,
                             allowWestExtension: false);
-                        options.Ai = new LocalAiOptions { ProfileId = ConfiguredProfile, AllowCheats = false };
+                        options.UseSinglePlayerBudget = true;
+                        options.SeatCharacters = _productCharacters;
                         options.RoundAiFactory = () => CreateProductRoundAi(fixtureKind);
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
                         options.AiDecisionObserver = new LiteModelDiagnostics();
@@ -682,7 +685,7 @@ namespace Mahjong.Unity.App
 
         private LocalAiOptions CreateProductRoundAi(LocalMatchFixtureKind fixtureKind = LocalMatchFixtureKind.None)
         {
-            var ai = new LocalAiOptions { ProfileId = ClubMenu.AiCheats ? LocalAiProfiles.RandomCheatBasic : ConfiguredProfile, AllowCheats = ClubMenu.AiCheats };
+            var ai = new LocalAiOptions { ProfileId = LocalAiProfiles.RandomCheatBasic, AllowCheats = true };
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
             if (fixtureKind == LocalMatchFixtureKind.None)
             {

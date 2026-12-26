@@ -354,8 +354,8 @@ namespace Mahjong.Domain.Cheat
                 }
 
                 IReadOnlyList<int> available = AvailableWallIndices(map, sleeve, protectOffTurnThird);
-                if (available.Count > 1 && seat == 0 && PlayerCharacterRules.GrantsThirdSleeveCandidate(
-                    state.PlayerCharacterId, state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, traitInput))
+                if (available.Count > 1 && PlayerCharacterRules.GrantsThirdSleeveCandidate(
+                    state.SeatCharacters.ForSeat(seat), state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, traitInput))
                 {
                     thirdTile = map.TileAt(TilePosition.Wall(available[1]));
                 }
@@ -369,10 +369,10 @@ namespace Mahjong.Domain.Cheat
                 }
 
                 secondTile = map.TileAt(TilePosition.DeadWall(map.RinshanPointer));
-                if (confirmedDraw && seat == 0 && map.RinshanPointer < 3 &&
+                if (confirmedDraw && map.RinshanPointer < 3 &&
                     map.TryGetTileAt(TilePosition.DeadWall(map.RinshanPointer + 1), out TileId extra) &&
                     PlayerCharacterRules.GrantsThirdSleeveCandidate(
-                        state.PlayerCharacterId, state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, traitInput))
+                        state.SeatCharacters.ForSeat(seat), state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, traitInput))
                 {
                     thirdTile = extra;
                 }
@@ -642,8 +642,8 @@ namespace Mahjong.Domain.Cheat
 
             TileId firstTile = map.TileAt(TilePosition.Wall(available[0]));
             TileId secondTile = map.TileAt(TilePosition.Wall(available[1]));
-            TileId? thirdTile = available.Count > 2 && seat == 0 && PlayerCharacterRules.GrantsThirdSleeveCandidate(
-                state.PlayerCharacterId, state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, requestId)
+            TileId? thirdTile = available.Count > 2 && PlayerCharacterRules.GrantsThirdSleeveCandidate(
+                state.SeatCharacters.ForSeat(seat), state.CharacterTraitsVersion, context.RoundId, seat, context.TurnNumber, requestId)
                 ? map.TileAt(TilePosition.Wall(available[2]))
                 : (TileId?)null;
 
@@ -1527,9 +1527,8 @@ namespace Mahjong.Domain.Cheat
 
                     secondTile = postDrawMap.TileAt(TilePosition.Wall(available[0]));
                     if (available.Count > 1 &&
-                        drawingSeat == 0 &&
                         PlayerCharacterRules.GrantsThirdSleeveCandidate(
-                            state.PlayerCharacterId,
+                            state.SeatCharacters.ForSeat(drawingSeat),
                             state.CharacterTraitsVersion,
                             postDrawContext.RoundId,
                             drawingSeat,
@@ -1549,12 +1548,11 @@ namespace Mahjong.Domain.Cheat
                     }
 
                     secondTile = postDrawMap.TileAt(TilePosition.DeadWall(postDrawMap.RinshanPointer));
-                    if (drawingSeat == 0 &&
-                        postDrawMap.RinshanPointer < 3 &&
+                    if (postDrawMap.RinshanPointer < 3 &&
                         postDrawMap.TryGetTileAt(TilePosition.DeadWall(postDrawMap.RinshanPointer + 1), out TileId extra) &&
                         postDrawMap.PositionOf(extra).Zone == TileZone.DeadWall &&
                         PlayerCharacterRules.GrantsThirdSleeveCandidate(
-                            state.PlayerCharacterId,
+                            state.SeatCharacters.ForSeat(drawingSeat),
                             state.CharacterTraitsVersion,
                             postDrawContext.RoundId,
                             drawingSeat,

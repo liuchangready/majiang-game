@@ -2133,19 +2133,116 @@ namespace Mahjong.Unity.App
                 Debug.LogError("CLUB_SMOKE_FAIL "+reason);
                 Application.Quit(41);
             }
-            string[] menu = { "ClubRoles","ClubRole-"+role,"ClubAccept","ClubSolo","ClubBegin",
-                role=="owl" ? "ClubEye" : "ClubSkip", "ClubConfirm" };
-            string[] shots = { "01-home","02-roles","03-selected","04-menu","05-room","06-opening","07-eye" };
-            for (int i=0;i<menu.Length;i++)
+            bool half = role == "skunk" || role == "owl";
+            var menu = new List<(string button, string shot)>
+            {
+                ("ClubSettings", "01-home"), ("ClubTimerToggle", "01-settings"),
+                ("ClubTimerToggle", "01-auto"), ("ClubDone", "01-paused"),
+                ("ClubRoles", "01-return"), ("ClubRole-"+(role=="snail"?"owl":"snail"), "02-roles"),
+                ("ClubRole-"+role, "02-other"),
+                ("ClubAccept", "03-selected"), ("ClubSolo", "04-menu"),
+                ("ClubSeat1", "05-room"), ("ClubPick-snail", "05-picker"),
+                ("ClubSeat2", "05-south"), ("ClubPick-owl", ""),
+                ("ClubSeat2", ""), ("ClubPick-random", ""),
+                ("ClubSeat3", ""), ("ClubName-2", ""),
+                ("ClubSeat3", "05-before-cancel"), ("ClubCancel", ""), ("ClubHelp","05-after-cancel"), ("ClubDone","")
+            };
+            if (half) menu.Add(("ClubLength", ""));
+            // Verify the restored random slot before explicitly choosing a duplicate octopus.
+            if (role == "octopus")
+            {
+                menu.Add(("ClubSeat2", "05-chosen"));
+                menu.Add(("ClubPick-octopus", ""));
+                menu.Add(("ClubBegin", "05-duplicate"));
+            }
+            else menu.Add(("ClubBegin", "05-chosen"));
+            menu.Add(("ClubTarget0","06-opening"));
+            menu.Add(("ClubTarget5","06-first"));
+            menu.Add(("ClubEye","06-other"));
+            menu.Add(("ClubHelp","06-combined"));
+            menu.Add(("ClubDone",""));
+            menu.Add(("ClubTarget5","06-restored"));
+            menu.Add(("ClubEye","06-eye-only"));
+            menu.Add((role=="owl" ? "ClubEye" : "ClubSkip", "06-cleared"));
+            if (role=="owl") menu.Add(("ClubConfirm", "07-eye"));
+            GameObject? stableControl=null;
+            foreach (var step in menu)
             {
                 yield return null;
                 yield return null;
                 yield return new WaitForEndOfFrame();
-                CaptureFrame(Path.Combine(directory,shots[i]+".png"));
-                if (!TryRaycastAndClick(GameObject.Find(menu[i]),out error))
-                { Fail(menu[i]+": "+error);yield break; }
-                if(i==5 && role!="owl")break;
+                if (GameObject.Find("ClubAI") != null || GameObject.Find("ClubSeat0") != null ||
+                    GameObject.Find("ClubPrev") != null || GameObject.Find("ClubNext") != null)
+                { Fail("unexpected cheat toggle or hero switch"); yield break; }
+                if (step.shot=="05-room" || step.shot=="05-chosen" || step.shot=="05-duplicate")
+                {
+                    for (int seat=1;seat<4;seat++)
+                    {
+                        bool random = GameObject.Find("ClubRandom"+seat)!=null;
+                        if (random != (step.shot=="05-room" || (step.shot=="05-chosen" && seat==2)))
+                        { Fail("random seat "+seat); yield break; }
+                    }
+                }
+                if (step.shot.Length>0)
+                {
+                    if (step.shot=="01-home" || step.shot=="04-menu") stableControl=GameObject.Find("ClubSolo");
+                    if (step.shot=="02-roles") stableControl=GameObject.Find("ClubRole-"+role);
+                    if (step.shot=="05-room") stableControl=GameObject.Find("ClubSeat1");
+                    if (step.shot=="06-opening") stableControl=GameObject.Find("ClubEye");
+                    if (stableControl==null || !stableControl.activeInHierarchy)
+                    { Fail("page rebuilt "+step.shot); yield break; }
+                    if (step.shot=="01-auto" || step.shot=="01-paused")
+                    {
+                        string mode=step.shot=="01-auto"?"自动开始":"默认暂停";
+                        if (GameObject.Find("ClubTimerMode")?.GetComponent<Text>()?.text!=mode)
+                        { Fail("timer mode "+step.shot); yield break; }
+                    }
+                    if (step.shot.StartsWith("06-",StringComparison.Ordinal))
+                    {
+                        int cost=step.shot switch
+                        {
+                            "06-first" or "06-other" => 30,
+                            "06-combined" or "06-restored" => 40,
+                            "06-eye-only" => 10,
+                            _ => 0
+                        };
+                        if (GameObject.Find("ClubSpent")?.GetComponent<Text>()?.text!=cost.ToString() ||
+                            GameObject.Find("ClubBalance")?.GetComponent<Text>()?.text!=((half?100:50)-cost).ToString())
+                        { Fail("opening points "+step.shot); yield break; }
+                    }
+                    CaptureFrame(Path.Combine(directory,step.shot+".png"));
+                }
+                if (step.shot=="01-settings" || step.shot=="05-chosen")
+                {
+                    var toggle=GameObject.Find("ClubLength");
+                    var caption=GameObject.Find("ClubLengthName")?.GetComponent<Text>();
+                    var points=GameObject.Find("ClubLengthPoints")?.GetComponent<Text>();
+                    bool expectHalf=step.shot=="05-chosen" && half;
+                    for (int pass=0; pass<2; pass++)
+                    {
+                        if (!TryRaycastAndClick(toggle,out error)) { Fail("toggle "+error); yield break; }
+                        expectHalf=!expectHalf;
+                        for (int frame=0;frame<3;frame++)
+                        {
+                            yield return null;
+                            yield return new WaitForEndOfFrame();
+                            if (toggle==null || toggle!=GameObject.Find("ClubLength") ||
+                                caption==null || caption.text!=(expectHalf?"半庄":"1/4 庄") ||
+                                points==null || points.text!=(expectHalf?"100":"50"))
+                            { Fail("unstable match length "+step.shot); yield break; }
+                            if (role=="owl")
+                                CaptureFrame(Path.Combine(directory,$"{step.shot}-{pass}-{frame}.png"));
+                        }
+                    }
+                }
+                if (!TryRaycastAndClick(GameObject.Find(step.button),out error))
+                { Fail(step.button+": "+error);yield break; }
             }
+            if (ClubMenu.Characters[ClubMenu.CharacterAt(0)]!=role ||
+                ClubMenu.CharacterAt(1)!=1 || ClubMenu.CharacterAt(3)!=2 ||
+                (uint)ClubMenu.CharacterAt(2)>=ClubMenu.Characters.Length ||
+                (ClubMenu.OpponentMask("snail") & 2)==0 || (ClubMenu.OpponentMask("skunk") & 8)==0)
+            { Fail("resolved seats"); yield break; }
             float stop = Time.realtimeSinceStartup+60f;
             TablePresenter? table=null;
             while(Time.realtimeSinceStartup<stop)
@@ -2160,9 +2257,33 @@ namespace Mahjong.Unity.App
             }
             yield return new WaitForEndOfFrame();
             CaptureFrame(Path.Combine(directory,"08-table.png"));
+            var seats = (AppRoot.Instance?.Composition.ChannelFactory as LocalTableChannelFactory)?.ActiveMatchCharacters;
+            if (seats == null || (role == "octopus" && seats.ForSeat(2) != "octopus"))
+            { Fail("missing match roster or computer octopus"); yield break; }
+            for (int seat = 0; seat < 4; seat++)
+            {
+                if (seats.ForSeat(seat) != ClubMenu.Characters[ClubMenu.CharacterAt(seat)])
+                { Fail("match roster differs from selection"); yield break; }
+            }
             var cheat=table?.LatestView?.Own?.Cheat;
             int required=role=="snail"?4:3;
-            int initial=role=="owl"?110:120;
+            long initial=half?100:50;
+            if (role=="owl" && cheat!=null)
+            {
+                // Look-through costs 10. Cancelling a computer's opening plan earns 10 each.
+                if (cheat.Ledger.Count<1 || cheat.Ledger[0].ReasonCode!="KANCHUAN" ||
+                    cheat.Ledger[0].Amount!=-10 || cheat.Ledger[0].BalanceAfter!=initial-10)
+                { Fail("owl opening charge"); yield break; }
+                initial-=10;
+                if (cheat.Ledger.Count>1)
+                {
+                    var award=cheat.Ledger[1];
+                    if (cheat.Ledger.Count!=2 || award.ReasonCode!="OWL_SHUFFLE" ||
+                        award.Amount<10 || award.Amount>30 || award.Amount%10!=0)
+                    { Fail("owl opening reward"); yield break; }
+                    initial+=award.Amount;
+                }
+            }
             if(Time.realtimeSinceStartup>=stop || table==null || cheat?.TileMark==null ||
                cheat.TileMark.RequiredTiles!=required || cheat.TileMark.IsSkunk!=(role=="skunk") ||
                LocalLiteRunContext.CurrentCharacterId!=role || cheat.CheatPoints!=initial)

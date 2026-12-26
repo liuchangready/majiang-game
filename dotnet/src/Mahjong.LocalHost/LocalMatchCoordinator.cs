@@ -43,6 +43,9 @@ namespace Mahjong.LocalHost
         public LocalHostEnvironment? Environment { get; set; }
         public CheatLifecycleMode CheatLifecycleMode { get; set; } = CheatLifecycleMode.RuntimeArming;
 
+        /// <summary>Optional immutable four-seat assignment for the entire match.</summary>
+        public SeatCharacters? SeatCharacters { get; set; }
+
         public int SnailSeatMask { get; set; }
         public int SkunkSeatMask { get; set; }
         public int OwlSeatMask { get; set; }
@@ -54,6 +57,9 @@ namespace Mahjong.LocalHost
         public LocalMatchFixtureKind FixtureKind { get; set; } = LocalMatchFixtureKind.None;
 
         public MatchRuleConfig? Rules { get; set; }
+
+        /// <summary>Use the single-player budget for new deals. Replay and standalone hosts keep their own economy.</summary>
+        public bool UseSinglePlayerBudget { get; set; }
 
         /// <summary>Seat plan for every new round; all-computer is supported for automation.</summary>
         public LocalTableSeatPlan SeatPlan { get; set; } = LocalTableSeatPlan.SingleHumanSeatZero;
@@ -281,6 +287,9 @@ namespace Mahjong.LocalHost
         private TileMarkState? _carriedTileMarks;
         private bool _disposed;
 
+        /// <summary>The persisted match-wide assignment, or null for a legacy match.</summary>
+        public SeatCharacters? SeatCharacters { get { lock (_gate) { return _state.SeatCharacters; } } }
+
         /// <summary>Sets the fresh round's private opening choices before its host is opened.</summary>
         public void ConfigureNextRound(string characterId, bool confirmSeatZeroDraw,
             IReadOnlyList<ShuffleSelection?>? openingSelections)
@@ -294,6 +303,8 @@ namespace Mahjong.LocalHost
                     throw new ArgumentOutOfRangeException(nameof(characterId));
                 if (openingSelections != null && openingSelections.Count != 4)
                     throw new ArgumentOutOfRangeException(nameof(openingSelections));
+                if (_state.SeatCharacters != null && !string.Equals(_state.SeatCharacters.ForSeat(0), characterId, StringComparison.Ordinal))
+                    throw new ArgumentException("The seat-zero character differs from the match assignment.", nameof(characterId));
                 _nextCharacterId = characterId;
                 _nextConfirmSeatZeroDraw = confirmSeatZeroDraw;
                 _nextOpeningSelections = openingSelections == null ? null :
@@ -354,7 +365,10 @@ namespace Mahjong.LocalHost
                 LocalHostEnvironment environment = options.Environment ?? LocalHostEnvironment.System;
                 var facts = new LocalSnapshotFacts(environment, environment.ResolveClock());
                 LocalMatchState? loaded = LocalMatchStateCodec.Load(statePath);
-                LocalMatchState state = loaded ?? LocalMatchState.Create(options.MatchId);
+                LocalMatchState state = loaded ?? LocalMatchState.Create(options.MatchId, options.SeatCharacters);
+                if (loaded != null && options.SeatCharacters != null && !options.SeatCharacters.Equals(loaded.SeatCharacters))
+                    throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
+                        "The supplied seat characters differ from the saved match assignment.");
                 if (loaded == null)
                 {
                     LocalMatchStateCodec.Save(statePath, state, 0);
@@ -556,7 +570,8 @@ namespace Mahjong.LocalHost
                 SeatPlan = _options.SeatPlan,
                 Ai = _options.RoundAiFactory?.Invoke() ?? _options.Ai,
                 AiDecisionObserver = _options.AiDecisionObserver,
-                PlayerCharacterId = nextCharacterId,
+                PlayerCharacterId = state.SeatCharacters?.ForSeat(0) ?? nextCharacterId,
+                SeatCharacters = state.SeatCharacters,
                 SnailSeatMask = _options.SnailSeatMask,
                 SkunkSeatMask = _options.SkunkSeatMask,
                 OwlSeatMask = _options.OwlSeatMask,
@@ -567,6 +582,10 @@ namespace Mahjong.LocalHost
                 CheatLifecycleMode = _options.CheatLifecycleMode,
                 RevealMarkedTileLocations = _options.RevealMarkedTileLocations,
                 RevealLocalWallPositions = _options.RevealLocalWallPositions,
+                CheatEconomy = _options.UseSinglePlayerBudget
+                    ? LocalSnapshotFacts.CreateEconomy(CheatEconomyConfig.SinglePlayerInitialPoints(
+                        _options.Rules?.Length ?? MatchLength.Hanchan))
+                    : LocalSnapshotFacts.CheatEconomy,
                 CarriedTileMarks = _carriedTileMarks
             };
             // Only a new deal may resolve the opening choices and award owl points.
@@ -890,12 +909,14 @@ namespace Mahjong.LocalHost
         public List<RankingEntry> Rankings { get; private set; } = new List<RankingEntry>();
         public List<LocalMatchRoundRecord> Records { get; private set; } = new List<LocalMatchRoundRecord>();
         public TileMarkState? CarriedTileMarks { get; private set; }
+        public SeatCharacters? SeatCharacters { get; private set; }
 
-        public static LocalMatchState Create(string matchId)
+        public static LocalMatchState Create(string matchId, SeatCharacters? seatCharacters = null)
         {
             var state = new LocalMatchState
             {
                 MatchId = matchId,
+                SeatCharacters = seatCharacters,
                 Version = 1,
                 Ordinal = 1,
                 DealerSeat = 0,
@@ -960,6 +981,7 @@ namespace Mahjong.LocalHost
             var state = new LocalMatchState
             {
                 MatchId = matchId,
+                SeatCharacters = SeatCharacters,
                 Version = checked(Version + 1),
                 Ordinal = Ordinal,
                 CurrentRoomId = CurrentRoomId,
@@ -1036,8 +1058,10 @@ namespace Mahjong.LocalHost
             string finishReason,
             List<RankingEntry> rankings,
             List<LocalMatchRoundRecord> records,
-            TileMarkState? carriedTileMarks = null)
+            TileMarkState? carriedTileMarks = null,
+            SeatCharacters? seatCharacters = null)
         {
+            SeatCharacters = seatCharacters;
             MatchId = matchId;
             Version = version;
             Ordinal = ordinal;
@@ -1076,6 +1100,7 @@ namespace Mahjong.LocalHost
         private const int Magic = 0x4D415443; // MATC
         private const int EnvelopeVersion = 1;
         private const byte CarriedTileMarksTrailerTag = 0x54; // 'T'
+        private const byte SeatCharactersTrailerTag = 0x43; // 'C'
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static LocalMatchState? Load(string path)
@@ -1298,6 +1323,13 @@ namespace Mahjong.LocalHost
                     TableCheatLedgerCheckpointCodec.WriteTileMarks(writer, state.CarriedTileMarks);
                 }
 
+                if (state.SeatCharacters != null)
+                {
+                    writer.Write(SeatCharactersTrailerTag);
+                    writer.Write(state.SeatCharacters.TraitsVersion);
+                    for (int seat = 0; seat < 4; seat++) writer.Write(state.SeatCharacters.ForSeat(seat));
+                }
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -1398,38 +1430,42 @@ namespace Mahjong.LocalHost
                     }
 
                     TileMarkState? carriedTileMarks = null;
-                    if (body.Position < body.Length)
+                    SeatCharacters? seatCharacters = null;
+                    bool sawMarks = false, sawCharacters = false;
+                    while (body.Position < body.Length)
                     {
                         byte trailerTag = bodyReader.ReadByte();
-                        if (trailerTag != CarriedTileMarksTrailerTag)
-                        {
-                            throw new InvalidDataException("The match state carried-tile-mark trailer tag is invalid.");
-                        }
-
                         try
                         {
-                            carriedTileMarks = TableCheatLedgerCheckpointCodec.ReadTileMarks(bodyReader);
+                            if (trailerTag == CarriedTileMarksTrailerTag && !sawMarks)
+                            {
+                                sawMarks = true;
+                                carriedTileMarks = TableCheatLedgerCheckpointCodec.ReadTileMarks(bodyReader);
+                                if (finished && carriedTileMarks.HasMatchData)
+                                    throw new InvalidDataException("A finished match must not persist active tile mark groups.");
+                                if (!carriedTileMarks.HasMatchData) carriedTileMarks = null;
+                            }
+                            else if (trailerTag == SeatCharactersTrailerTag && !sawCharacters)
+                            {
+                                sawCharacters = true;
+                                int traitsVersion = bodyReader.ReadInt32();
+                                var ids = new string[4];
+                                for (int seat = 0; seat < 4; seat++) ids[seat] = bodyReader.ReadString();
+                                seatCharacters = new SeatCharacters(ids, traitsVersion);
+                            }
+                            else throw new InvalidDataException("The match state trailer is invalid or duplicated.");
                         }
-                        catch (Exception ex) when (ex is ArgumentException || ex is ArgumentOutOfRangeException)
+                        catch (ArgumentException ex)
                         {
-                            throw new InvalidDataException("The match state carried-tile-mark payload is invalid.", ex);
-                        }
-
-                        if (body.Position != body.Length)
-                        {
-                            throw new InvalidDataException("The match state payload contains unexpected trailing bytes.");
-                        }
-
-                        if (finished && carriedTileMarks.HasMatchData)
-                        {
-                            throw new InvalidDataException("A finished match must not persist active tile mark groups.");
-                        }
-
-                        if (!carriedTileMarks.HasMatchData)
-                        {
-                            carriedTileMarks = null;
+                            throw new InvalidDataException("The match state trailer payload is invalid.", ex);
                         }
                     }
+
+                    if (seatCharacters != null && carriedTileMarks != null &&
+                        (seatCharacters.SnailSeatMask != carriedTileMarks.SnailSeatMask ||
+                         seatCharacters.SkunkSeatMask != carriedTileMarks.SkunkSeatMask ||
+                         seatCharacters.OwlSeatMask != carriedTileMarks.OwlSeatMask))
+                        throw new InvalidDataException("The match characters do not match the carried tile marks.");
 
                     var state = new LocalMatchState();
                     state.Restore(
@@ -1449,7 +1485,8 @@ namespace Mahjong.LocalHost
                         reason,
                         rankings,
                         records,
-                        carriedTileMarks);
+                        carriedTileMarks,
+                        seatCharacters);
                     return state;
                 }
             }

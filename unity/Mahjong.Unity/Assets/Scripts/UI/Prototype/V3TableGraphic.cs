@@ -76,6 +76,8 @@ namespace Mahjong.Unity.UI.Prototype
         public int LastDoraSlotCount { get; private set; }
         public int LastMotionTileCount { get; private set; }
         public int LastMarkPulseCount { get; private set; }
+        public int LastOpponentMarkCount { get; private set; }
+        private readonly List<uint> _opponentMarks = new List<uint>(12);
         public int LastHiddenMeldGroupCount { get; private set; }
         public int LastHiddenRiverSlotCount { get; private set; }
         public Action<V3PublicTileDraw>? PublicTileDrawn { get; set; }
@@ -946,7 +948,7 @@ namespace Mahjong.Unity.UI.Prototype
             bool lifted = false,
             int? overrideTile = null,
             bool disabled = false,
-            IReadOnlyList<int>? knownSlotFaces = null,
+            IReadOnlyList<uint>? displayMarks = null,
             bool markedOverride = false,
             bool preselectedOverride = false)
         {
@@ -1001,21 +1003,13 @@ namespace Mahjong.Unity.UI.Prototype
                 int key = slot + j;
                 if (hidden)
                 {
-                    int knownFace = (knownSlotFaces != null && key >= 0 && key < knownSlotFaces.Count)
-                        ? knownSlotFaces[key]
-                        : -1;
-                    if (knownFace >= 0)
+                    if (TryOpponentMark(displayMarks, key, out int knownFace, out float opacity))
                     {
                         Vector2 fa = Face(u) + new Vector2(1.1f, 1.1f);
                         Vector2 fb = Face(u + w) + new Vector2(-1.1f, 1.1f);
                         Vector2 fc = Base(u + w) + new Vector2(-1.1f, -1.1f);
                         Vector2 fd = Base(u) + new Vector2(1.1f, -1.1f);
-                        Color baseVeil = Color.Lerp(Paper, Color.white, 0.35f);
-                        Color veilTop = new Color(baseVeil.r, baseVeil.g, baseVeil.b, 0.74f);
-                        Color veilBot = new Color(baseVeil.r * 0.92f, baseVeil.g * 0.92f, baseVeil.b * 0.92f, 0.74f);
-                        Quad(fa, fb, fc, fd, veilTop, veilBot);
-                        Glyph(fa, fb, fc, fd, knownFace, side: false, tint: new Color(1f, 1f, 1f, 0.92f));
-                        Outline(fa, fb, fc, fd, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.82f), 1.15f);
+                        DrawOpponentMark(fa, fb, fc, fd, knownFace, opacity);
                     }
                     else
                     {
@@ -1185,7 +1179,7 @@ namespace Mahjong.Unity.UI.Prototype
             return new Vector2(x, y + dy);
         }
 
-        private void Side(int s, float first, int count, IReadOnlyList<int>? knownSlotFaces = null, int slotBase = 0)
+        private void Side(int s, float first, int count, IReadOnlyList<uint>? displayMarks = null)
         {
             if (count <= 0) return;
             bool left = s == 1;
@@ -1207,24 +1201,13 @@ namespace Mahjong.Unity.UI.Prototype
             {
                 float i = left ? far + j : far - j;
                 float iNext = left ? i + 1f : i - 1f;
-                int key = slotBase + j;
-                int knownFace = (knownSlotFaces != null && key >= 0 && key < knownSlotFaces.Count)
-                    ? knownSlotFaces[key]
-                    : -1;
-                if (knownFace >= 0 && TryComputeSideTileFaceQuad(s, i, Perspective, out Vector2 qa, out Vector2 qb, out Vector2 qc, out Vector2 qd))
+                if (TryOpponentMark(displayMarks, j, out int knownFace, out float opacity))
                 {
-                    Vector2 qCenter = (qa + qb + qc + qd) * 0.25f;
-                    const float inset = 0.96f;
-                    Vector2 ia = Vector2.Lerp(qCenter, qa, inset);
-                    Vector2 ib = Vector2.Lerp(qCenter, qb, inset);
-                    Vector2 ic = Vector2.Lerp(qCenter, qc, inset);
-                    Vector2 id = Vector2.Lerp(qCenter, qd, inset);
-                    Color baseVeil = Color.Lerp(Paper, Color.white, 0.35f);
-                    Color veilTop = new Color(baseVeil.r, baseVeil.g, baseVeil.b, 0.74f);
-                    Color veilBot = new Color(baseVeil.r * 0.92f, baseVeil.g * 0.92f, baseVeil.b * 0.92f, 0.74f);
-                    Quad(ia, ib, ic, id, veilTop, veilBot);
-                    Glyph(ia, ib, ic, id, knownFace, side: false, tint: new Color(1f, 1f, 1f, 0.92f));
-                    Outline(ia, ib, ic, id, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, 0.82f), 1.15f);
+                    // The vertical side is nearly edge-on. Use the wider top plane of the
+                    // same tile for a legible rotated face, keeping the bevel translucent.
+                    float start = left ? iNext : i, end = left ? i : iNext;
+                    Quad(A(start), A(end), F(end), F(start), new Color(1f, 1f, 1f, .55f * opacity));
+                    DrawOpponentMark(B(start), B(end), A(end), A(start), knownFace, opacity);
                 }
                 else
                 {
@@ -1246,6 +1229,27 @@ namespace Mahjong.Unity.UI.Prototype
             Quad(Lip(near), B(near), D(near), lipBase, Color.Lerp(Edge, Color.white, .65f), Edge);
             Quad(A(near), Lip(near), lipBase, F(near), Back, Color.Lerp(Back, Color.black, .23f));
             Outline(A(near), B(near), D(near), F(near), Seam);
+        }
+
+        private bool TryOpponentMark(IReadOnlyList<uint>? marks, int index, out int face, out float opacity)
+        {
+            face = -1;
+            opacity = 1f;
+            if (marks == null || index < 0 || index >= marks.Count) return false;
+            uint id = marks[index];
+            if (MarkPulseIds != null && MarkPulseIds.Contains(id)) opacity = MarkPulseBadgeOpacity;
+            return opacity > 0f && V3FaceCatalog.TryMapTileIdToFaceIndex(id, out face);
+        }
+
+        private void DrawOpponentMark(Vector2 a, Vector2 b, Vector2 c, Vector2 d, int face, float opacity)
+        {
+            float alpha = .55f * opacity;
+            Color paper = Color.Lerp(Paper, Color.white, .35f);
+            paper.a = alpha;
+            Quad(a, b, c, d, paper);
+            Glyph(a, b, c, d, face, tint: new Color(1f, 1f, 1f, alpha));
+            Outline(a, b, c, d, new Color(MarkAmber.r, MarkAmber.g, MarkAmber.b, .82f * opacity), 1.15f);
+            LastOpponentMarkCount++;
         }
 
         private void Opponent(int s, V3PublicSeat seat)
@@ -1271,19 +1275,24 @@ namespace Mahjong.Unity.UI.Prototype
                 }
                 return;
             }
-            bool hasDraw = seat.SplitDraw && seat.Count > 0;
-            int n = Math.Max(0, seat.Count - (hasDraw ? 1 : 0));
-            IReadOnlyList<int>? knownSlots = seat.KnownHandSlotFaces.Count > 0 ? seat.KnownHandSlotFaces : null;
+            Model.CollectOpponentMarks(s, _opponentMarks);
+            // Use only the fixed end of the row. A separated draw stays anonymous.
+            // When every tile is marked, keep a single row rather than identifying the draw.
+            bool hasDraw = seat.SplitDraw && (_opponentMarks.Count < seat.Count || PublicDraw?.ScreenSeat == s);
+            int n = seat.Count - (hasDraw ? 1 : 0);
             if (s == 2)
             {
                 float x = 755 - 26.6f * n;
-                Standing(x, 14, n, true, slot: 0, knownSlotFaces: knownSlots);
-                if (hasDraw && PublicDraw?.ScreenSeat != s) Standing(x - 38.6f, 14, 1, true, slot: n, knownSlotFaces: knownSlots);
-                return;
+                Standing(x, 14, n, true, displayMarks: _opponentMarks);
+                if (hasDraw && PublicDraw?.ScreenSeat != s) Standing(x - 38.6f, 14, 1, true);
             }
-            if (s == 3 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1, knownSlots, slotBase: n);
-            Side(s, 0, n, knownSlots, slotBase: 0);
-            if (s == 1 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1, knownSlots, slotBase: n);
+            else
+            {
+                if (s == 3 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1);
+                Side(s, 0, n, _opponentMarks);
+                if (s == 1 && hasDraw && PublicDraw?.ScreenSeat != s) Side(s, n + .55f, 1);
+            }
+            _opponentMarks.Clear();
         }
 
         private void OpeningWall()
@@ -1832,6 +1841,7 @@ namespace Mahjong.Unity.UI.Prototype
             LastDoraSlotCount = 0;
             LastMotionTileCount = 0;
             LastMarkPulseCount = 0;
+            LastOpponentMarkCount = 0;
             LastHiddenMeldGroupCount = 0;
             LastHiddenRiverSlotCount = 0;
             EnsureCanvasShaderChannels();
