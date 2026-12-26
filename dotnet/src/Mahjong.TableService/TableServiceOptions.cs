@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Mahjong.Contracts.Wire;
+using Mahjong.Domain;
 
 namespace Mahjong.TableService
 {
@@ -76,6 +77,9 @@ namespace Mahjong.TableService
 
         public int CommandBurstCapacity { get; set; } = 60;
 
+        /// <summary>Trusted rules for new rooms; existing rooms use their persisted rules.</summary>
+        public GameRuleConfig GameRules { get; set; } = GameRuleConfig.Product(MatchLength.Hanchan);
+
         // Registry bounds (per-table isolation; every room gets its own actor + store).
         public int MaxRooms { get; set; } = 64;
 
@@ -145,6 +149,7 @@ namespace Mahjong.TableService
 
         public void Validate()
         {
+            if (GameRules == null) throw new ArgumentNullException(nameof(GameRules));
             RequireNotBlank(TicketIssuer, nameof(TicketIssuer));
             RequireNotBlank(TicketAudience, nameof(TicketAudience));
             RequireRange(ClockSkewSeconds, 0, 300, nameof(ClockSkewSeconds));

@@ -154,7 +154,7 @@ namespace Mahjong.LocalHost
             try
             {
                 bool freshAuthority = !store.Exists;
-                var facts = new LocalSnapshotFacts(environment, clock, options);
+                LocalSnapshotFacts facts;
                 TableActor actor;
                 ulong freshVersion = 0, freshEvents = 0;
                 if (store.Exists)
@@ -163,6 +163,17 @@ namespace Mahjong.LocalHost
                         .ConfigureAwait(false) ?? throw new LocalTableException(
                             LocalTableErrorKind.CorruptState,
                             "The local save has no base checkpoint.");
+                    GameRuleConfig? savedRules = checkpoint.CheatPayload == null ? null :
+                        TableCheatLedgerCheckpointCodec.Decode(checkpoint.CheatPayload).GameRules;
+                    if (options.GameRules?.IsProduct == true && (savedRules == null ||
+                        savedRules.Version != options.GameRules.Version || savedRules.Length != options.GameRules.Length))
+                        throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "The supplied rules differ from the saved round.");
+                    if (options.RequireSavedGameRulesMatch && ((savedRules == null) != (options.GameRules == null)))
+                        throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "The saved round rules differ from the match rules.");
+                    if (savedRules != null && options.GameRules != null && !options.GameRules.IsProduct)
+                        throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Legacy rules cannot override a product round.");
+                    options.GameRules = savedRules ?? options.GameRules;
+                    facts = new LocalSnapshotFacts(environment, clock, options);
                     RoundStateMachine round = RestoreRound(checkpoint);
                     facts.RecoveredFacts = checkpoint.CommittedFactsPayload == null
                         ? null
@@ -198,6 +209,7 @@ namespace Mahjong.LocalHost
                 }
                 else
                 {
+                    facts = new LocalSnapshotFacts(environment, clock, options);
                     options.MatchCheatState ??= LocalSnapshotFacts.CreateInitialCheatState(options);
                     RoundStateMachine round = options.InitialRound ?? options.FreshRound?.Invoke() ?? facts.CreateInitialRound(options);
                     // A prebuilt fixture skips wall shaping but still resolves confirmed see-through.
@@ -430,8 +442,9 @@ namespace Mahjong.LocalHost
                 InitialTimingVersion = checkpoint.TimingVersion,
                 InitialControllers = controllers,
                 DecisionClockConfig = LocalSnapshotFacts.ConfigureDecisionClock(store.UsesFourSecondTurns),
-                CheatEconomy = options.CheatEconomy,
-                SleeveBloomConfig = LocalSnapshotFacts.SleeveBloom,
+                GameRules = options.GameRules?.IsProduct == true ? options.GameRules : null,
+                CheatEconomy = options.GameRules?.Economy ?? options.CheatEconomy,
+                SleeveBloomConfig = options.GameRules?.SleeveBloom ?? LocalSnapshotFacts.SleeveBloom,
                 InitialCheatState = initialCheat,
                 AiOpeningDealerDraw = options.Ai.Local1300RunnerFactory == null ? null :
                     store.MortalOpeningDealerDraw(checkpoint, round),
@@ -2897,7 +2910,7 @@ namespace Mahjong.LocalHost
                 byte[] cheatPayload;
                 try
                 {
-                    cheatPayload = TableCheatLedgerCheckpointCodec.Encode(new TableCheatLedgerCheckpoint(currentCheat));
+                    cheatPayload = TableCheatLedgerCheckpointCodec.Encode(TableCheatLedgerCheckpoint.FromCheatState(currentCheat, _options.GameRules?.IsProduct == true ? _options.GameRules : null));
                 }
                 catch (Exception exception)
                 {

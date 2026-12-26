@@ -82,6 +82,7 @@ namespace Mahjong.TableRuntime
         private TableFuritenSnapshot _furiten;
         private CheatState? _cheat;
         private readonly CheatEconomyConfig? _cheatEconomy;
+        private readonly GameRuleConfig? _gameRules;
         private readonly SleeveBloomConfig? _sleeveConfig;
 
         /// <summary>Host-only API marker for an AI cheat journal entry (no client receipt).</summary>
@@ -172,11 +173,14 @@ namespace Mahjong.TableRuntime
             _options.Validate();
             _round = initialRound ?? throw new ArgumentNullException(nameof(initialRound));
             _furiten = TableFuritenSnapshot.Empty(_round.RoundId);
-            _cheatEconomy = options.CheatEconomy;
-            _sleeveConfig = options.SleeveBloomConfig;
+            _gameRules = options.GameRules;
+            _cheatEconomy = _gameRules?.Economy ?? options.CheatEconomy;
+            _sleeveConfig = _gameRules?.SleeveBloom ?? options.SleeveBloomConfig;
             if (_cheatEconomy != null)
             {
-                _cheat = options.InitialCheatState ?? CheatState.Initialize(_cheatEconomy);
+                _cheat = options.InitialCheatState ?? _gameRules?.CreateCheatState() ?? CheatState.Initialize(_cheatEconomy);
+                if (_gameRules != null && options.InitialCheatState != null)
+                    TableCheatLedgerCheckpoint.FromCheatState(_cheat, _gameRules);
                 TileMarkTransition registration = _cheat.TileMarks.RegisterDealtRound(_round.RoundId);
                 if (!registration.Success)
                 {
@@ -5671,7 +5675,7 @@ namespace Mahjong.TableRuntime
             CheatState? cheatState = cheatOverride ?? _cheat ?? durable.CheatStateProvider?.Invoke();
             CheatLedger? cheat = cheatState?.Ledger ?? durable.CheatLedgerProvider?.Invoke();
             TableCheatLedgerCheckpoint? cheatCheckpoint = cheatState != null
-                ? TableCheatLedgerCheckpoint.FromCheatState(cheatState)
+                ? TableCheatLedgerCheckpoint.FromCheatState(cheatState, _gameRules)
                 : cheat == null
                     ? null
                     : TableCheatLedgerCheckpoint.FromLedger(cheat);
@@ -5905,7 +5909,8 @@ namespace Mahjong.TableRuntime
                 matchId: _durable.MatchId,
                 requireCommittedFacts: _durable.RequireCommittedFacts,
                 cheatEconomy: _cheatEconomy,
-                sleeveBloomConfig: _sleeveConfig);
+                sleeveBloomConfig: _sleeveConfig,
+                gameRules: _gameRules);
             TableRecoveryResult recovered = await _recoveryService
                 .RecoverAsync(_options.RoomId, options, CancellationToken.None)
                 .ConfigureAwait(false);

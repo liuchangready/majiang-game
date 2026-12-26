@@ -257,7 +257,8 @@ namespace Mahjong.Unity.UI
             Plate("ClubAccept","确认出战",1130,704,275,Home,Red);
         }
         MatchLength SelectedLength => _short ? MatchLength.Tonpuusen : MatchLength.Hanchan;
-        int StartingPoints => CheatEconomyConfig.SinglePlayerInitialPoints(SelectedLength);
+        GameRuleConfig SelectedRules => GameRuleConfig.Product(SelectedLength);
+        int StartingPoints => SelectedRules.Economy.InitialPoints;
         static string OpponentName(int id) => id == RandomRole ? "随机" : Names[id];
         string LengthName => _short ? "1/4 庄" : "半庄";
         void LengthControl(bool settings)
@@ -547,7 +548,7 @@ namespace Mahjong.Unity.UI
                 eyeBorder.gameObject.SetActive(_eye);
                 eyeState.text=_eye?"已开启":"未开启";
                 eyeState.color=_eye?Gold:Cream;
-                int cost=(_target<0?0:ShuffleSelection.TargetCost)+(_eye?ShuffleSelection.SeeThroughCost:0);
+                int cost=(_target<0?0:SelectedRules.TargetCost)+(_eye?SelectedRules.SeeThroughCost:0);
                 summary.text=_target<0?(_eye?"看破":"不施术"):Targets[_target]+(_eye?" + 看破":"");
                 spent.text=cost.ToString();
                 balance.text=(StartingPoints-cost).ToString();

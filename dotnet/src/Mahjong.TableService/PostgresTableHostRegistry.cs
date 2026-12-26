@@ -217,8 +217,9 @@ namespace Mahjong.TableService
         /// </summary>
         private async Task<RoomHost> BootstrapNewRoomAsync(string roomId)
         {
-            RoundStateMachine round = RoomHost.CreateInitialRound(roomId, _roundSource!);
-            CheatLedger ledger = CheatLedger.Initialize(TableProjectionContextSource.DefaultEconomy);
+            GameRuleConfig gameRules = _options.GameRules;
+            RoundStateMachine round = RoomHost.CreateInitialRound(roomId, _roundSource!, gameRules);
+            CheatLedger ledger = gameRules.CreateCheatState().Ledger;
             ulong nowMs = (ulong)_clock.UtcNowMs;
 
             TableScopeRecord serviceScope = await IssueServiceScopeAsync(roomId, nowMs).ConfigureAwait(false);
@@ -232,7 +233,8 @@ namespace Mahjong.TableService
                             ledger,
                             new OwnerEpoch(RoomHost.InitialOwnerEpochValue),
                             ProcessBootId,
-                            nowMs),
+                            nowMs,
+                            gameRules),
                         CancellationToken.None)
                     .ConfigureAwait(false);
             }
@@ -263,7 +265,7 @@ namespace Mahjong.TableService
 
             OwnerEpoch initialEpoch = lease.Lease.OwnerEpoch;
             TableServiceCommitPort commitPort = new TableServiceCommitPort(initialEpoch);
-            TableDurableContext durable = BuildDurableContext(roomId, ledger);
+            TableDurableContext durable = BuildDurableContext(roomId, gameRules.CreateCheatState());
             var decisionState = new TableRoomDecisionState();
             return new RoomHost(
                 roomId,
@@ -278,7 +280,8 @@ namespace Mahjong.TableService
                     durable,
                     initialEpoch,
                     round,
-                    decisionState),
+                    decisionState,
+                    gameRules: gameRules),
                 _scopes,
                 _store,
                 commitPort,
@@ -399,12 +402,12 @@ namespace Mahjong.TableService
             TableRoomDecisionState DecisionState,
             TableRecoveryResult Result)> RunRecoveryAttemptAsync(string roomId)
         {
-            RoundStateMachine round = RoomHost.CreateInitialRound(roomId, _roundSource!);
-            CheatLedger ledger = CheatLedger.Initialize(TableProjectionContextSource.DefaultEconomy);
+            var decisionState = new TableRoomDecisionState();
+            var (recoveredRules, projectionSource) = await LoadRecoveryInputsAsync(roomId, decisionState).ConfigureAwait(false);
+            RoundStateMachine round = RoomHost.CreateInitialRound(roomId, _roundSource!, recoveredRules);
             TableServiceCommitPort commitPort = new TableServiceCommitPort(
                 new OwnerEpoch(RoomHost.InitialOwnerEpochValue));
-            TableDurableContext durable = BuildDurableContext(roomId, ledger);
-            var decisionState = new TableRoomDecisionState();
+            TableDurableContext durable = BuildDurableContext(roomId, recoveredRules.CreateCheatState());
             // D-R1-01: the projection source must derive tsumogiri from the room's OWN
             // verified persisted state — never from this process's freshly drawn placeholder
             // round (a different shuffle would silently rewrite the opening discard's
@@ -412,7 +415,6 @@ namespace Mahjong.TableService
             // as the actor's construction argument; the accepted recovery replaces it with
             // the verified baseline after the final fence. The anchor read happens BEFORE
             // the recovery service claims the lease, so it never widens the verify window.
-            TableProjectionContextSource projectionSource = await LoadRecoveryProjectionSourceAsync(roomId, decisionState).ConfigureAwait(false);
             TableActor actor = RoomHost.CreateActor(
                 roomId,
                 _options,
@@ -424,7 +426,8 @@ namespace Mahjong.TableService
                 new OwnerEpoch(RoomHost.InitialOwnerEpochValue),
                 round,
                 decisionState,
-                projectionSource);
+                projectionSource,
+                recoveredRules);
 
             var recoveryWatch = System.Diagnostics.Stopwatch.StartNew();
             TableRecoveryResult recovery = await actor
@@ -472,13 +475,21 @@ namespace Mahjong.TableService
             }
         }
 
-        /// <summary>
-        /// D-R1-01: the projection source a cold-recovered room is served with, anchored on
-        /// the room's own checkpoint instead of this process's freshly drawn placeholder
-        /// round. Every integrity surprise fails closed (a clean admission refusal), never a
-        /// guessed tsumogiri value.
-        /// </summary>
-        private async Task<TableProjectionContextSource> LoadRecoveryProjectionSourceAsync(
+        /// <summary>Pre-product remote rooms had a distinct initial ledger and lifecycle.</summary>
+        public static GameRuleConfig ResolveRecoveryRules(byte[]? payload)
+        {
+            if (payload == null) throw new InvalidOperationException("The room has no persisted cheat rules.");
+            TableCheatLedgerCheckpoint cheat = TableCheatLedgerCheckpointCodec.Decode(payload);
+            if (cheat.GameRules != null) return cheat.GameRules;
+            CheatState state = cheat.RestoreCheatState();
+            if (cheat.InitialPoints == GameRuleConfig.LegacyRemote.Economy.InitialPoints &&
+                state.LifecycleMode == CheatLifecycleMode.Legacy)
+                return GameRuleConfig.LegacyRemote;
+            throw new InvalidOperationException("The unversioned room does not match the legacy remote rules.");
+        }
+
+        // Both inputs must describe the same checkpoint, even if a former owner is still writing.
+        private async Task<(GameRuleConfig Rules, TableProjectionContextSource Projection)> LoadRecoveryInputsAsync(
             string roomId,
             TableRoomDecisionState decisionState)
         {
@@ -497,16 +508,23 @@ namespace Mahjong.TableService
                     "The room's checkpoint could not be read for projection anchoring: " + Redact(exception));
             }
 
-            if (checkpoint == null)
+            GameRuleConfig rules;
+            try
             {
-                // No durable checkpoint: the accepted recovery refuses this room downstream
-                // (CHECKPOINT_MISSING). The anchor path adds no behavior of its own.
-                return new TableProjectionContextSource(decisionState);
+                if (checkpoint == null) throw new InvalidOperationException("Missing room checkpoint.");
+                rules = ResolveRecoveryRules(checkpoint.CheatPayload);
+            }
+            catch (Exception exception)
+            {
+                _failedRooms[roomId] = "RECOVERY_RULES_UNAVAILABLE";
+                throw new TableServiceCapacityException(
+                    "RECOVERY_RULES_UNAVAILABLE",
+                    "The room's persisted rules could not be verified: " + Redact(exception));
             }
 
             try
             {
-                return BuildRecoveryProjectionSource(checkpoint, decisionState);
+                return (rules, BuildRecoveryProjectionSource(checkpoint, decisionState));
             }
             catch (Exception exception)
             {
@@ -790,9 +808,9 @@ namespace Mahjong.TableService
             }
         }
 
-        private TableDurableContext BuildDurableContext(string roomId, CheatLedger ledger)
+        private TableDurableContext BuildDurableContext(string roomId, CheatState initialState)
         {
-            var cheatHolder = new RoomCheatStateHolder(ledger);
+            var cheatHolder = new RoomCheatStateHolder(initialState);
             var durable = new TableDurableContext(
                 _store,
                 _store,
@@ -824,13 +842,9 @@ namespace Mahjong.TableService
         {
             private CheatState _current;
 
-            public RoomCheatStateHolder(CheatLedger initialLedger)
+            public RoomCheatStateHolder(CheatState initialState)
             {
-                _current = new CheatState(
-                    initialLedger,
-                    new TileMarkState(),
-                    new SleeveBloomState(),
-                    new BeamSwapState());
+                _current = initialState;
             }
 
             public CheatState Current => _current;

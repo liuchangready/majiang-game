@@ -596,7 +596,7 @@ namespace Mahjong.TableRuntime
         {
         }
 
-        internal TableCheatLedgerCheckpoint(CheatState state, int formatSchemaVersion)
+        internal TableCheatLedgerCheckpoint(CheatState state, int formatSchemaVersion, GameRuleConfig? gameRules = null)
         {
             if (state == null)
             {
@@ -605,6 +605,10 @@ namespace Mahjong.TableRuntime
 
             TableCheatLedgerCheckpoint ledgerCheckpoint = FromLedger(state.Ledger);
             InitialPoints = ledgerCheckpoint.InitialPoints;
+            if (gameRules != null && (gameRules.Economy.InitialPoints != InitialPoints ||
+                gameRules.LifecycleMode != state.LifecycleMode || gameRules.TraitsVersion != state.CharacterTraitsVersion))
+                throw new InvalidDataException("Room rules disagree with the saved ledger, lifecycle or traits.");
+            GameRules = gameRules?.IsProduct == true ? gameRules : null;
             _balances = ledgerCheckpoint._balances;
             _entries = ledgerCheckpoint._entries;
             TotalVersion = state.Version;
@@ -625,6 +629,8 @@ namespace Mahjong.TableRuntime
         /// <summary>CheatState fingerprint for the modeled aggregate.</summary>
         public ulong Fingerprint { get; }
 
+        /// <summary>Null for unversioned legacy saves. Never infer a product revision from a balance.</summary>
+        public GameRuleConfig? GameRules { get; }
         internal int FormatSchemaVersion { get; }
 
         internal CheatState? FullState => _state;
@@ -710,14 +716,14 @@ namespace Mahjong.TableRuntime
             return new TableCheatLedgerCheckpoint(initial ?? 0, ledger);
         }
 
-        public static TableCheatLedgerCheckpoint FromCheatState(CheatState state)
+        public static TableCheatLedgerCheckpoint FromCheatState(CheatState state, GameRuleConfig? gameRules = null)
         {
             if (state == null)
             {
                 throw new ArgumentNullException(nameof(state));
             }
 
-            return new TableCheatLedgerCheckpoint(state);
+            return new TableCheatLedgerCheckpoint(state, TableCheatLedgerCheckpointCodec.FormatVersion, gameRules);
         }
 
         public CheatLedger Restore() => CheatLedger.FromSnapshot(InitialPoints, _balances, _entries);
@@ -725,7 +731,8 @@ namespace Mahjong.TableRuntime
 
     public static class TableCheatLedgerCheckpointCodec
     {
-        public const int FormatVersion = 8;
+        public const int FormatVersion = 9;
+        private const int SeatsSchemaVersion = 8;
         private const int ArmingSchemaVersion = 7;
         internal const int V6SchemaVersion = 6;
         internal const int ThirdTileAndCharacterSchemaVersion = 5;
@@ -747,13 +754,14 @@ namespace Mahjong.TableRuntime
                     new BeamSwapState());
 
             // Retain the original encoding when the hero and trait masks fully describe the round.
-            bool writeSeats = state.HasExtendedSeatCharacters;
+            bool writeSeats = checkpoint.GameRules != null || state.HasExtendedSeatCharacters;
             bool writeArming = writeSeats || state.LifecycleMode != CheatLifecycleMode.Legacy || !state.Arming.IsDefault;
             using (var stream = new MemoryStream())
             using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
             {
                 writer.Write(Magic);
-                writer.Write(writeSeats ? FormatVersion : writeArming ? ArmingSchemaVersion : V6SchemaVersion);
+                writer.Write(checkpoint.GameRules != null ? FormatVersion :
+                    writeSeats ? SeatsSchemaVersion : writeArming ? ArmingSchemaVersion : V6SchemaVersion);
                 writer.Write(checkpoint.TotalVersion);
                 writer.Write(checkpoint.Fingerprint);
                 writer.Write(checkpoint.InitialPoints);
@@ -787,6 +795,11 @@ namespace Mahjong.TableRuntime
                 {
                     for (int seat = 1; seat < 4; seat++)
                         writer.Write(state.SeatCharacters.ForSeat(seat));
+                }
+                if (checkpoint.GameRules != null)
+                {
+                    writer.Write(checkpoint.GameRules.Version);
+                    writer.Write((byte)checkpoint.GameRules.Length);
                 }
 
                 writer.Flush();
@@ -866,6 +879,7 @@ namespace Mahjong.TableRuntime
                     schema != ThirdTileAndCharacterSchemaVersion &&
                     schema != V6SchemaVersion &&
                     schema != ArmingSchemaVersion &&
+                    schema != SeatsSchemaVersion &&
                     schema != FormatVersion)
                 {
                     throw new InvalidDataException("Unsupported cheat checkpoint schema " + schema + ".");
@@ -923,7 +937,7 @@ namespace Mahjong.TableRuntime
                 }
 
                 SeatCharacters? characters = null;
-                if (schema == FormatVersion)
+                if (schema >= SeatsSchemaVersion)
                 {
                     string[] ids = { characterId, reader.ReadString(), reader.ReadString(), reader.ReadString() };
                     try { characters = new SeatCharacters(ids, characterTraitsVersion); }
@@ -932,6 +946,15 @@ namespace Mahjong.TableRuntime
                         characters.SkunkSeatMask != tileMarks.SkunkSeatMask ||
                         characters.OwlSeatMask != tileMarks.OwlSeatMask)
                         throw new InvalidDataException("Seat characters do not match the saved tile traits.");
+                }
+
+                GameRuleConfig? gameRules = null;
+                if (schema == FormatVersion)
+                {
+                    if (stream.Length - stream.Position != sizeof(int) + sizeof(byte))
+                        throw new InvalidDataException("Room rule descriptor is truncated or malformed.");
+                    try { gameRules = GameRuleConfig.Restore(reader.ReadInt32(), (MatchLength)reader.ReadByte()); }
+                    catch (ArgumentException ex) { throw new InvalidDataException("Unsupported saved room rules.", ex); }
                 }
 
                 if (stream.Position != payload.Length)
@@ -955,7 +978,7 @@ namespace Mahjong.TableRuntime
                         "Cheat checkpoint version/fingerprint does not match its full private state.");
                 }
 
-                return new TableCheatLedgerCheckpoint(state, schema);
+                return new TableCheatLedgerCheckpoint(state, schema, gameRules);
             }
         }
 

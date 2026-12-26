@@ -15,19 +15,12 @@ namespace Mahjong.LocalHost
     /// </summary>
     internal sealed class LocalSnapshotFacts : ITableProjectionContextSource
     {
-        internal static readonly CheatEconomyConfig CheatEconomy = CreateEconomy(120);
+        internal static readonly CheatEconomyConfig CheatEconomy = GameRuleConfig.LegacyLocal.Economy;
 
         internal static CheatEconomyConfig CreateEconomy(int initialPoints) => new CheatEconomyConfig(
-            true,
-            initialPoints,
-            new Dictionary<string, int>(StringComparer.Ordinal)
-            {
-                { CheatEconomyConfig.TileMarkCostKey, TileMarkGroup.Cost },
-                { CheatEconomyConfig.SleeveBloomCostKey, 10 },
-                { CheatEconomyConfig.BeamSwapCostKey, 10 }
-            });
+            CheatEconomy.Enabled, initialPoints, CheatEconomy.Costs);
 
-        internal static readonly SleeveBloomConfig SleeveBloom = new SleeveBloomConfig(true, 5_000L);
+        internal static readonly SleeveBloomConfig SleeveBloom = GameRuleConfig.LegacyLocal.SleeveBloom;
 
         internal static readonly CheatState InitialCheatState = CheatState.Initialize(CheatEconomy);
 
@@ -90,7 +83,7 @@ namespace Mahjong.LocalHost
                 {
                     if (options.SeatPlan.Contains(seat) || selections[seat] != null ||
                         state.Ledger.BalanceOf(seat) - ShuffleSelection.TargetCost < ai.ReservePoints) continue;
-                    if (_environment.ResolveDouble() < 0.20)
+                    if (_environment.ResolveDouble() < GameRuleConfig.ProductAiOpeningProbability)
                         selections[seat] = new ShuffleSelection((ShuffleTarget)_environment.ResolveInt(6));
                 }
             }
@@ -137,7 +130,7 @@ namespace Mahjong.LocalHost
             {
                 ShuffleSynthesisResult shaped = ShuffleWallSynthesizer.ShapeAndRecord(
                     roundId + "-opening-shuffle", order, _environment.ResolveDouble, dealerSeat,
-                    resolution.EffectivePlans, ShuffleConfig.ForBalancedRound(seeThroughEnabled: true));
+                    resolution.EffectivePlans, options.GameRules?.Shuffle ?? ShuffleConfig.ForBalancedRound(seeThroughEnabled: true));
                 if (!shaped.IsSuccess || shaped.Wall == null)
                     throw new LocalTableException(LocalTableErrorKind.Unavailable,
                         "Opening shuffle failed: " + shaped.Error?.Code);
@@ -153,8 +146,8 @@ namespace Mahjong.LocalHost
                 scores,
                 riichiSticks,
                 options.ConfirmSeatZeroDraw,
-                automaticFourWinds,
-                automaticFourKans ?? (options.CheatLifecycleMode == CheatLifecycleMode.RuntimeArming));
+                automaticFourWinds || options.GameRules?.AutomaticFourWinds == true,
+                automaticFourKans ?? options.GameRules?.AutomaticFourKans ?? (options.CheatLifecycleMode == CheatLifecycleMode.RuntimeArming));
             return RoundStateMachine.CreateDealt(spec, dealt, RoundPhase.CheatWindow);
         }
 
@@ -219,7 +212,7 @@ namespace Mahjong.LocalHost
                 options.RulesetVersion,
                 boot,
                 utc,
-                TableCheatLedgerCheckpoint.FromCheatState(cheat),
+                TableCheatLedgerCheckpoint.FromCheatState(cheat, options.GameRules?.IsProduct == true ? options.GameRules : null),
                 factsPayload,
                 1L,
                 0L,
@@ -236,9 +229,9 @@ namespace Mahjong.LocalHost
         {
             if (options.MatchCheatState != null) return options.MatchCheatState;
             CheatState state = CheatState.Initialize(
-                options.CheatEconomy,
+                options.GameRules?.Economy ?? options.CheatEconomy,
                 options.SeatCharacters?.ForSeat(0) ?? options.PlayerCharacterId,
-                options.CheatLifecycleMode);
+                options.GameRules?.LifecycleMode ?? options.CheatLifecycleMode);
             string id = options.SeatCharacters?.ForSeat(0) ?? options.PlayerCharacterId;
             state = state.WithTileMarks(options.CarriedTileMarks ?? LocalTableHostOptions.CreateMarks(
                 options.SeatCharacters?.SnailSeatMask ?? (options.SnailSeatMask | (id == PlayerCharacterIds.Snail ? 1 : 0)),

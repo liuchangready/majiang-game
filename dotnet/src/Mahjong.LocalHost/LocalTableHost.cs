@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Security.Cryptography;
 using Mahjong.Client;
+using Mahjong.Domain;
 using Mahjong.Domain.Cheat;
 using Mahjong.Domain.Stacking;
 using Mahjong.TableRuntime;
@@ -50,6 +51,8 @@ namespace Mahjong.LocalHost
         public string RoomId { get; set; } = string.Empty;
 
         public int RulesetVersion { get; set; } = 1;
+        public GameRuleConfig? GameRules { get; set; }
+        internal bool RequireSavedGameRulesMatch { get; set; }
 
         public string OwnerInstanceId { get; set; } = Guid.NewGuid().ToString("N");
 
@@ -191,6 +194,9 @@ namespace Mahjong.LocalHost
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "SeatPlan or spectator limit is invalid.");
             }
 
+            if (GameRules?.IsProduct == true && SeatCharacters != null && GameRules.TraitsVersion != SeatCharacters.TraitsVersion)
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Character traits differ from the product rules.");
+
             if (!PlayerCharacterIds.IsSupported(PlayerCharacterId))
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "PlayerCharacterId is unsupported.");
 
@@ -208,7 +214,7 @@ namespace Mahjong.LocalHost
                 for (int seat = 0; seat < 4; seat++)
                 {
                     ShuffleSelection? selection = OpeningSelections[seat];
-                    if (selection != null && selection.Cost() > CheatEconomy.InitialPoints)
+                    if (selection != null && selection.Cost() > (GameRules?.Economy ?? CheatEconomy).InitialPoints)
                         throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
                             "Opening selection exceeds the initial cheat balance.");
                 }

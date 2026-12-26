@@ -22,7 +22,8 @@ namespace Mahjong.TableRuntime
             bool requireCheatLedger = true,
             bool requireCommittedFacts = true,
             CheatEconomyConfig? cheatEconomy = null,
-            SleeveBloomConfig? sleeveBloomConfig = null)
+            SleeveBloomConfig? sleeveBloomConfig = null,
+            GameRuleConfig? gameRules = null)
         {
             if (string.IsNullOrWhiteSpace(ownerInstance))
             {
@@ -57,8 +58,12 @@ namespace Mahjong.TableRuntime
             MatchId = string.IsNullOrWhiteSpace(matchId) ? null : matchId;
             RequireCheatLedger = requireCheatLedger;
             RequireCommittedFacts = requireCommittedFacts;
-            CheatEconomy = cheatEconomy;
-            SleeveBloomConfig = sleeveBloomConfig;
+            GameRules = gameRules;
+            if (gameRules != null && !gameRules.Matches(
+                cheatEconomy ?? gameRules.Economy, sleeveBloomConfig ?? gameRules.SleeveBloom))
+                throw new ArgumentException("Conflicting recovery rules.", nameof(gameRules));
+            CheatEconomy = gameRules?.Economy ?? cheatEconomy;
+            SleeveBloomConfig = gameRules?.SleeveBloom ?? sleeveBloomConfig;
         }
 
         public string OwnerInstance { get; }
@@ -81,6 +86,7 @@ namespace Mahjong.TableRuntime
         public CheatEconomyConfig? CheatEconomy { get; }
 
         public SleeveBloomConfig? SleeveBloomConfig { get; }
+        public GameRuleConfig? GameRules { get; }
     }
 
     public enum TableRecoveryStatus : byte
@@ -448,8 +454,14 @@ namespace Mahjong.TableRuntime
                 {
                     cheatCheckpoint = TableCheatLedgerCheckpointCodec.Decode(checkpoint.CheatPayload);
                     cheat = cheatCheckpoint.RestoreCheatState();
+                    GameRuleConfig? expected = options.GameRules;
+                    if (cheatCheckpoint.GameRules != (expected?.IsProduct == true ? expected : null) ||
+                        (expected != null && (expected.Economy.InitialPoints != cheatCheckpoint.InitialPoints ||
+                         expected.LifecycleMode != cheat.LifecycleMode || expected.TraitsVersion != cheat.CharacterTraitsVersion)))
+                        return TableRecoveryResult.Failed(TableRuntimeReasonCode.CheckpointInvalid,
+                            "Saved rules do not match the game being recovered.");
                 }
-                else if (options.RequireCheatLedger)
+                else if (options.RequireCheatLedger || options.GameRules != null)
                 {
                     return TableRecoveryResult.Failed(
                         TableRuntimeReasonCode.CheckpointInvalid,

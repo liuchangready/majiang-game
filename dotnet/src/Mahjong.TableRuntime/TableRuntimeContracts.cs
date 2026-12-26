@@ -91,6 +91,9 @@ namespace Mahjong.TableRuntime
         /// </summary>
         public CheatEconomyConfig? CheatEconomy { get; set; }
 
+        /// <summary>Authoritative room rules. Independent options remain supported for legacy tables.</summary>
+        public GameRuleConfig? GameRules { get; set; }
+
         /// <summary>Explicit sleeve bloom/beam swap configuration required by the cheat bridge.</summary>
         public SleeveBloomConfig? SleeveBloomConfig { get; set; }
 
@@ -178,21 +181,25 @@ namespace Mahjong.TableRuntime
                     "Cheat request binding capacity must be positive.");
             }
 
-            if (CheatEconomy == null && SleeveBloomConfig != null)
+            if (GameRules != null && !GameRules.Matches(
+                CheatEconomy ?? GameRules.Economy, SleeveBloomConfig ?? GameRules.SleeveBloom))
+                throw new ArgumentException("Conflicting room rule overrides.", nameof(GameRules));
+
+            if (GameRules == null && CheatEconomy == null && SleeveBloomConfig != null)
             {
                 throw new ArgumentException(
                     "SleeveBloomConfig requires an explicit CheatEconomy.",
                     nameof(SleeveBloomConfig));
             }
 
-            if (CheatEconomy == null && InitialCheatState != null)
+            if (GameRules == null && CheatEconomy == null && InitialCheatState != null)
             {
                 throw new ArgumentException(
                     "InitialCheatState requires an explicit CheatEconomy.",
                     nameof(InitialCheatState));
             }
 
-            if (CheatEconomy != null && SleeveBloomConfig == null)
+            if (GameRules == null && CheatEconomy != null && SleeveBloomConfig == null)
             {
                 throw new ArgumentException(
                     "CheatEconomy requires an explicit SleeveBloomConfig.",

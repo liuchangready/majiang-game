@@ -52,12 +52,8 @@ namespace Mahjong.Domain.Cheat
         }
 
         /// <summary>Per-seat balance for each fresh deal in a single-player match.</summary>
-        public static int SinglePlayerInitialPoints(MatchLength length) => length switch
-        {
-            MatchLength.Tonpuusen => 50,
-            MatchLength.Hanchan => 100,
-            _ => throw new ArgumentOutOfRangeException(nameof(length))
-        };
+        public static int SinglePlayerInitialPoints(MatchLength length) =>
+            GameRuleConfig.Product(length).Economy.InitialPoints;
 
         public bool Enabled { get; }
 

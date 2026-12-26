@@ -56,6 +56,7 @@ namespace Mahjong.LocalHost
 
         public LocalMatchFixtureKind FixtureKind { get; set; } = LocalMatchFixtureKind.None;
 
+        public GameRuleConfig? GameRules { get; set; }
         public MatchRuleConfig? Rules { get; set; }
 
         /// <summary>Use the single-player budget for new deals. Replay and standalone hosts keep their own economy.</summary>
@@ -89,6 +90,8 @@ namespace Mahjong.LocalHost
             }
 
             Ai.Validate();
+            if (GameRules?.IsProduct == true && (Rules != null || UseSinglePlayerBudget))
+                throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Product rules cannot be combined with legacy rule options.");
             if (string.IsNullOrWhiteSpace(MatchId) || MatchId.Length > 64)
             {
                 throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "MatchId must be 1..64 characters.");
@@ -365,7 +368,14 @@ namespace Mahjong.LocalHost
                 LocalHostEnvironment environment = options.Environment ?? LocalHostEnvironment.System;
                 var facts = new LocalSnapshotFacts(environment, environment.ResolveClock());
                 LocalMatchState? loaded = LocalMatchStateCodec.Load(statePath);
-                LocalMatchState state = loaded ?? LocalMatchState.Create(options.MatchId, options.SeatCharacters);
+                LocalMatchState state = loaded ?? LocalMatchState.Create(options.MatchId, options.SeatCharacters, options.GameRules?.IsProduct == true ? options.GameRules : null);
+                if (loaded != null && options.GameRules?.IsProduct == true &&
+                    (loaded.GameRules == null || loaded.GameRules.Version != options.GameRules.Version || loaded.GameRules.Length != options.GameRules.Length))
+                    throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "The supplied rules differ from the saved match.");
+                if (loaded?.GameRules != null && ((options.GameRules != null && !options.GameRules.IsProduct) || options.Rules != null || options.UseSinglePlayerBudget))
+                    throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Legacy options cannot override a product match.");
+                if (state.GameRules != null && state.SeatCharacters != null && state.GameRules.TraitsVersion != state.SeatCharacters.TraitsVersion)
+                    throw new LocalTableException(LocalTableErrorKind.InvalidOptions, "Character traits differ from the product rules.");
                 if (loaded != null && options.SeatCharacters != null && !options.SeatCharacters.Equals(loaded.SeatCharacters))
                     throw new LocalTableException(LocalTableErrorKind.InvalidOptions,
                         "The supplied seat characters differ from the saved match assignment.");
@@ -579,13 +589,15 @@ namespace Mahjong.LocalHost
                 ConfirmSeatZeroDraw = nextConfirmSeatZeroDraw,
                 OpeningSelections = nextOpeningSelections,
                 UseFourSecondTurns = true,
-                CheatLifecycleMode = _options.CheatLifecycleMode,
+                GameRules = state.GameRules,
+                RequireSavedGameRulesMatch = true,
+                CheatLifecycleMode = state.GameRules?.LifecycleMode ?? _options.CheatLifecycleMode,
                 RevealMarkedTileLocations = _options.RevealMarkedTileLocations,
                 RevealLocalWallPositions = _options.RevealLocalWallPositions,
-                CheatEconomy = _options.UseSinglePlayerBudget
+                CheatEconomy = state.GameRules?.Economy ?? (_options.UseSinglePlayerBudget
                     ? LocalSnapshotFacts.CreateEconomy(CheatEconomyConfig.SinglePlayerInitialPoints(
                         _options.Rules?.Length ?? MatchLength.Hanchan))
-                    : LocalSnapshotFacts.CheatEconomy,
+                    : LocalSnapshotFacts.CheatEconomy),
                 CarriedTileMarks = _carriedTileMarks
             };
             // Only a new deal may resolve the opening choices and award owl points.
@@ -699,7 +711,7 @@ namespace Mahjong.LocalHost
                 next = _state.ApplyResult(
                     result,
                     _options.MatchId,
-                    _options.Rules,
+                    _state.GameRules?.Match ?? _options.Rules,
                     _options.DeclareAgariYameAtFinalRound,
                     carried);
                 LocalMatchStateCodec.Save(_statePath, next, _state.Version);
@@ -910,13 +922,15 @@ namespace Mahjong.LocalHost
         public List<LocalMatchRoundRecord> Records { get; private set; } = new List<LocalMatchRoundRecord>();
         public TileMarkState? CarriedTileMarks { get; private set; }
         public SeatCharacters? SeatCharacters { get; private set; }
+        public GameRuleConfig? GameRules { get; private set; }
 
-        public static LocalMatchState Create(string matchId, SeatCharacters? seatCharacters = null)
+        public static LocalMatchState Create(string matchId, SeatCharacters? seatCharacters = null, GameRuleConfig? gameRules = null)
         {
             var state = new LocalMatchState
             {
                 MatchId = matchId,
                 SeatCharacters = seatCharacters,
+                GameRules = gameRules,
                 Version = 1,
                 Ordinal = 1,
                 DealerSeat = 0,
@@ -982,6 +996,7 @@ namespace Mahjong.LocalHost
             {
                 MatchId = matchId,
                 SeatCharacters = SeatCharacters,
+                GameRules = GameRules,
                 Version = checked(Version + 1),
                 Ordinal = Ordinal,
                 CurrentRoomId = CurrentRoomId,
@@ -1059,8 +1074,10 @@ namespace Mahjong.LocalHost
             List<RankingEntry> rankings,
             List<LocalMatchRoundRecord> records,
             TileMarkState? carriedTileMarks = null,
-            SeatCharacters? seatCharacters = null)
+            SeatCharacters? seatCharacters = null,
+            GameRuleConfig? gameRules = null)
         {
+            GameRules = gameRules;
             SeatCharacters = seatCharacters;
             MatchId = matchId;
             Version = version;
@@ -1101,6 +1118,7 @@ namespace Mahjong.LocalHost
         private const int EnvelopeVersion = 1;
         private const byte CarriedTileMarksTrailerTag = 0x54; // 'T'
         private const byte SeatCharactersTrailerTag = 0x43; // 'C'
+        private const byte GameRulesTrailerTag = 0x47; // 'G'
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
         public static LocalMatchState? Load(string path)
@@ -1330,6 +1348,13 @@ namespace Mahjong.LocalHost
                     for (int seat = 0; seat < 4; seat++) writer.Write(state.SeatCharacters.ForSeat(seat));
                 }
 
+                if (state.GameRules != null)
+                {
+                    writer.Write(GameRulesTrailerTag);
+                    writer.Write(state.GameRules.Version);
+                    writer.Write((int)state.GameRules.Length);
+                }
+
                 writer.Flush();
                 return stream.ToArray();
             }
@@ -1431,7 +1456,8 @@ namespace Mahjong.LocalHost
 
                     TileMarkState? carriedTileMarks = null;
                     SeatCharacters? seatCharacters = null;
-                    bool sawMarks = false, sawCharacters = false;
+                    GameRuleConfig? gameRules = null;
+                    bool sawMarks = false, sawCharacters = false, sawGameRules = false;
                     while (body.Position < body.Length)
                     {
                         byte trailerTag = bodyReader.ReadByte();
@@ -1452,6 +1478,16 @@ namespace Mahjong.LocalHost
                                 var ids = new string[4];
                                 for (int seat = 0; seat < 4; seat++) ids[seat] = bodyReader.ReadString();
                                 seatCharacters = new SeatCharacters(ids, traitsVersion);
+                            }
+                            else if (trailerTag == GameRulesTrailerTag && !sawGameRules)
+                            {
+                                sawGameRules = true;
+                                int ruleVersion = bodyReader.ReadInt32();
+                                int lengthCode = bodyReader.ReadInt32();
+                                // MatchLength is byte-backed. Reject overflows before narrowing, e.g. 256 -> 0.
+                                if ((uint)lengthCode > byte.MaxValue)
+                                    throw new InvalidDataException("Invalid saved match length.");
+                                gameRules = GameRuleConfig.Restore(ruleVersion, (MatchLength)lengthCode);
                             }
                             else throw new InvalidDataException("The match state trailer is invalid or duplicated.");
                         }
@@ -1486,7 +1522,8 @@ namespace Mahjong.LocalHost
                         rankings,
                         records,
                         carriedTileMarks,
-                        seatCharacters);
+                        seatCharacters,
+                        gameRules);
                     return state;
                 }
             }

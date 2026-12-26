@@ -451,9 +451,7 @@ namespace Mahjong.Unity.App
 
                     if (_productMatchLength.HasValue)
                     {
-                        options.Rules = new MatchRuleConfig(_productMatchLength.Value,
-                            allowWestExtension: false);
-                        options.UseSinglePlayerBudget = true;
+                        options.GameRules = GameRuleConfig.Product(_productMatchLength.Value);
                         options.SeatCharacters = _productCharacters;
                         options.RoundAiFactory = () => CreateProductRoundAi(fixtureKind);
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
@@ -685,7 +683,12 @@ namespace Mahjong.Unity.App
 
         private LocalAiOptions CreateProductRoundAi(LocalMatchFixtureKind fixtureKind = LocalMatchFixtureKind.None)
         {
-            var ai = new LocalAiOptions { ProfileId = LocalAiProfiles.RandomCheatBasic, AllowCheats = true };
+            var ai = new LocalAiOptions
+            {
+                ProfileId = LocalAiProfiles.RandomCheatBasic,
+                AllowCheats = true,
+                MaxSpendPerRound = GameRuleConfig.ProductAiMaxSpendPerRound
+            };
 #if G2_LOCAL_LITE && UNITY_STANDALONE_WIN && !UNITY_EDITOR
             if (fixtureKind == LocalMatchFixtureKind.None)
             {

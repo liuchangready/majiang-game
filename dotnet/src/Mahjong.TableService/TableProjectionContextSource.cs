@@ -36,26 +36,11 @@ namespace Mahjong.TableService
     public sealed class TableProjectionContextSource : ITableProjectionContextSource
     {
         /// <summary>
-        /// The service-level cheat economy, shaped like the accepted TableRuntime fixtures
-        /// (tile mark 10, sleeve bloom 10, beam swap 10). The actor owns this economy and
-        /// overlays its own trusted cheat aggregate onto every capture, so the aggregate
-        /// built here is only a validly shaped placeholder for the seat-stream guard.
+        /// The actor overlays its authoritative cheat aggregate onto each live capture.
+        /// This default only supplies a valid placeholder before that overlay; the facts
+        /// codec does not persist it as a room's private cheat state.
         /// </summary>
-        internal static readonly CheatEconomyConfig DefaultEconomy = CreateDefaultEconomy();
-
-        private static CheatEconomyConfig CreateDefaultEconomy()
-        {
-            var costs = new Dictionary<string, int>(StringComparer.Ordinal)
-            {
-                [CheatEconomyConfig.TileMarkCostKey] = TileMarkGroup.Cost,
-                [CheatEconomyConfig.SleeveBloomCostKey] = 10,
-                [CheatEconomyConfig.BeamSwapCostKey] = 10
-            };
-            return new CheatEconomyConfig(true, 1000, costs);
-        }
-
-        /// <summary>The actor options require a sleeve config whenever an economy is set.</summary>
-        internal static readonly SleeveBloomConfig DefaultSleeveConfig = new SleeveBloomConfig(true, 5000L);
+        internal static readonly CheatEconomyConfig DefaultEconomy = GameRuleConfig.Product(MatchLength.Hanchan).Economy;
 
         private readonly TableRoomDecisionState? _decisionState;
 
@@ -631,11 +616,18 @@ namespace Mahjong.TableService
             // or exactly the candidate's own new events). Associate every record with its
             // chain position by content in commit order and fail closed on any divergence —
             // never a guessed alignment, never an ordinal-namespace mix (round 5 D-1-01 a).
-            int cursor = Math.Max(0, events.Count - records.Count);
+            int roundRecordCount = 0;
+            for (int i = 0; i < records.Count; i++)
+                if (!records[i].IsCheatEvent) roundRecordCount++;
+            int cursor = Math.Max(0, events.Count - roundRecordCount);
             var facts = new List<TableProjectionEventFact>(records.Count);
             for (int i = 0; i < records.Count; i++)
             {
                 TableEventRecord record = records[i];
+                // Typed cheat records are owner-scoped auxiliary events, not round-chain
+                // entries. Their own projector consumes them; only bridge markers align
+                // with the authoritative round chain.
+                if (record.IsCheatEvent) continue;
                 int position = MatchRecordPosition(events, record, cursor);
                 cursor = position + 1;
                 TableProjectionEventFacts? factsValue = BuildOne(

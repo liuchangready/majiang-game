@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Mahjong.Domain;
 using Mahjong.Domain.Stacking;
 using Mahjong.TableRuntime;
 
@@ -36,7 +37,7 @@ namespace Mahjong.LocalHost
             for (int seat = 1; seat < 4; seat++)
             {
                 // Role edition: no AI spending unless enabled. Each AI then gets one 20% roll.
-                if (aiCheats && random.NextDouble() < 0.20)
+                if (aiCheats && random.NextDouble() < GameRuleConfig.ProductAiOpeningProbability)
                     _selections[seat] = new ShuffleSelection((ShuffleTarget)random.Next(0, 6));
                 else
                     _selections[seat] = new ShuffleSelection();

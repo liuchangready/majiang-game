@@ -146,6 +146,9 @@ namespace Mahjong.TableService
         public static readonly CryptographicTableRoundSource Instance = new CryptographicTableRoundSource();
 
         public RoundStateMachine CreateRound(string roomId)
+            => CreateRound(roomId, GameRuleConfig.LegacyRemote);
+
+        public RoundStateMachine CreateRound(string roomId, GameRuleConfig gameRules)
         {
             var order = new TileId[TileId.Count];
             for (int i = 0; i < order.Length; i++)
@@ -166,7 +169,9 @@ namespace Mahjong.TableService
                 0,
                 0,
                 new long[] { 25000, 25000, 25000, 25000 },
-                0);
+                0,
+                automaticFourWinds: gameRules.AutomaticFourWinds,
+                automaticFourKans: gameRules.AutomaticFourKans);
             TilePositionMap dealt = TilePositionMap.CreateDealt(
                 RecordedRandomDraw.Create(roomId + "-wall", order),
                 0);
@@ -366,14 +371,17 @@ namespace Mahjong.TableService
         /// </summary>
         public static RoundStateMachine CreateInitialRound(
             string roomId,
-            ITableRoundSource roundSource)
+            ITableRoundSource roundSource,
+            GameRuleConfig? gameRules = null)
         {
             if (roundSource == null)
             {
                 throw new ArgumentNullException(nameof(roundSource));
             }
 
-            return roundSource.CreateRound(roomId);
+            return roundSource is CryptographicTableRoundSource crypto && gameRules != null
+                ? crypto.CreateRound(roomId, gameRules)
+                : roundSource.CreateRound(roomId);
         }
 
         public static TableActor CreateActor(
@@ -387,16 +395,19 @@ namespace Mahjong.TableService
             OwnerEpoch initialOwnerEpoch,
             RoundStateMachine round,
             TableRoomDecisionState decisionState,
-            TableProjectionContextSource? projectionContextSource = null)
+            TableProjectionContextSource? projectionContextSource = null,
+            GameRuleConfig? gameRules = null)
         {
+            gameRules ??= options.GameRules;
             var actorOptions = new TableActorOptions
             {
                 RoomId = roomId,
                 InitialControllers = InitialControllers(),
                 InitialOwnerEpoch = initialOwnerEpoch,
                 DecisionClockConfig = ServiceDecisionClockConfig,
-                CheatEconomy = TableProjectionContextSource.DefaultEconomy,
-                SleeveBloomConfig = TableProjectionContextSource.DefaultSleeveConfig
+                GameRules = gameRules,
+                CheatEconomy = gameRules.Economy,
+                SleeveBloomConfig = gameRules.SleeveBloom
             };
             // P5.4b-B2-T: the production settlement authority. The port resolves only the
             // facts the frozen round cannot prove (furiten from the actor's committed
@@ -446,7 +457,8 @@ namespace Mahjong.TableService
             CheatLedger ledger,
             OwnerEpoch ownerEpoch,
             string bootId,
-            ulong utcMs)
+            ulong utcMs,
+            GameRuleConfig? gameRules = null)
         {
             var clockConfig = ServiceDecisionClockConfig;
             var decisionClock = new DecisionClock(clockConfig);
@@ -473,11 +485,10 @@ namespace Mahjong.TableService
             // never re-registers the dealt round), and recovery would fail closed with
             // RECOVERY_STATE_HASH_MISMATCH on every room whose first cheat-advancing
             // commit never reached a later checkpoint.
-            var initialCheat = new CheatState(
-                ledger,
-                new TileMarkState(),
-                new SleeveBloomState(),
-                new BeamSwapState());
+            var initialCheat = gameRules == null
+                ? new CheatState(ledger, new TileMarkState(), new SleeveBloomState(), new BeamSwapState())
+                : new CheatState(ledger, new TileMarkState(), new SleeveBloomState(), new BeamSwapState(),
+                    lifecycleMode: gameRules.LifecycleMode);
             TileMarkTransition dealt = initialCheat.TileMarks.RegisterDealtRound(round.RoundId);
             if (!dealt.Success)
             {
@@ -486,7 +497,7 @@ namespace Mahjong.TableService
             }
 
             byte[] cheatBytes = TableCheatLedgerCheckpointCodec.Encode(
-                TableCheatLedgerCheckpoint.FromCheatState(initialCheat.WithTileMarks(dealt.State)));
+                TableCheatLedgerCheckpoint.FromCheatState(initialCheat.WithTileMarks(dealt.State), gameRules));
             byte[] facts = TableProjectionFactsCodec.Encode(
                 new TableProjectionContextSource().Capture(new TableProjectionContextRequest(
                     roomId,
@@ -686,8 +697,9 @@ namespace Mahjong.TableService
             // against a missing row and the actor would enter LEASE_LOST (accepted P3.4
             // harness creates the room and acquires the lease before constructing the actor
             // for exactly these reasons).
-            RoundStateMachine round = RoomHost.CreateInitialRound(roomId, _roundSource);
-            CheatLedger ledger = CheatLedger.Initialize(TableProjectionContextSource.DefaultEconomy);
+            GameRuleConfig gameRules = _options.GameRules;
+            RoundStateMachine round = RoomHost.CreateInitialRound(roomId, _roundSource, gameRules);
+            CheatLedger ledger = gameRules.CreateCheatState().Ledger;
             TableScopeRecord serviceScope;
             try
             {
@@ -715,7 +727,8 @@ namespace Mahjong.TableService
                         ledger,
                         new OwnerEpoch(1),
                         ProcessBootId,
-                        (ulong)_clock.UtcNowMs),
+                        (ulong)_clock.UtcNowMs,
+                        gameRules),
                     CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
@@ -742,15 +755,11 @@ namespace Mahjong.TableService
                 ProcessBootId,
                 rulesetVersion: (int)ProtocolConstants.RulesetVersion);
             durable.CheatLedgerProvider = () => ledger;
-            durable.CheatStateProvider = () => new CheatState(
-                ledger,
-                new TileMarkState(),
-                new SleeveBloomState(),
-                new BeamSwapState());
+            durable.CheatStateProvider = () => gameRules.CreateCheatState();
             return new RoomHost(
                 roomId,
                 _options,
-                RoomHost.CreateActor(roomId, _options, commitPort, _clock, null, CreateStreamOptionsLazy(roomId), durable, initialEpoch, round, decisionState),
+                RoomHost.CreateActor(roomId, _options, commitPort, _clock, null, CreateStreamOptionsLazy(roomId), durable, initialEpoch, round, decisionState, gameRules: gameRules),
                 new InMemoryTableHostScopeAuthority(scopes),
                 store,
                 commitPort,

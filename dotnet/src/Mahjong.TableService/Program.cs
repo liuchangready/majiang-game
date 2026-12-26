@@ -5,6 +5,7 @@ using System.IO;
 using System.Net;
 using System.Security.Cryptography;
 using System.Threading;
+using Mahjong.Domain;
 using Mahjong.TableService;
 
 namespace Mahjong.TableService
@@ -66,6 +67,7 @@ namespace Mahjong.TableService
         public static TableServiceOptions LoadOptions()
         {
             var options = new TableServiceOptions();
+            options.GameRules = ParseMatchLength(Environment.GetEnvironmentVariable("TABLESERVICE_MATCH_LENGTH"));
             options.TicketIssuer = RequireString("TICKET_ISSUER", options.TicketIssuer);
             options.TicketAudience = RequireString("TICKET_AUDIENCE", options.TicketAudience);
             options.ClockSkewSeconds = RequireInt("CLOCK_SKEW_SECONDS", options.ClockSkewSeconds);
@@ -108,6 +110,17 @@ namespace Mahjong.TableService
             }
 
             return options;
+        }
+
+        public static GameRuleConfig ParseMatchLength(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return GameRuleConfig.Product(MatchLength.Hanchan);
+            return value.Trim().ToLowerInvariant() switch
+            {
+                "hanchan" => GameRuleConfig.Product(MatchLength.Hanchan),
+                "tonpuusen" => GameRuleConfig.Product(MatchLength.Tonpuusen),
+                _ => throw new ArgumentException("TABLESERVICE_MATCH_LENGTH must be 'Hanchan' or 'Tonpuusen'.")
+            };
         }
 
         /// <summary>
